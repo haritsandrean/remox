@@ -582,7 +582,9 @@ struct AppState {
     folder_modal_assign_to_editor: bool,
     ctx_target: CtxTarget,
     sftp_prompt: SftpPromptKind,
-    window_centered: bool,
+    window_center_attempts: u8,
+    window_focused: bool,
+    tick_is_idle: bool,
     quit_confirmed: bool,
 }
 
@@ -637,7 +639,9 @@ fn init_app_runtime(
 ) -> Rc<RefCell<AppState>> {
     app.set_renderer_badge(renderer_badge.into());
     let saved_pref = match store.settings.renderer.as_deref() {
-        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "femtovg") => "gpu",
+        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "femtovg" | "metal") => "gpu",
+        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "software" | "sw") => "software",
+        _ if cfg!(target_os = "macos") => "gpu",
         _ => "software",
     };
     app.set_renderer_pref(saved_pref.into());
@@ -747,7 +751,9 @@ fn init_app_runtime(
         folder_modal_assign_to_editor: false,
         ctx_target: CtxTarget::None,
         sftp_prompt: SftpPromptKind::None,
-        window_centered: false,
+        window_center_attempts: 0,
+        window_focused: true,
+        tick_is_idle: false,
         quit_confirmed: false,
     }));
 
@@ -792,20 +798,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env_renderer.as_deref(),
         store.settings.renderer.as_deref(),
     );
-    let mut actual_mode = requested_mode;
-    let mut selector = slint::BackendSelector::new().backend_name("winit".into());
-    if requested_mode == RendererMode::Software {
-        selector = selector.renderer_name("software".into());
-    } else {
-        selector = selector.renderer_name("femtovg".into());
-    }
-    if selector.select().is_err() {
+    let slint_backend_env = std::env::var("SLINT_BACKEND")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let renderer_badge: String = if env_renderer.is_none() && slint_backend_env.is_some() {
+        let raw = slint_backend_env.unwrap_or_default();
+        let _ = slint::BackendSelector::new().select();
+        if raw.to_ascii_lowercase().contains("software") {
+            "Software".to_string()
+        } else {
+            format!("Custom ({raw})")
+        }
+    } else if requested_mode == RendererMode::Software {
         let _ = slint::BackendSelector::new()
             .backend_name("winit".into())
             .renderer_name("software".into())
             .select();
-        actual_mode = RendererMode::Software;
-    }
+        RendererMode::Software.as_badge().to_string()
+    } else {
+        let mut selected_badge: Option<&'static str> = None;
+        #[cfg(target_os = "macos")]
+        {
+            if slint::BackendSelector::new()
+                .backend_name("winit".into())
+                .renderer_name("femtovg-wgpu".into())
+                .select()
+                .is_ok()
+            {
+                selected_badge = Some("GPU (Metal)");
+            }
+        }
+        if selected_badge.is_none()
+            && slint::BackendSelector::new()
+                .backend_name("winit".into())
+                .renderer_name("femtovg".into())
+                .select()
+                .is_ok()
+        {
+            selected_badge = Some("GPU (FemtoVG)");
+        }
+        if let Some(badge) = selected_badge {
+            badge.to_string()
+        } else {
+            let _ = slint::BackendSelector::new()
+                .backend_name("winit".into())
+                .renderer_name("software".into())
+                .select();
+            RendererMode::Software.as_badge().to_string()
+        }
+    };
 
     let app = AppWindow::new()?;
     let initial_scale = app.window().scale_factor().max(0.5);
@@ -813,17 +854,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .worker_threads(2)
         .build()?;
-    let state = init_app_runtime(&app, &data_dir, store, rt, actual_mode.as_badge(), initial_scale);
+    let state = init_app_runtime(&app, &data_dir, store, rt, &renderer_badge, initial_scale);
     wire_winit_input_hook(&app, &state);
 
-    let timer = Timer::default();
+    let timer = Rc::new(Timer::default());
+    let timer_cb = Rc::clone(&timer);
     let app_weak = app.as_weak();
     let state_tick = Rc::clone(&state);
     timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        on_ui_frame_tick(&app, &mut state_tick.borrow_mut());
+        let prev_idle = state_tick.borrow().tick_is_idle;
+        let want_fast = {
+            let mut s = state_tick.borrow_mut();
+            on_ui_frame_tick(&app, &mut s);
+            let idle_now = s.tabs.is_empty()
+                && s.toasts.is_empty()
+                && s.vault_rx.is_none()
+                && s.active_hostkey.is_none()
+                && s.hostkey_queue.is_empty()
+                && s.active_mfa.is_none()
+                && s.mfa_queue.is_empty()
+                && s.pending_resize_deadline.is_none();
+            s.tick_is_idle = idle_now;
+            !idle_now
+        };
+        if prev_idle == want_fast {
+            timer_cb.set_interval(Duration::from_millis(if want_fast { 16 } else { 150 }));
+        }
     });
 
     app.run()?;
@@ -3414,6 +3473,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 EventResult::Propagate
             }
             WindowEvent::Focused(have_focus) => {
+                s.window_focused = *have_focus;
                 s.modifiers = ModifiersState::empty();
                 let sync_clip = if *have_focus {
                     sync_clipboard_to_active_rdp(&mut s, false)
@@ -3452,23 +3512,29 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let next_scale = (*scale_factor as f32).max(0.5);
-                s.scale_factor = next_scale;
-                s.force_ssh_redraw = true;
-                app.set_dpi_badge(format!("DPI: {:.0}%", next_scale * 100.0).into());
+                if (next_scale - s.scale_factor).abs() > 0.001 {
+                    s.scale_factor = next_scale;
+                    s.force_ssh_redraw = true;
+                    app.set_dpi_badge(format!("DPI: {:.0}%", next_scale * 100.0).into());
+                }
                 s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
                 app.window().request_redraw();
                 EventResult::Propagate
             }
             WindowEvent::Resized(_) => {
                 let live_scale = live_winit_scale_factor(win);
-                s.scale_factor = live_scale;
+                if (live_scale - s.scale_factor).abs() > 0.001 {
+                    s.scale_factor = live_scale;
+                    app.set_dpi_badge(format!("DPI: {:.0}%", live_scale * 100.0).into());
+                }
                 if (live_scale - s.last_rendered_scale).abs() > 0.001 {
                     s.force_ssh_redraw = true;
                 }
                 if let Some(is_max) = live_winit_maximized(win) {
-                    app.set_window_maximized(is_max);
+                    if app.get_window_maximized() != is_max {
+                        app.set_window_maximized(is_max);
+                    }
                 }
-                app.set_dpi_badge(format!("DPI: {:.0}%", live_scale * 100.0).into());
                 s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(120));
                 EventResult::Propagate
             }
@@ -3762,8 +3828,12 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 }
 
 fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
-    if !s.window_centered && center_window_on_monitor(app) {
-        s.window_centered = true;
+    if s.window_center_attempts < 5 {
+        if center_window_on_monitor(app) {
+            s.window_center_attempts = u8::MAX;
+        } else {
+            s.window_center_attempts += 1;
+        }
     }
     let now = Instant::now();
     let dt_ms = now.duration_since(s.last_tick).as_secs_f64() * 1000.0;
@@ -3772,7 +3842,8 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         s.frame_times_ms.pop_front();
     }
     s.frame_times_ms.push_back(dt_ms);
-    if now.duration_since(s.last_perf_badge_at) >= Duration::from_millis(1000)
+    if app.get_show_about_modal()
+        && now.duration_since(s.last_perf_badge_at) >= Duration::from_millis(1000)
         && !s.frame_times_ms.is_empty()
     {
         s.last_perf_badge_at = now;
@@ -4652,11 +4723,6 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         }
     }
 
-    if let Some(actual_max) = live_winit_maximized(app.window()) {
-        if app.get_window_maximized() != actual_max {
-            app.set_window_maximized(actual_max);
-        }
-    }
     let live_scale = app.window().scale_factor().max(0.5);
     if (live_scale - s.scale_factor).abs() > 0.001 {
         s.scale_factor = live_scale;
@@ -4668,7 +4734,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     let Some(active_idx) = s.active_tab_idx else {
         return;
     };
-    let cursor_blink_on = if s.cursor_blink_enabled {
+    let cursor_blink_on = if s.cursor_blink_enabled && s.window_focused {
         (now.duration_since(s.cursor_blink_start).as_millis() / 530) % 2 == 0
     } else {
         true
@@ -9411,7 +9477,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         });
 
     let state = init_app_runtime(&app, &temp_data, store, rt, "Software (SelfTest)", 1.25);
-    state.borrow_mut().window_centered = true;
+    state.borrow_mut().window_center_attempts = u8::MAX;
     app.invoke_apply_reduced_motion(true);
     let mut shots: Vec<String> = Vec::new();
     let mut snap = |name: &str| -> Result<(), Box<dyn std::error::Error>> {

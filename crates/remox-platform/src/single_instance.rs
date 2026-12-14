@@ -63,21 +63,46 @@ impl SingleInstanceGuard {
         #[cfg(not(windows))]
         {
             let lock_path = data_dir.join(format!(".remox-{hash}.lock"));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    use io::Write as _;
-                    let _ = writeln!(f, "{}", std::process::id());
-                    Ok(Some(Self { lock_path }))
+            for attempt in 0..2u8 {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(mut f) => {
+                        use io::Write as _;
+                        let _ = writeln!(f, "{}", std::process::id());
+                        return Ok(Some(Self { lock_path }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        if attempt == 0 {
+                            let stale = std::fs::read_to_string(&lock_path)
+                                .ok()
+                                .and_then(|txt| txt.trim().parse::<u32>().ok())
+                                .is_none_or(|pid| !is_posix_pid_alive(pid));
+                            if stale && std::fs::remove_file(&lock_path).is_ok() {
+                                continue;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-                Err(e) => Err(e),
             }
+            Ok(None)
         }
     }
+}
+
+#[cfg(not(windows))]
+fn is_posix_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|st| st.success())
 }
 
 impl Drop for SingleInstanceGuard {
@@ -120,5 +145,17 @@ mod tests {
         drop(g1);
         let g1_reacquired = SingleInstanceGuard::acquire(dir1.path()).unwrap();
         assert!(g1_reacquired.is_some(), "kunci harus bisa diambil kembali setelah drop");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stale_lockfile_with_dead_pid_is_recovered_on_unix() {
+        let dir = TempDir::new().unwrap();
+        let hash = data_dir_lock_id(dir.path());
+        let lock_path = dir.path().join(format!(".remox-{hash}.lock"));
+        std::fs::write(&lock_path, "99999999\n").unwrap();
+
+        let guard = SingleInstanceGuard::acquire(dir.path()).unwrap();
+        assert!(guard.is_some(), "lockfile dengan PID mati wajib dipulihkan otomatis");
     }
 }

@@ -83,9 +83,24 @@ pub fn resolve_renderer_mode_with_remote(
     saved_pref: Option<&str>,
     remote_session: bool,
 ) -> RendererMode {
+    resolve_renderer_mode_with_platform(
+        env_override,
+        saved_pref,
+        remote_session,
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Pilih renderer dengan parameter eksplisit untuk platform default (`default_gpu = true` pada macOS).
+pub fn resolve_renderer_mode_with_platform(
+    env_override: Option<&str>,
+    saved_pref: Option<&str>,
+    remote_session: bool,
+    default_gpu: bool,
+) -> RendererMode {
     if let Some(val) = env_override {
         let norm = val.trim().to_ascii_lowercase();
-        if norm == "gpu" || norm == "femtovg" {
+        if norm == "gpu" || norm == "femtovg" || norm == "metal" {
             return RendererMode::Gpu;
         }
         if norm == "software" || norm == "sw" {
@@ -97,14 +112,18 @@ pub fn resolve_renderer_mode_with_remote(
     }
     if let Some(val) = saved_pref {
         let norm = val.trim().to_ascii_lowercase();
-        if norm == "gpu" || norm == "femtovg" {
+        if norm == "gpu" || norm == "femtovg" || norm == "metal" {
             return RendererMode::Gpu;
         }
         if norm == "software" || norm == "sw" {
             return RendererMode::Software;
         }
     }
-    RendererMode::Software
+    if default_gpu {
+        RendererMode::Gpu
+    } else {
+        RendererMode::Software
+    }
 }
 
 /// Pilih renderer secara eksplisit lewat `REMOX_RENDERER` atau default ke `Software` (hemat RAM ~58 MB vs ~294 MB FemtoVG).
@@ -176,14 +195,32 @@ pub fn enumerate_local_drives() -> Vec<LocalDriveInfo> {
 #[cfg(test)]
 mod tests {
     use super::{
-        enumerate_local_drives, resolve_renderer_mode_with_remote, select_renderer_mode_with_remote,
-        RendererMode,
+        enumerate_local_drives, resolve_renderer_mode_with_platform,
+        resolve_renderer_mode_with_remote, select_renderer_mode_with_remote, RendererMode,
     };
 
     #[test]
     fn select_renderer_defaults_to_software_for_low_memory() {
         assert_eq!(select_renderer_mode_with_remote(None, true), RendererMode::Software);
-        assert_eq!(select_renderer_mode_with_remote(None, false), RendererMode::Software);
+        let expected_local = if cfg!(target_os = "macos") {
+            RendererMode::Gpu
+        } else {
+            RendererMode::Software
+        };
+        assert_eq!(select_renderer_mode_with_remote(None, false), expected_local);
+
+        assert_eq!(
+            resolve_renderer_mode_with_platform(None, None, false, false),
+            RendererMode::Software
+        );
+        assert_eq!(
+            resolve_renderer_mode_with_platform(None, None, false, true),
+            RendererMode::Gpu
+        );
+        assert_eq!(
+            resolve_renderer_mode_with_platform(None, Some("software"), false, true),
+            RendererMode::Software
+        );
     }
 
     #[test]
