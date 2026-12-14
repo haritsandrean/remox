@@ -1,0 +1,29 @@
+{
+  "uiTheme": "dark",
+  "theme": "graphite",
+  "darkTerminalTheme": "graphite",
+  "lightTerminalTheme": "light",
+  "fontSize": 13,
+  "cursorBlink": true,
+  "autoLog": false,
+  "logTimestamps": true,
+  "logDir": "",
+  "sidebarW": 266,
+  "favorites": [
+    "sess-f01-ssh-mfa"
+  ],
+  "recentSessions": [
+    "sess-f01-rdp",
+    "sess-f01-ssh-mfa"
+  ],
+  "collapsedFolders": [
+    "Network"
+  ],
+  "credentialsCollapsed": false,
+  "snippets": [
+    {
+      "name": "Check Uptime",
+      "cmd": "uptime\n"
+    }
+  ]
+}

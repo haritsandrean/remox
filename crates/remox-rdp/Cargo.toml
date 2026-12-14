@@ -1,0 +1,38 @@
+[package]
+name = "remox-rdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+ironrdp-cliprdr = { workspace = true }
+ironrdp-connector = { workspace = true }
+ironrdp-core = { workspace = true }
+ironrdp-displaycontrol = { workspace = true }
+ironrdp-dvc = { workspace = true }
+ironrdp-graphics = { workspace = true }
+ironrdp-input = { workspace = true }
+ironrdp-pdu = { workspace = true }
+ironrdp-rdpdr = { workspace = true }
+ironrdp-rdpdr-native = { workspace = true }
+ironrdp-rdpsnd = { workspace = true }
+ironrdp-session = { workspace = true }
+ironrdp-svc = { workspace = true }
+ironrdp-tls = { workspace = true }
+ironrdp-tokio = { workspace = true }
+remox-core = { path = "../remox-core" }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+x509-cert = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+tokio-native-tls = { workspace = true }
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

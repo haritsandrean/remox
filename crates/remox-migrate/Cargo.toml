@@ -1,0 +1,19 @@
+[package]
+name = "remox-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+remox-core = { path = "../remox-core" }
+remox-storage = { path = "../remox-storage" }
+remox-vault = { path = "../remox-vault" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tempfile.workspace = true

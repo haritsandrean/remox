@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+
+# Packaging and release artifacts
+/build/
+/dist/
+
+# App runtime data (should never be committed)
+.netshell/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

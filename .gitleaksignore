@@ -1,0 +1,10 @@
+# Synthetic Fernet ciphertext (enc_password/enc_root_password) and test Ed25519 public keys
+# in Stage 0 migration test fixtures (not production secrets).
+fixtures/migration/F01_baseline_complete/sessions.json:generic-api-key:93
+fixtures/migration/F01_baseline_complete/sessions.json:generic-api-key:191
+fixtures/migration/F03_mixed_secrets_su/sessions.json:generic-api-key:139
+fixtures/migration/F03_mixed_secrets_su/sessions.json:generic-api-key:142
+fixtures/migration/F10_roundtrip_backcompat/sessions.json:generic-api-key:90
+fixtures/migration/F10_roundtrip_backcompat/sessions.json:generic-api-key:93
+fixtures/migration/manifest.json:generic-api-key:57
+fixtures/migration/manifest.json:generic-api-key:62

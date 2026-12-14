@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "dff1100",
+  "synthetic_master_password": "remox-synthetic-master-2026",
+  "fixtures": {
+    "F01_baseline_complete": {
+      "sessions": 6,
+      "folders": 4,
+      "credentials": 2,
+      "known_hosts_entries": 2,
+      "vnc_known_hosts_entries": 1,
+      "rdp_server_names_entries": 1,
+      "expected_inline_pw_f01_sftp": "syn-sftp-pw-02",
+      "expected_inline_pw_f01_vnc": "syn-vnc-pw"
+    },
+    "F02_legacy_array_v0": {
+      "sessions": 3,
+      "folders_in_sessions": [
+        "LegacyFolder"
+      ]
+    },
+    "F03_mixed_secrets_su": {
+      "sessions": 3,
+      "credentials": 1,
+      "secrets": {
+        "sess-f03-cred": {
+          "password": "syn-shared-pw-03",
+          "root_password": ""
+        },
+        "sess-f03-inline": {
+          "password": "syn-inline-pw-03",
+          "root_password": ""
+        },
+        "sess-f03-su": {
+          "password": "syn-login-pw-03",
+          "root_password": "syn-root-pw-03"
+        }
+      }
+    },
+    "F04_partial_corrupt_sessions": {
+      "total_rows": 10,
+      "store_loaded": 9,
+      "store_skipped": 1,
+      "strict_valid": 8,
+      "write_rejected": 2
+    },
+    "F05_vault_damaged_vs_wrong_pw": {
+      "wrong_master": "wrong-master-password-2026",
+      "recovered_cred_name": "Backup Cred",
+      "recovered_cred_pw": "syn-bak-pw-05"
+    },
+    "F06_known_hosts_mixed": {
+      "valid_entries": [
+        {
+          "entry": "host-a.example.test",
+          "key_name": "ssh-ed25519",
+          "key_b64": "AAAAC3NzaC1lZDI1NTE5AAAAIPOKhfMKYCHtaqdK7/pUUwFsDG89Lcw2DKeQzB2BiAXs"
+        },
+        {
+          "entry": "[198.51.100.10]:2222",
+          "key_name": "ssh-ed25519",
+          "key_b64": "AAAAC3NzaC1lZDI1NTE5AAAAIF6V/NgNJbITZzikS9L+aqOnocGFo2+1ATOSm5Rv+z1E"
+        }
+      ],
+      "invalid_lines": 1
+    },
+    "F07_vnc_and_rdp_names": {
+      "vnc_hosts": [
+        {
+          "host_port": "192.0.2.50:5900",
+          "blob_b64": "AAAIALzCUn3NmGN4SUuwgjE+6nC/l2ol3dNLD88yhV4nG5xbD1/HEd9PO1Ntc5PFe6Pl8lNvBZ+vpa5FJ6dtq80/wmNzEx0tKj8f/4UCD0HgedOr7q0I/8/wEImvojU0WZraZ+rjescxM8H4qzDrTilielghg4uh+6DdE1DcexaQmD3WryMHeFGHcG+i7Nqs6EKRZzFVtFkeuprxfD9yt5Zzrr1vgpoDlwZy63hpgmrxb8hNajBGXzW6JxYLp1WR3ywkIenRIiuwm+eid5HINuJHTN0HT9mm4Ki+CNic6wChOyXBb7+usB+CsPYOoMQeqWenMRkGfvFjiDatrnldLWeqJHEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAB",
+          "fingerprint": "SHA256:llwGA0rCUK7uNFHAtwWs7lj+6oaar+zlCLsrwRiiPZk",
+          "signature": "26-c1-cd-28-7e-fe-9e-47"
+        },
+        {
+          "host_port": "198.51.100.51:5901",
+          "blob_b64": "AAAIALkitU10pucx6kM8czElICO/m+mZF6Mv2K9/RWBOodyCV9nCpST9bgegLJO/NJHLqBA2xvWnjBZdfU43Zug7FnaWedYq5TDFYJaOnqBxVoveI6WSVhka2dzjxoAVCjGSgp7smmsXRsuf8RkcMxXbvKH2LkeqcQU7DwDfIAKqyVrd8/SC0dkO6UfyCsw2ghLnDFPatAKUahj1ePEaLPfkP3Qr+nuztngTUEVICNxdjQCywvSMtJBuI5G1hVNCwzeuLWRSmH+CKFYK2KvJQiJL3GF8IU8jLpPvrQpdnQ2sHXY4ycBiDonkTtRCopmPF0YCa/CWpNFkQuwfaxd1QfmOrU0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAB",
+          "fingerprint": "SHA256:5ykyHBIPb42WXAe9TikNfBPj9mLmSqBCQ3itkIK9mH0",
+          "signature": "b7-24-fa-39-91-bc-8c-15"
+        },
+        {
+          "host_port": "vnc-lab.example.test:5902",
+          "blob_b64": "AAAIALYKsPBfqjhhyjXqilyBzzkmKjxz6Ja5LSVNZ9TzKegrMqZsaXjZ5hOU/v8dPpfmO2Iy9HkZfOPxEQZQ5dfr6HNHN28SWEnPvTsfuf1d3aGFOCLjv5bu+9oTDfFwIhfTeAj8dAftrtFsQDIBvE5hHeZkidl4pakHx7AprBqeOTDX9x+sgqGwW6G0z2Ez867qp0SOFM/ScBy5CUEywP9TOhkwvH13yIC5AuQsRav9MN2MPM3wuBmpWvgd8OpsXa0P0Nw0Ix8jp8CUfm/CmgQgG923W0eTF8avzgFkZq9saIzD0Ee0mrgAAPyY8hQXlk841D4hzvS6vCjYVhl5UvgEEtcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAB",
+          "fingerprint": "SHA256:j2dqftolm9tEOyLaje+2G4eqi5Abd6py8sHYW7h7ivA",
+          "signature": "20-a9-73-7a-b1-08-f1-80"
+        }
+      ],
+      "rdp_valid_expected": {
+        "198.51.100.20": "LAB-JUMP01",
+        "203.0.113.21": "WIN-BOX02",
+        "192.0.2.92": "THISLABELISTOOL"
+      },
+      "rdp_invalid_rejected": [
+        "192.0.2.90",
+        "192.0.2.91"
+      ]
+    },
+    "F08_webui_cross_os": {
+      "snippets": 2,
+      "favorites": 2,
+      "fontSize": 14
+    },
+    "F09_workspace_orphaned_refs": {
+      "expected_retained_sessions": [
+        "sess-f09-1",
+        "sess-f09-2",
+        "sess-f09-3"
+      ],
+      "expected_active_index": 2,
+      "expected_split_index": 1
+    },
+    "F10_roundtrip_backcompat": {
+      "sessions": 3,
+      "folders": 2,
+      "credentials": 2,
+      "added_ssh_pw": "syn-rt-inline",
+      "added_ssh_root_pw": "syn-rt-root"
+    }
+  },
+  "sha256": {
+    "F01_baseline_complete/known_hosts": "45914d17a65aa70e8224695f425597def2b28b72f60d2f03e843a0ff33f56ffa",
+    "F01_baseline_complete/rdp_server_names.json": "5d0dcb1f0c8c7830f22024758cc81c67b5df7c75fea27dba5682e3eae2328634",
+    "F01_baseline_complete/render.txt": "d240db5662697ab4d5194c20d21099adb299b4bda18e7d9d22354db0a70a53ff",
+    "F01_baseline_complete/sessions.json": "044d1328878e192577b3075836a338d3b6b45a522a56cdb59e7737984206cfba",
+    "F01_baseline_complete/vault.dat": "405c661cca490f301a1ba5b692d935965aac514db253c5d939a786a1a4b25f82",
+    "F01_baseline_complete/vault.dat.bak": "405c661cca490f301a1ba5b692d935965aac514db253c5d939a786a1a4b25f82",
+    "F01_baseline_complete/vnc_known_hosts.json": "eb9dcfcee1f25bb73ca60ce97cf08e190be651e8df828df4b68d822beec59857",
+    "F01_baseline_complete/webui.json": "282a0a2eefe81a0de7a196ef1ca96d1c7a9ab195413947fd132497afefa77a36",
+    "F01_baseline_complete/workspace.json": "c178c20dd7a9989ce69196a7b2cee22b18d980c95e5aad5115bc0112f20dab09",
+    "F02_legacy_array_v0/sessions.json": "1959edd8156d992a77341233cfc10b06658293d2fee1f9bd5e74d7def3d8c65d",
+    "F03_mixed_secrets_su/sessions.json": "470d8aae8578a79eef17b557f6077d6f84a7857d20c3aa87f6641af8b663ac0c",
+    "F03_mixed_secrets_su/vault.dat": "1e4d6babc62b897c59e7ae97ceac5a526aee8461d1d069329470356b533e2d9e",
+    "F04_partial_corrupt_sessions/sessions.json": "38d50e991f96a58b1ac870fcf7c9d1b48b48da12cabc487f5514d66a74b85f17",
+    "F05_vault_damaged_vs_wrong_pw/damaged/vault.dat": "1f2a0a90829607d5cff3d28d1f3d4ad93ecff5649369a80a2483073e8d2e9de1",
+    "F05_vault_damaged_vs_wrong_pw/damaged/vault.dat.bak": "b40ff33bdd2fdaa1a83e92ad065233132784c3587c1a04a4ec7b2f61f4837a63",
+    "F05_vault_damaged_vs_wrong_pw/valid/vault.dat": "b40ff33bdd2fdaa1a83e92ad065233132784c3587c1a04a4ec7b2f61f4837a63",
+    "F06_known_hosts_mixed/known_hosts": "3260cdfb347f562666e9be614887c9275ba13b2a1b4d73d0bde46c8a1e242f82",
+    "F07_vnc_and_rdp_names/rdp_server_names.json": "c2cfefb4e8a9090be66cdb505259180b39bdc17f96ac7515a5f20cdb8051ccf4",
+    "F07_vnc_and_rdp_names/vnc_known_hosts.json": "f3ef54f594e0e7a6577e250079a8836d6c0b21c5ec1ed7d0ecc7a83d4a80b694",
+    "F08_webui_cross_os/webui.json": "a0dc41036e023db6fbc71cbb3d4f2fd16af7b3ea682fbccd2da0f6eeaa663aa2",
+    "F09_workspace_orphaned_refs/sessions.json": "cf82cbe8a6c211250b0ef5808ce7d0d9e06aed27b56752c6b6eccf43f7f3daaa",
+    "F09_workspace_orphaned_refs/workspace.json": "1f990466289e16b66d66f11999a20f90a25c2a30851999f5a258e356c21ef93c",
+    "F10_roundtrip_backcompat/known_hosts": "fab3c8506cab2108ed1e8761961a5dafc46b18003faec85881ec77edadadd91d",
+    "F10_roundtrip_backcompat/rdp_server_names.json": "115d7253906b071c5ed5d7bccc0c58ad501ffea2d186952c3966c8c846312dbe",
+    "F10_roundtrip_backcompat/sessions.json": "5e1871a356d776551945a4c448debb4fd66cfffb04e8a723a7c700004a77722c",
+    "F10_roundtrip_backcompat/vault.dat": "93db7bac9c718d8c28d8350af9f4a2a38c96270b051aef68b38e6397bd4beb1b",
+    "F10_roundtrip_backcompat/vnc_known_hosts.json": "496ddc5b52da716b8717f1d1ce5ccddba8dd24502b86d4b24b393c6a86df89bf"
+  }
+}

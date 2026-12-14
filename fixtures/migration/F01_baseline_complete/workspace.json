@@ -1,0 +1,11 @@
+{
+  "sessions": [
+    "sess-f01-ssh-mfa",
+    "sess-f01-rdp"
+  ],
+  "active": 1,
+  "splitIndex": 0,
+  "split": false,
+  "sidebarHidden": false,
+  "detailsHidden": false
+}

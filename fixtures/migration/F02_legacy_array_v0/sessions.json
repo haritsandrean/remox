@@ -1,0 +1,23 @@
+[
+  {
+    "name": "Old Edge 1",
+    "host": "192.0.2.101",
+    "port": 22,
+    "username": "netops",
+    "folder": "LegacyFolder"
+  },
+  {
+    "name": "Old Edge 2",
+    "host": "192.0.2.102",
+    "port": 2222,
+    "username": "admin",
+    "folder": ""
+  },
+  {
+    "name": "Old Telnet",
+    "host": "198.51.100.103",
+    "port": 23,
+    "conn_type": "telnet",
+    "folder": "LegacyFolder"
+  }
+]

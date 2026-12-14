@@ -1,0 +1,35 @@
+{
+  "uiTheme": "light",
+  "theme": "light",
+  "darkTerminalTheme": "dark_tui",
+  "lightTerminalTheme": "light",
+  "fontSize": 14,
+  "cursorBlink": false,
+  "autoLog": true,
+  "logTimestamps": true,
+  "logDir": "C:\\remox-synthetic-logs",
+  "sidebarW": 312,
+  "favorites": [
+    "sess-01",
+    "sess-03"
+  ],
+  "recentSessions": [
+    "sess-03",
+    "sess-01"
+  ],
+  "collapsedFolders": [
+    "Lab",
+    "Archive"
+  ],
+  "credentialsCollapsed": true,
+  "snippets": [
+    {
+      "name": "Show IP",
+      "cmd": "ip addr show\n"
+    },
+    {
+      "name": "Disk Free",
+      "cmd": "df -h\n"
+    }
+  ]
+}

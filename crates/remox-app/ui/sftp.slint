@@ -1,0 +1,2113 @@
+import { ScrollView } from "std-widgets.slint";
+import {
+    Theme, RemoxButton, RemoxIconButton, RemoxInput, KbdChip, ThemeCheckBox,
+    SftpFileRow, SftpCrumb, SftpTransferRow
+} from "theme.slint";
+
+component SftpKindIcon inherits Image {
+    in property <string> kind: "file";
+    width: 15px;
+    height: 15px;
+    source: kind == "dir" ? @image-url("../assets/icons/folder.svg")
+        : kind == "drive" ? @image-url("../assets/icons/drive.svg")
+        : kind == "key" ? @image-url("../assets/icons/key.svg")
+        : @image-url("../assets/icons/file.svg");
+    colorize: kind == "dir" || kind == "drive" ? Theme.accent2
+        : kind == "code" ? Theme.green
+        : kind == "doc" ? Theme.red
+        : (kind == "archive" || kind == "key") ? Theme.amber
+        : kind == "log" ? Theme.faint
+        : Theme.muted;
+}
+
+component SftpSortHeadCell inherits Rectangle {
+    in property <string> label: "";
+    in property <string> col-id: "name";
+    in property <string> sort-col: "name";
+    in property <bool> sort-asc: true;
+    in property <bool> align-right: false;
+    callback sort-clicked(string);
+
+    height: 28px;
+    background: ta.has-hover ? Theme.surface : transparent;
+    animate background { duration: Theme.motion-fast; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.sort-clicked(root.col-id); }
+    }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 4px;
+        alignment: root.align-right ? end : start;
+
+        Text {
+            text: root.label + (root.sort-col == root.col-id ? (root.sort-asc ? " ▲" : " ▼") : "");
+            color: root.sort-col == root.col-id ? Theme.accent2 : Theme.faint;
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SftpWorkspace inherits Rectangle {
+    in property <string> server-host: "";
+    in property <string> mode-label: "";
+    in property <bool> follow-terminal: true;
+    in property <bool> sync-browse: false;
+    in property <bool> sftp-running: false;
+    in property <bool> sftp-connecting: false;
+    in property <int> sftp-status-kind: 0; // 0=idle/stopped 1=connecting 2=ready 3=error
+    in property <string> sftp-status-label: "Stopped";
+
+    // Local pane state
+    in property <string> local-free-summary: "";
+    in property <string> local-path-text: "";
+    in-out property <bool> local-path-editing: false;
+    in-out property <string> local-path-input: "";
+    in property <[SftpCrumb]> local-crumbs: [];
+    in-out property <string> local-search: "";
+    in property <string> local-sort-col: "name";
+    in property <bool> local-sort-asc: true;
+    in property <bool> local-grid: false;
+    in property <[SftpFileRow]> local-rows: [];
+    in property <string> local-summary: "0 items";
+    in property <int> local-selected-count: 0;
+    in property <string> local-selected-size: "0 B";
+    in property <string> local-selected-label: "";
+
+    // Remote pane state
+    in property <string> remote-free-summary: "";
+    in property <string> remote-path-text: "";
+    in-out property <bool> remote-path-editing: false;
+    in-out property <string> remote-path-input: "";
+    in property <[SftpCrumb]> remote-crumbs: [];
+    in-out property <string> remote-search: "";
+    in property <string> remote-sort-col: "name";
+    in property <bool> remote-sort-asc: true;
+    in property <bool> remote-grid: false;
+    in property <[SftpFileRow]> remote-rows: [];
+    in property <string> remote-summary: "0 items";
+    in property <int> remote-selected-count: 0;
+    in property <string> remote-selected-size: "0 B";
+    in property <string> remote-selected-label: "";
+
+    out property <bool> text-input-focused:
+        lpath-inp.has-focus || rpath-inp.has-focus || lsearch-inp.has-text-focus || rsearch-inp.has-text-focus;
+
+    public function start-path-edit(pane: int) {
+        if (pane == 0) {
+            root.local-path-input = root.local-path-text;
+            root.local-path-editing = true;
+            lpath-inp.focus();
+            lpath-inp.select-all();
+        } else {
+            root.remote-path-input = root.remote-path-text;
+            root.remote-path-editing = true;
+            rpath-inp.focus();
+            rpath-inp.select-all();
+        }
+    }
+
+    // Transfer queue & footer summary
+    in property <[SftpTransferRow]> transfers: [];
+    in property <string> queue-badge: "0 queued";
+    in-out property <bool> queue-collapsed: false;
+    in property <string> footer-right-summary: "";
+
+    // Callbacks (pane: 0=local, 1=remote)
+    callback open-access-modal();
+    callback toggle-follow-terminal();
+    callback toggle-sync-browse();
+    callback request-new-folder(int);
+    callback open-overflow-menu(length, length);
+    callback open-pane-menu(int, length, length);
+    callback toggle-pane-view(int, bool);
+    callback nav-back(int);
+    callback nav-forward(int);
+    callback nav-up(int);
+    callback nav-refresh(int);
+    callback nav-home(int);
+    callback nav-crumb(int, string);
+    callback nav-path-submit(int, string);
+    callback search-changed(int, string);
+    callback sort-clicked(int, string);
+    callback row-clicked(int, int);
+    callback row-double-clicked(int, int);
+    callback open-row-ctx(int, int, length, length);
+    callback open-empty-ctx(int, length, length);
+    callback clear-selection(int);
+    callback upload-selected();
+    callback download-selected();
+    callback delete-selected(int);
+    callback toggle-transfer-pause(string);
+    callback cancel-transfer(string);
+    callback clear-done-transfers();
+    callback toggle-sftp-running();
+    callback hover-tip(bool, string, length, length);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        // 1. TOP TOOLBAR (.sftp-head)
+        Rectangle {
+            height: 42px;
+            background: transparent;
+            border-width: 0px;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 6px;
+                spacing: 8px;
+
+                // Files open as <mode> pill
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 30px;
+                    preferred-width: as-row.preferred-width;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: as-ta.has-hover ? Theme.accent : Theme.border;
+                    background: as-ta.has-hover ? Theme.surface2 : Theme.surface;
+                    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                    as-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-access-modal(); }
+                    }
+
+                    as-row := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 7px;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/icons/user.svg");
+                            colorize: Theme.accent2;
+                        }
+                        Text {
+                            text: "Files open as";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.mode-label != "" ? root.mode-label : "login";
+                            color: Theme.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                            font-family: Theme.mono-font;
+                            vertical-alignment: center;
+                        }
+                        Image {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/icons/chevron-down.svg");
+                            colorize: Theme.faint;
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                // Follow terminal toggle
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 30px;
+                    preferred-width: ft-row.preferred-width;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: root.follow-terminal ? Theme.accent : Theme.border;
+                    background: root.follow-terminal ? Theme.accent-tint : (ft-ta.has-hover ? Theme.surface2 : Theme.surface);
+                    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                    ft-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-follow-terminal(); }
+                        changed has-hover => {
+                            root.hover-tip(
+                                self.has-hover,
+                                "Follow terminal folder (cd)",
+                                self.absolute-position.x + self.width / 2,
+                                self.absolute-position.y + self.height + 6px
+                            );
+                        }
+                    }
+
+                    ft-row := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/icons/terminal.svg");
+                            colorize: root.follow-terminal ? Theme.accent2 : Theme.muted;
+                        }
+                        Text {
+                            text: "Follow terminal";
+                            color: root.follow-terminal ? Theme.accent2 : Theme.text;
+                            font-size: 12px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Sync browse toggle
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 30px;
+                    preferred-width: sync-row.preferred-width;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: root.sync-browse ? Theme.accent : Theme.border;
+                    background: root.sync-browse ? Theme.accent-tint : (sync-ta.has-hover ? Theme.surface2 : Theme.surface);
+                    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                    sync-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-sync-browse(); }
+                        changed has-hover => {
+                            root.hover-tip(
+                                self.has-hover,
+                                "Sync local & server folders",
+                                self.absolute-position.x + self.width / 2,
+                                self.absolute-position.y + self.height + 6px
+                            );
+                        }
+                    }
+
+                    sync-row := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/icons/link.svg");
+                            colorize: root.sync-browse ? Theme.accent2 : Theme.muted;
+                        }
+                        Text {
+                            text: "Sync browse";
+                            color: root.sync-browse ? Theme.accent2 : Theme.text;
+                            font-size: 12px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                RemoxButton {
+                    y: (parent.height - self.height) / 2;
+                    height: 30px;
+                    text: "New folder";
+                    has-icon: true;
+                    icon: @image-url("../assets/icons/folder-plus.svg");
+                    enabled: root.sftp-running;
+                    clicked => { root.request-new-folder(1); }
+                }
+
+                overflow-btn := RemoxIconButton {
+                    y: (parent.height - self.height) / 2;
+                    width: 30px;
+                    height: 30px;
+                    icon: @image-url("../assets/icons/more-h.svg");
+                    tooltip: "SFTP actions";
+                    hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                    clicked => {
+                        root.open-overflow-menu(
+                            overflow-btn.absolute-position.x - 160px,
+                            overflow-btn.absolute-position.y + overflow-btn.height + 4px
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. DUAL-PANE FILE EXPLORER + 58PX BRIDGE
+        HorizontalLayout {
+            vertical-stretch: 1;
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 6px;
+            padding-bottom: 8px;
+            spacing: 0px;
+
+            // LEFT PANE: THIS PC
+            Rectangle {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
+                border-radius: 10px;
+                border-width: 0px;
+                background: Theme.panel;
+                clip: true;
+
+                VerticalLayout {
+                    padding: 0px;
+                    spacing: 0px;
+
+                    // Pane Header
+                    Rectangle {
+                        height: 38px;
+                        background: Theme.surface;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 7px;
+
+                            Image {
+                                width: 14px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../assets/icons/monitor.svg");
+                                colorize: Theme.muted;
+                            }
+                            Text {
+                                text: "THIS PC";
+                                color: Theme.text;
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                text: root.local-free-summary;
+                                color: Theme.faint;
+                                font-size: 11px;
+                                font-family: Theme.mono-font;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            RemoxIconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                icon: @image-url("../assets/icons/list.svg");
+                                icon-size: 13px;
+                                active: !root.local-grid;
+                                clicked => { root.toggle-pane-view(0, false); }
+                            }
+                            RemoxIconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                icon: @image-url("../assets/icons/grid.svg");
+                                icon-size: 13px;
+                                active: root.local-grid;
+                                clicked => { root.toggle-pane-view(0, true); }
+                            }
+                            lmenu-btn := RemoxIconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                icon: @image-url("../assets/icons/more-v.svg");
+                                icon-size: 13px;
+                                clicked => {
+                                    root.open-pane-menu(
+                                        0,
+                                        lmenu-btn.absolute-position.x - 160px,
+                                        lmenu-btn.absolute-position.y + lmenu-btn.height + 4px
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Nav + Breadcrumbs + Search
+                    Rectangle {
+                        height: 40px;
+                        background: Theme.panel;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 4px;
+
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/chevron-left.svg"); icon-size: 13px; clicked => { root.nav-back(0); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/chevron-right.svg"); icon-size: 13px; clicked => { root.nav-forward(0); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/arrow-up.svg"); icon-size: 13px; clicked => { root.nav-up(0); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/refresh.svg"); icon-size: 13px; clicked => { root.nav-refresh(0); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/home.svg"); icon-size: 13px; clicked => { root.nav-home(0); } }
+
+                            // Editable Breadcrumb / Path bar (This PC)
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                height: 28px;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
+                                border-radius: 6px;
+                                border-width: root.local-path-editing ? 1.5px : 1px;
+                                border-color: root.local-path-editing ? Theme.accent : Theme.border;
+                                background: Theme.surface;
+                                clip: true;
+                                animate border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                TouchArea {
+                                    enabled: !root.local-path-editing;
+                                    mouse-cursor: MouseCursor.text;
+                                    clicked => { root.start-path-edit(0); }
+                                }
+
+                                HorizontalLayout {
+                                    visible: !root.local-path-editing;
+                                    padding-left: 6px;
+                                    padding-right: 4px;
+                                    spacing: 4px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        clip: true;
+
+                                        HorizontalLayout {
+                                            padding: 0px;
+                                            spacing: 2px;
+                                            alignment: start;
+
+                                            for crumb[cidx] in root.local-crumbs : HorizontalLayout {
+                                                spacing: 2px;
+                                                if cidx > 0 : Text {
+                                                    text: "›";
+                                                    color: Theme.faint;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle {
+                                                    y: 3px;
+                                                    height: 22px;
+                                                    preferred-width: lc-txt.preferred-width + 10px;
+                                                    border-radius: 4px;
+                                                    background: lc-ta.has-hover ? Theme.surface2 : transparent;
+                                                    lc-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.nav-crumb(0, crumb.path); }
+                                                    }
+                                                    lc-txt := Text {
+                                                        text: crumb.label;
+                                                        color: cidx == root.local-crumbs.length - 1 ? Theme.text : Theme.muted;
+                                                        font-size: 11.5px;
+                                                        font-weight: cidx == root.local-crumbs.length - 1 ? 600 : 500;
+                                                        font-family: Theme.mono-font;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 22px;
+                                        height: 22px;
+                                        icon: @image-url("../assets/icons/edit.svg");
+                                        icon-size: 11px;
+                                        tooltip: "Edit path (Ctrl+L)";
+                                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                                        clicked => { root.start-path-edit(0); }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: root.local-path-editing;
+                                    width: 100%;
+                                    height: 100%;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 4px;
+                                        spacing: 4px;
+                                        lpath-inp := TextInput {
+                                            horizontal-stretch: 1;
+                                            single-line: true;
+                                            text <=> root.local-path-input;
+                                            color: Theme.text;
+                                            font-size: 11.5px;
+                                            font-family: Theme.mono-font;
+                                            selection-background-color: Theme.accent-tint;
+                                            selection-foreground-color: Theme.text;
+                                            vertical-alignment: center;
+                                            accepted => {
+                                                root.nav-path-submit(0, self.text);
+                                                root.local-path-editing = false;
+                                            }
+                                        }
+                                        RemoxIconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 20px;
+                                            height: 20px;
+                                            icon: @image-url("../assets/icons/close.svg");
+                                            icon-size: 10px;
+                                            clicked => { root.local-path-editing = false; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 108px;
+                                height: 28px;
+                                lsearch-inp := RemoxInput {
+                                    height: 28px;
+                                    text <=> root.local-search;
+                                    placeholder-text: "Filter local...";
+                                    has-icon: true;
+                                    icon: @image-url("../assets/icons/search.svg");
+                                    edited(v) => { root.search-changed(0, v); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Sortable Column Headers
+                    if !root.local-grid : Rectangle {
+                        height: 28px;
+                        background: Theme.panel;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            SftpSortHeadCell { min-width: 60px; horizontal-stretch: 1; label: "NAME"; col-id: "name"; sort-col: root.local-sort-col; sort-asc: root.local-sort-asc; sort-clicked(c) => { root.sort-clicked(0, c); } }
+                            SftpSortHeadCell { width: 58px; horizontal-stretch: 0; label: "SIZE"; col-id: "size"; sort-col: root.local-sort-col; sort-asc: root.local-sort-asc; align-right: true; sort-clicked(c) => { root.sort-clicked(0, c); } }
+                            SftpSortHeadCell { width: 104px; horizontal-stretch: 0; label: "MODIFIED"; col-id: "modified"; sort-col: root.local-sort-col; sort-asc: root.local-sort-asc; align-right: true; sort-clicked(c) => { root.sort-clicked(0, c); } }
+                        }
+                    }
+
+                    // File Viewport
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.term;
+                        clip: true;
+
+                        l-empty-ta := TouchArea {
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    root.open-empty-ctx(0, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    root.clear-selection(0);
+                                }
+                            }
+                        }
+
+                        if root.local-rows.length == 0 : Text {
+                            text: "Folder is empty";
+                            color: Theme.faint;
+                            font-size: 12.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.local-rows.length > 0 && !root.local-grid : ScrollView {
+                            width: 100%;
+                            height: 100%;
+
+                            VerticalLayout {
+                                padding: 4px;
+                                spacing: 1px;
+
+                                for row[idx] in root.local-rows : Rectangle {
+                                    height: 31px;
+                                    border-radius: 6px;
+                                    background: row.selected ? Theme.accent-tint : (lrow-ta.has-hover ? Theme.surface : transparent);
+                                    animate background { duration: Theme.motion-fast; easing: ease-out; }
+
+                                    if row.selected : Rectangle {
+                                        x: 0px;
+                                        y: 5px;
+                                        width: 2.5px;
+                                        height: parent.height - 10px;
+                                        border-radius: 2px;
+                                        background: Theme.accent;
+                                    }
+
+                                    lrow-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.row-clicked(0, idx); }
+                                        double-clicked => { root.row-double-clicked(0, idx); }
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                root.open-row-ctx(0, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+
+                                        SftpKindIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            kind: row.kind;
+                                        }
+                                        Text {
+                                            min-width: 60px;
+                                            horizontal-stretch: 1;
+                                            text: row.name;
+                                            color: row.selected ? Theme.text : Theme.text;
+                                            font-size: 12.5px;
+                                            font-weight: row.is_dir ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            width: 58px;
+                                            text: row.size_text;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 104px;
+                                            text: row.modified_text;
+                                            color: Theme.faint;
+                                            font-size: 11px;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.local-rows.length > 0 && root.local-grid : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-height: ceil(root.local-rows.length / 3) * 86px + 12px;
+
+                            for row[idx] in root.local-rows : Rectangle {
+                                x: 8px + mod(idx, 3) * ((parent.width - 24px) / 3);
+                                y: 8px + floor(idx / 3) * 86px;
+                                width: max(84px, (parent.width - 36px) / 3);
+                                height: 78px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: row.selected ? Theme.accent : (lgrid-ta.has-hover ? Theme.border : transparent);
+                                background: row.selected ? Theme.accent-tint : (lgrid-ta.has-hover ? Theme.surface : Theme.panel);
+                                animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                lgrid-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.row-clicked(0, idx); }
+                                    double-clicked => { root.row-double-clicked(0, idx); }
+                                    pointer-event(ev) => {
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            root.open-row-ctx(0, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 5px;
+                                    alignment: center;
+
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        SftpKindIcon { width: 22px; height: 22px; kind: row.kind; }
+                                    }
+                                    Text {
+                                        text: row.name;
+                                        color: Theme.text;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.is_dir ? "Folder" : row.size_text;
+                                        color: Theme.faint;
+                                        font-size: 10px;
+                                        font-family: Theme.mono-font;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Pane Footer + Selection Action Bar
+                    Rectangle {
+                        height: 36px;
+                        background: Theme.surface;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 6px;
+
+                            if root.local-selected-count == 0 : Text {
+                                text: root.local-summary;
+                                color: Theme.faint;
+                                font-size: 11px;
+                                font-family: Theme.mono-font;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if root.local-selected-count > 0 : Text {
+                                text: root.local-selected-label != ""
+                                    ? root.local-selected-label
+                                    : (root.local-selected-count + " selected · " + root.local-selected-size);
+                                color: Theme.text;
+                                font-size: 11px;
+                                font-family: Theme.mono-font;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if root.local-selected-count > 0 : HorizontalLayout {
+                                spacing: 5px;
+                                Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    preferred-width: up-row.preferred-width;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.sftp-running ? (up-ta.has-hover ? Theme.grad-edge : Theme.accent) : Theme.border;
+                                    background: root.sftp-running ? (up-ta.has-hover ? Theme.grad-hover : Theme.accent-tint) : Theme.surface;
+                                    opacity: root.sftp-running ? 1.0 : 0.45;
+                                    drop-shadow-blur: root.sftp-running ? 8px : 0px;
+                                    drop-shadow-color: (root.sftp-running && up-ta.has-hover) ? Theme.accent-glow : transparent;
+                                    animate background, border-color, drop-shadow-color { duration: Theme.motion-fast; easing: ease-out; }
+                                    up-ta := TouchArea {
+                                        enabled: root.sftp-running;
+                                        mouse-cursor: self.enabled ? pointer : default;
+                                        clicked => { root.upload-selected(); }
+                                    }
+                                    up-row := HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 10px;
+                                        spacing: 5px;
+                                        Image {
+                                            width: 12px; height: 12px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: @image-url("../assets/icons/upload.svg");
+                                            colorize: Theme.accent2;
+                                        }
+                                        Text {
+                                            text: "Upload";
+                                            color: Theme.text;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                RemoxButton {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    text: "Delete";
+                                    danger: true;
+                                    has-icon: true;
+                                    icon: @image-url("../assets/icons/trash.svg");
+                                    icon-size: 12px;
+                                    clicked => { root.delete-selected(0); }
+                                }
+                                RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 24px;
+                                    height: 24px;
+                                    icon: @image-url("../assets/icons/close.svg");
+                                    icon-size: 11px;
+                                    clicked => { root.clear-selection(0); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // CENTER BRIDGE (58px)
+            Rectangle {
+                width: 58px;
+                background: transparent;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 36px;
+                            height: 36px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: (root.local-selected-count > 0 && root.sftp-running) ? Theme.grad-edge : Theme.border;
+                            background: (root.local-selected-count > 0 && root.sftp-running)
+                                ? (up-br-ta.has-hover ? Theme.grad-hover : Theme.accent-tint)
+                                : Theme.surface;
+                            opacity: (root.local-selected-count > 0 && root.sftp-running) ? 1.0 : 0.45;
+                            drop-shadow-blur: (root.local-selected-count > 0 && root.sftp-running) ? 10px : 0px;
+                            drop-shadow-color: (root.local-selected-count > 0 && root.sftp-running)
+                                ? (up-br-ta.has-hover ? #4169e1b3 : Theme.accent-glow)
+                                : transparent;
+                            animate background, border-color, opacity, drop-shadow-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                            up-br-ta := TouchArea {
+                                enabled: root.local-selected-count > 0 && root.sftp-running;
+                                mouse-cursor: self.enabled ? pointer : default;
+                                clicked => { root.upload-selected(); }
+                            }
+
+                            Text {
+                                text: "→";
+                                color: (root.local-selected-count > 0 && root.sftp-running) ? Theme.accent2 : Theme.muted;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 36px;
+                            height: 36px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: (root.remote-selected-count > 0 && root.sftp-running)
+                                ? (dn-br-ta.has-hover ? (Theme.light-mode ? #15803d : #4ade80) : Theme.green)
+                                : Theme.border;
+                            background: (root.remote-selected-count > 0 && root.sftp-running)
+                                ? (dn-br-ta.has-hover ? (Theme.light-mode ? #18724536 : #34d39940) : Theme.green-tint)
+                                : Theme.surface;
+                            opacity: (root.remote-selected-count > 0 && root.sftp-running) ? 1.0 : 0.45;
+                            drop-shadow-blur: (root.remote-selected-count > 0 && root.sftp-running) ? 10px : 0px;
+                            drop-shadow-color: (root.remote-selected-count > 0 && root.sftp-running)
+                                ? (dn-br-ta.has-hover ? (Theme.light-mode ? #18724570 : #34d399b0) : (Theme.light-mode ? #18724524 : #34d39938))
+                                : transparent;
+                            animate background, border-color, opacity, drop-shadow-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                            dn-br-ta := TouchArea {
+                                enabled: root.remote-selected-count > 0 && root.sftp-running;
+                                mouse-cursor: self.enabled ? pointer : default;
+                                clicked => { root.download-selected(); }
+                            }
+
+                            Text {
+                                text: "←";
+                                color: (root.remote-selected-count > 0 && root.sftp-running) ? Theme.green : Theme.muted;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "BRIDGE";
+                        color: Theme.faint;
+                        font-size: 9px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            // RIGHT PANE: SERVER
+            Rectangle {
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
+                border-radius: 10px;
+                border-width: 0px;
+                background: Theme.panel;
+                clip: true;
+
+                VerticalLayout {
+                    padding: 0px;
+                    spacing: 0px;
+
+                    // Pane Header
+                    Rectangle {
+                        height: 38px;
+                        background: Theme.surface;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 7px;
+
+                            Image {
+                                width: 14px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("../assets/icons/server.svg");
+                                colorize: Theme.muted;
+                            }
+                            Text {
+                                text: "SERVER";
+                                color: Theme.text;
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 0.7px;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                max-width: 125px;
+                                min-width: 0px;
+                                text: root.server-host;
+                                color: Theme.text;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                font-family: Theme.mono-font;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: root.sftp-running ? Theme.green : (root.sftp-connecting ? Theme.amber : Theme.faint);
+                            }
+                            Text {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                text: root.remote-free-summary;
+                                color: Theme.faint;
+                                font-size: 11px;
+                                font-family: Theme.mono-font;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            RemoxIconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                icon: @image-url("../assets/icons/list.svg");
+                                icon-size: 13px;
+                                active: !root.remote-grid;
+                                clicked => { root.toggle-pane-view(1, false); }
+                            }
+                            RemoxIconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                icon: @image-url("../assets/icons/grid.svg");
+                                icon-size: 13px;
+                                active: root.remote-grid;
+                                clicked => { root.toggle-pane-view(1, true); }
+                            }
+                            rmenu-btn := RemoxIconButton {
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                icon: @image-url("../assets/icons/more-v.svg");
+                                icon-size: 13px;
+                                clicked => {
+                                    root.open-pane-menu(
+                                        1,
+                                        rmenu-btn.absolute-position.x - 160px,
+                                        rmenu-btn.absolute-position.y + rmenu-btn.height + 4px
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Nav + Breadcrumbs + Search
+                    Rectangle {
+                        height: 40px;
+                        background: Theme.panel;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 4px;
+
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/chevron-left.svg"); icon-size: 13px; clicked => { root.nav-back(1); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/chevron-right.svg"); icon-size: 13px; clicked => { root.nav-forward(1); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/arrow-up.svg"); icon-size: 13px; clicked => { root.nav-up(1); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/refresh.svg"); icon-size: 13px; clicked => { root.nav-refresh(1); } }
+                            RemoxIconButton { y: (parent.height - self.height) / 2; width: 24px; height: 24px; icon: @image-url("../assets/icons/home.svg"); icon-size: 13px; clicked => { root.nav-home(1); } }
+
+                            // Editable Breadcrumb / Path bar (Server)
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                height: 28px;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
+                                border-radius: 6px;
+                                border-width: root.remote-path-editing ? 1.5px : 1px;
+                                border-color: root.remote-path-editing ? Theme.accent : Theme.border;
+                                background: Theme.surface;
+                                clip: true;
+                                animate border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                TouchArea {
+                                    enabled: !root.remote-path-editing;
+                                    mouse-cursor: MouseCursor.text;
+                                    clicked => { root.start-path-edit(1); }
+                                }
+
+                                HorizontalLayout {
+                                    visible: !root.remote-path-editing;
+                                    padding-left: 6px;
+                                    padding-right: 4px;
+                                    spacing: 4px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        clip: true;
+
+                                        HorizontalLayout {
+                                            padding: 0px;
+                                            spacing: 2px;
+                                            alignment: start;
+
+                                            for crumb[cidx] in root.remote-crumbs : HorizontalLayout {
+                                                spacing: 2px;
+                                                if cidx > 1 : Text {
+                                                    text: "›";
+                                                    color: Theme.faint;
+                                                    font-size: 11px;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle {
+                                                    y: 3px;
+                                                    height: 22px;
+                                                    preferred-width: rc-txt.preferred-width + 10px;
+                                                    border-radius: 4px;
+                                                    background: rc-ta.has-hover ? Theme.surface2 : transparent;
+                                                    rc-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.nav-crumb(1, crumb.path); }
+                                                    }
+                                                    rc-txt := Text {
+                                                        text: crumb.label;
+                                                        color: cidx == root.remote-crumbs.length - 1 ? Theme.text : Theme.muted;
+                                                        font-size: 11.5px;
+                                                        font-weight: cidx == root.remote-crumbs.length - 1 ? 600 : 500;
+                                                        font-family: Theme.mono-font;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 22px;
+                                        height: 22px;
+                                        icon: @image-url("../assets/icons/edit.svg");
+                                        icon-size: 11px;
+                                        tooltip: "Edit path (Ctrl+L)";
+                                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                                        clicked => { root.start-path-edit(1); }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: root.remote-path-editing;
+                                    width: 100%;
+                                    height: 100%;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 4px;
+                                        spacing: 4px;
+                                        rpath-inp := TextInput {
+                                            horizontal-stretch: 1;
+                                            single-line: true;
+                                            text <=> root.remote-path-input;
+                                            color: Theme.text;
+                                            font-size: 11.5px;
+                                            font-family: Theme.mono-font;
+                                            selection-background-color: Theme.accent-tint;
+                                            selection-foreground-color: Theme.text;
+                                            vertical-alignment: center;
+                                            accepted => {
+                                                root.nav-path-submit(1, self.text);
+                                                root.remote-path-editing = false;
+                                            }
+                                        }
+                                        RemoxIconButton {
+                                            y: (parent.height - self.height) / 2;
+                                            width: 20px;
+                                            height: 20px;
+                                            icon: @image-url("../assets/icons/close.svg");
+                                            icon-size: 10px;
+                                            clicked => { root.remote-path-editing = false; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 108px;
+                                height: 28px;
+                                rsearch-inp := RemoxInput {
+                                    height: 28px;
+                                    text <=> root.remote-search;
+                                    placeholder-text: "Filter server...";
+                                    has-icon: true;
+                                    icon: @image-url("../assets/icons/search.svg");
+                                    edited(v) => { root.search-changed(1, v); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Sortable Column Headers
+                    if !root.remote-grid : Rectangle {
+                        height: 28px;
+                        background: Theme.panel;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            SftpSortHeadCell { min-width: 56px; horizontal-stretch: 1; label: "NAME"; col-id: "name"; sort-col: root.remote-sort-col; sort-asc: root.remote-sort-asc; sort-clicked(c) => { root.sort-clicked(1, c); } }
+                            SftpSortHeadCell { width: 48px; horizontal-stretch: 0; label: "SIZE"; col-id: "size"; sort-col: root.remote-sort-col; sort-asc: root.remote-sort-asc; align-right: true; sort-clicked(c) => { root.sort-clicked(1, c); } }
+                            SftpSortHeadCell { width: 106px; horizontal-stretch: 0; label: "MODIFIED"; col-id: "modified"; sort-col: root.remote-sort-col; sort-asc: root.remote-sort-asc; align-right: true; sort-clicked(c) => { root.sort-clicked(1, c); } }
+                            SftpSortHeadCell { width: 46px; horizontal-stretch: 0; label: "OWNER"; col-id: "owner"; sort-col: root.remote-sort-col; sort-asc: root.remote-sort-asc; sort-clicked(c) => { root.sort-clicked(1, c); } }
+                        }
+                    }
+
+                    // Remote File Viewport
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.term;
+                        clip: true;
+
+                        r-empty-ta := TouchArea {
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    root.open-empty-ctx(1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    root.clear-selection(1);
+                                }
+                            }
+                        }
+
+                        if root.sftp-running && root.remote-rows.length == 0 : Text {
+                            text: "Remote folder is empty";
+                            color: Theme.faint;
+                            font-size: 12.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.sftp-running && root.remote-rows.length > 0 && !root.remote-grid : ScrollView {
+                            width: 100%;
+                            height: 100%;
+
+                            VerticalLayout {
+                                padding: 4px;
+                                spacing: 1px;
+
+                                for row[idx] in root.remote-rows : Rectangle {
+                                    height: 31px;
+                                    border-radius: 6px;
+                                    background: row.selected ? Theme.accent-tint : (rrow-ta.has-hover ? Theme.surface : transparent);
+                                    animate background { duration: Theme.motion-fast; easing: ease-out; }
+
+                                    if row.selected : Rectangle {
+                                        x: 0px;
+                                        y: 5px;
+                                        width: 2.5px;
+                                        height: parent.height - 10px;
+                                        border-radius: 2px;
+                                        background: Theme.accent;
+                                    }
+
+                                    rrow-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.row-clicked(1, idx); }
+                                        double-clicked => { root.row-double-clicked(1, idx); }
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                root.open-row-ctx(1, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+
+                                        SftpKindIcon {
+                                            y: (parent.height - self.height) / 2;
+                                            kind: row.kind;
+                                        }
+                                        Text {
+                                            min-width: 56px;
+                                            horizontal-stretch: 1;
+                                            text: row.name;
+                                            color: Theme.text;
+                                            font-size: 12.5px;
+                                            font-weight: row.is_dir ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            width: 48px;
+                                            text: row.size_text;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 106px;
+                                            text: row.modified_text;
+                                            color: Theme.faint;
+                                            font-size: 11px;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 46px;
+                                            text: row.owner != "" ? row.owner : "-";
+                                            color: Theme.faint;
+                                            font-size: 11px;
+                                            font-family: Theme.mono-font;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.sftp-running && root.remote-rows.length > 0 && root.remote-grid : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-height: ceil(root.remote-rows.length / 3) * 86px + 12px;
+
+                            for row[idx] in root.remote-rows : Rectangle {
+                                x: 8px + mod(idx, 3) * ((parent.width - 24px) / 3);
+                                y: 8px + floor(idx / 3) * 86px;
+                                width: max(84px, (parent.width - 36px) / 3);
+                                height: 78px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: row.selected ? Theme.accent : (rgrid-ta.has-hover ? Theme.border : transparent);
+                                background: row.selected ? Theme.accent-tint : (rgrid-ta.has-hover ? Theme.surface : Theme.panel);
+                                animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                rgrid-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.row-clicked(1, idx); }
+                                    double-clicked => { root.row-double-clicked(1, idx); }
+                                    pointer-event(ev) => {
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            root.open-row-ctx(1, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 5px;
+                                    alignment: center;
+
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        SftpKindIcon { width: 22px; height: 22px; kind: row.kind; }
+                                    }
+                                    Text {
+                                        text: row.name;
+                                        color: Theme.text;
+                                        font-size: 11.5px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.is_dir ? "Folder" : row.size_text;
+                                        color: Theme.faint;
+                                        font-size: 10px;
+                                        font-family: Theme.mono-font;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // SFTP stopped / connecting overlay card
+                        if !root.sftp-running : Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: Theme.bg;
+
+                            Rectangle {
+                                width: 310px;
+                                height: stop-card.preferred-height;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 12px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.panel;
+                                drop-shadow-blur: 12px;
+                                drop-shadow-color: Theme.light-mode ? #19233318 : #00000060;
+
+                                stop-card := VerticalLayout {
+                                    padding: 20px;
+                                    spacing: 10px;
+                                    alignment: center;
+
+                                    Text {
+                                        text: root.sftp-connecting ? "Opening SFTP channel..." : "SFTP stopped";
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.sftp-connecting
+                                            ? "Negotiating SFTP v3 subsystem on the active SSH session."
+                                            : "Start the SFTP subsystem to browse, upload, and download server files.";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                    if !root.sftp-connecting : HorizontalLayout {
+                                        alignment: center;
+                                        padding-top: 4px;
+                                        RemoxButton {
+                                            text: "Start SFTP";
+                                            primary: true;
+                                            height: 32px;
+                                            has-icon: true;
+                                            icon: @image-url("../assets/icons/play.svg");
+                                            clicked => { root.toggle-sftp-running(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Remote Pane Footer + Selection Action Bar
+                    Rectangle {
+                        height: 36px;
+                        background: Theme.surface;
+                        border-width: 0px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 6px;
+
+                            if root.remote-selected-count == 0 : Text {
+                                text: root.remote-summary;
+                                color: Theme.faint;
+                                font-size: 11px;
+                                font-family: Theme.mono-font;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if root.remote-selected-count > 0 : Text {
+                                text: root.remote-selected-label != ""
+                                    ? root.remote-selected-label
+                                    : (root.remote-selected-count + " selected · " + root.remote-selected-size);
+                                color: Theme.text;
+                                font-size: 11px;
+                                font-family: Theme.mono-font;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if root.remote-selected-count > 0 : HorizontalLayout {
+                                spacing: 5px;
+                                Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    preferred-width: dn-row.preferred-width;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.sftp-running ? (dn-ta.has-hover ? (Theme.light-mode ? #15803d : #4ade80) : Theme.green) : Theme.border;
+                                    background: root.sftp-running ? (dn-ta.has-hover ? (Theme.light-mode ? #18724536 : #34d39940) : Theme.green-tint) : Theme.surface;
+                                    opacity: root.sftp-running ? 1.0 : 0.45;
+                                    drop-shadow-blur: root.sftp-running ? 8px : 0px;
+                                    drop-shadow-color: (root.sftp-running && dn-ta.has-hover) ? (Theme.light-mode ? #18724566 : #34d39994) : transparent;
+                                    animate background, border-color, drop-shadow-color { duration: Theme.motion-fast; easing: ease-out; }
+                                    dn-ta := TouchArea {
+                                        enabled: root.sftp-running;
+                                        mouse-cursor: self.enabled ? pointer : default;
+                                        clicked => { root.download-selected(); }
+                                    }
+                                    dn-row := HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 10px;
+                                        spacing: 5px;
+                                        Image {
+                                            width: 12px; height: 12px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: @image-url("../assets/icons/download.svg");
+                                            colorize: Theme.green;
+                                        }
+                                        Text {
+                                            text: "Download";
+                                            color: Theme.text;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                RemoxButton {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    text: "Delete";
+                                    danger: true;
+                                    has-icon: true;
+                                    icon: @image-url("../assets/icons/trash.svg");
+                                    icon-size: 12px;
+                                    enabled: root.sftp-running;
+                                    clicked => { root.delete-selected(1); }
+                                }
+                                RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 24px;
+                                    height: 24px;
+                                    icon: @image-url("../assets/icons/close.svg");
+                                    icon-size: 11px;
+                                    clicked => { root.clear-selection(1); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. COLLAPSIBLE TRANSFER QUEUE
+        Rectangle {
+            background: transparent;
+            border-width: 0px;
+
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 8px;
+                spacing: 0px;
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.panel;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 0px;
+                        spacing: 0px;
+
+                        Rectangle {
+                            height: 34px;
+                            background: Theme.surface;
+                            border-width: 0px;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/icons/history.svg");
+                            colorize: Theme.muted;
+                        }
+                        Text {
+                            text: "TRANSFER QUEUE";
+                            color: Theme.text;
+                            font-size: 10.5px;
+                            font-weight: 700;
+                            letter-spacing: 0.7px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            height: 20px;
+                            preferred-width: qb-txt.preferred-width + 14px;
+                            border-radius: 10px;
+                            background: root.transfers.length > 0 ? Theme.green-tint : Theme.surface2;
+                            qb-txt := Text {
+                                text: root.queue-badge;
+                                color: root.transfers.length > 0 ? Theme.green : Theme.faint;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        if root.transfers.length > 0 : RemoxButton {
+                            y: (parent.height - self.height) / 2;
+                            height: 25px;
+                            text: "Clear done";
+                            has-icon: true;
+                            icon: @image-url("../assets/icons/trash.svg");
+                            icon-size: 11px;
+                            clicked => { root.clear-done-transfers(); }
+                        }
+
+                        RemoxIconButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 24px;
+                            height: 24px;
+                            icon: root.queue-collapsed ? @image-url("../assets/icons/chevron-right.svg") : @image-url("../assets/icons/chevron-down.svg");
+                            icon-size: 12px;
+                            clicked => { root.queue-collapsed = !root.queue-collapsed; }
+                        }
+                    }
+                }
+
+                // Animated collapsible drawer body
+                Rectangle {
+                    height: root.queue-collapsed || root.transfers.length == 0
+                        ? 0px
+                        : min(132px, root.transfers.length * 42px + 8px);
+                    clip: true;
+                    animate height { duration: Theme.motion-normal; easing: ease-out; }
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 4px;
+
+                            for tr in root.transfers : Rectangle {
+                                height: 38px;
+                                border-radius: 7px;
+                                border-width: 0px;
+                                background: Theme.bg;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    spacing: 10px;
+
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 6px;
+                                        background: tr.is_upload ? Theme.accent-tint : Theme.green-tint;
+                                        Image {
+                                            width: 13px;
+                                            height: 13px;
+                                            x: 5.5px;
+                                            y: 5.5px;
+                                            source: tr.is_upload ? @image-url("../assets/icons/upload.svg") : @image-url("../assets/icons/download.svg");
+                                            colorize: tr.is_upload ? Theme.accent2 : Theme.green;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        width: 210px;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: tr.name;
+                                                color: Theme.text;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Rectangle {
+                                                y: (parent.height - self.height) / 2;
+                                                height: 16px;
+                                                horizontal-stretch: 0;
+                                                preferred-width: kind-lbl.preferred-width + 10px;
+                                                border-radius: 4px;
+                                                background: tr.is_dir ? Theme.accent-tint : Theme.surface2;
+                                                kind-lbl := Text {
+                                                    text: tr.is_dir ? "FOLDER" : "FILE";
+                                                    color: tr.is_dir ? Theme.accent2 : Theme.muted;
+                                                    font-size: 8.5px;
+                                                    font-weight: 700;
+                                                    letter-spacing: 0.5px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Text { text: tr.route_text; color: Theme.faint; font-size: 10.5px; font-family: Theme.mono-font; overflow: elide; }
+                                    }
+
+                                    // Progress track
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 4px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 2px;
+                                        background: Theme.surface2;
+                                        clip: true;
+
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width * clamp(tr.progress, 0.0, 1.0);
+                                            height: 100%;
+                                            border-radius: 2px;
+                                            background: tr.status == "done" ? Theme.green
+                                                : tr.status == "paused" ? Theme.amber
+                                                : (tr.status == "failed" || tr.status == "cancelled") ? Theme.red
+                                                : Theme.accent;
+                                            animate width { duration: Theme.motion-fast; easing: ease-out; }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        width: 120px;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text {
+                                            text: tr.detail_text;
+                                            color: tr.status == "failed" ? Theme.red : Theme.text;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: tr.meta_text;
+                                            color: Theme.faint;
+                                            font-size: 10px;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    if tr.status == "running" || tr.status == "paused" || tr.status == "queued" : RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 24px;
+                                        height: 24px;
+                                        icon: tr.status == "paused" ? @image-url("../assets/icons/play.svg") : @image-url("../assets/icons/pause.svg");
+                                        icon-size: 11px;
+                                        clicked => { root.toggle-transfer-pause(tr.id); }
+                                    }
+                                    RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 24px;
+                                        height: 24px;
+                                        icon: @image-url("../assets/icons/close.svg");
+                                        icon-size: 11px;
+                                        clicked => { root.cancel-transfer(tr.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+            }
+        }
+
+        // 4. BOTTOM STATUS BAR
+        Rectangle {
+            height: 34px;
+            background: Theme.chrome-top;
+            border-width: 0px;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                RemoxButton {
+                    y: (parent.height - self.height) / 2;
+                    height: 24px;
+                    text: root.sftp-running ? "Stop SFTP" : "Start SFTP";
+                    has-icon: true;
+                    icon: root.sftp-running ? @image-url("../assets/icons/stop.svg") : @image-url("../assets/icons/play.svg");
+                    icon-size: 11px;
+                    clicked => { root.toggle-sftp-running(); }
+                }
+
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 22px;
+                    horizontal-stretch: 0;
+                    preferred-width: st-row.preferred-width;
+                    border-radius: 11px;
+                    background: root.sftp-status-kind == 2 ? Theme.green-tint
+                        : root.sftp-status-kind == 1 ? Theme.amber-tint
+                        : root.sftp-status-kind == 3 ? Theme.red-tint
+                        : Theme.surface;
+                    st-row := HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background: root.sftp-status-kind == 2 ? Theme.green
+                                : root.sftp-status-kind == 1 ? Theme.amber
+                                : root.sftp-status-kind == 3 ? Theme.red
+                                : Theme.faint;
+                        }
+                        Text {
+                            text: root.sftp-status-label;
+                            color: root.sftp-status-kind == 2 ? Theme.green
+                                : root.sftp-status-kind == 1 ? Theme.amber
+                                : root.sftp-status-kind == 3 ? Theme.red
+                                : Theme.muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Shortcut hint chips
+                HorizontalLayout {
+                    spacing: 5px;
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F2"; }
+                    Text { text: "rename"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Del"; }
+                    Text { text: "delete"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F5"; }
+                    Text { text: "refresh"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Ctrl+A"; }
+                    Text { text: "select all"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Esc"; }
+                    Text { text: "clear"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.footer-right-summary;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-family: Theme.mono-font;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}
+
+export component SftpAccessModal inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> login-user: "";
+    in-out property <int> selected-mode: 0; // 0=login, 1=root-sudo, 2=root-su, 3=other-sudo
+    in-out property <string> su-password: "";
+    in-out property <string> other-account: "";
+    in-out property <bool> remember-for-session: true;
+    callback close-requested();
+    callback apply();
+
+    width: 100%;
+    height: 100%;
+    visible: root.open || self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    background: Theme.backdrop;
+    animate opacity { duration: Theme.motion-modal; easing: ease-out; }
+
+    TouchArea {
+        enabled: root.open;
+        clicked => { root.close-requested(); }
+    }
+
+    Rectangle {
+        width: 440px;
+        height: card.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: Theme.motion-modal; easing: ease-out; }
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.panel;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.light-mode ? #19233326 : #00000080;
+
+        TouchArea { enabled: root.open; }
+
+        card := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Open server files as";
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                RemoxIconButton {
+                    icon: @image-url("../assets/icons/close.svg");
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            Text {
+                text: "Choose which server account owns the SFTP subsystem channel.";
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            for opt in [
+                { id: 0, title: "Login account (" + (root.login-user != "" ? root.login-user : "ssh user") + ")", sub: "Default SFTP subsystem using your SSH login user" },
+                { id: 1, title: "Root via sudo", sub: "Runs sudo -n sftp-server for root-owned paths" },
+                { id: 2, title: "Root via su", sub: "Authenticates with root password via su" },
+                { id: 3, title: "Other user via sudo", sub: "Runs sudo -n -u <account> sftp-server" },
+            ] : Rectangle {
+                height: 52px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.selected-mode == opt.id ? Theme.accent : Theme.border;
+                background: root.selected-mode == opt.id ? Theme.accent-tint : (opt-ta.has-hover ? Theme.surface2 : Theme.surface);
+                animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                opt-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.selected-mode = opt.id; }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 16px;
+                        height: 16px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 8px;
+                        border-width: 2px;
+                        border-color: root.selected-mode == opt.id ? Theme.accent : Theme.faint;
+                        background: transparent;
+
+                        if root.selected-mode == opt.id : Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            x: 4px;
+                            y: 4px;
+                            border-radius: 4px;
+                            background: Theme.accent2;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: opt.title; color: Theme.text; font-size: 12.5px; font-weight: 600; }
+                        Text { text: opt.sub; color: Theme.faint; font-size: 11px; overflow: elide; }
+                    }
+                }
+            }
+
+            if root.selected-mode == 2 : VerticalLayout {
+                spacing: 4px;
+                Text { text: "Root password"; color: Theme.muted; font-size: 11.5px; font-weight: 600; }
+                RemoxInput {
+                    text <=> root.su-password;
+                    placeholder-text: "Enter root password...";
+                    input-type: InputType.password;
+                    accepted => { root.apply(); }
+                }
+            }
+
+            if root.selected-mode == 3 : VerticalLayout {
+                spacing: 4px;
+                Text { text: "Target username"; color: Theme.muted; font-size: 11.5px; font-weight: 600; }
+                RemoxInput {
+                    text <=> root.other-account;
+                    placeholder-text: "e.g. www-data";
+                    font-family: Theme.mono-font;
+                    accepted => { root.apply(); }
+                }
+            }
+
+            ThemeCheckBox {
+                checked <=> root.remember-for-session;
+                text: "Remember for this session";
+            }
+
+            HorizontalLayout {
+                padding-top: 4px;
+                alignment: end;
+                spacing: 8px;
+
+                RemoxButton {
+                    text: "Cancel";
+                    height: 34px;
+                    clicked => { root.close-requested(); }
+                }
+                RemoxButton {
+                    text: "Apply & reopen SFTP";
+                    primary: true;
+                    height: 34px;
+                    clicked => { root.apply(); }
+                }
+            }
+        }
+    }
+}
+
+export component SftpPromptModal inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title-text: "";
+    in property <string> message-text: "";
+    in property <string> confirm-label: "Confirm";
+    in property <bool> danger: false;
+    in property <bool> show-input: false;
+    in-out property <string> input-text: "";
+    in property <string> error-text: "";
+    callback close-requested();
+    callback confirm();
+
+    width: 100%;
+    height: 100%;
+    visible: root.open || self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    background: Theme.backdrop;
+    animate opacity { duration: Theme.motion-modal; easing: ease-out; }
+
+    TouchArea {
+        enabled: root.open;
+        clicked => { root.close-requested(); }
+    }
+
+    Rectangle {
+        width: 400px;
+        height: pcard.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (root.open ? 0px : 10px);
+        animate y { duration: Theme.motion-modal; easing: ease-out; }
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.panel;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.light-mode ? #19233326 : #00000080;
+
+        TouchArea { enabled: root.open; }
+
+        pcard := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.title-text;
+                    color: Theme.text;
+                    font-size: 14.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                RemoxIconButton {
+                    icon: @image-url("../assets/icons/close.svg");
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            if root.message-text != "" : Text {
+                text: root.message-text;
+                color: Theme.muted;
+                font-size: 12.5px;
+                wrap: word-wrap;
+            }
+
+            if root.show-input : RemoxInput {
+                text <=> root.input-text;
+                placeholder-text: "Enter name...";
+                has-error: root.error-text != "";
+                accepted => { root.confirm(); }
+            }
+
+            if root.error-text != "" : Text {
+                text: root.error-text;
+                color: Theme.red;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                padding-top: 4px;
+                alignment: end;
+                spacing: 8px;
+
+                RemoxButton {
+                    text: "Cancel";
+                    height: 32px;
+                    clicked => { root.close-requested(); }
+                }
+                RemoxButton {
+                    text: root.confirm-label;
+                    primary: !root.danger;
+                    danger: root.danger;
+                    height: 32px;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}

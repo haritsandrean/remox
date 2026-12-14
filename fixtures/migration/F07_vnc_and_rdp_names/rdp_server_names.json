@@ -1,0 +1,7 @@
+{
+  "198.51.100.20": "LAB-JUMP01",
+  "203.0.113.21": "WIN-BOX02.example.test",
+  "192.0.2.92": "THISLABELISTOOLONGFORNETBIOS",
+  "192.0.2.90": "12345",
+  "192.0.2.91": "invalid host!"
+}

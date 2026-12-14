@@ -1,0 +1,3012 @@
+import { ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
+import {
+    Theme, RemoxButton, RemoxIconButton, RemoxInput, ThemeSwitch, KbdChip,
+    SidebarSessionRow, CredRow, SnippetRow, TabItemRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
+    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow
+} from "theme.slint";
+export { Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem, SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow }
+import {
+    QuickConnectModal, SessionEditorModal, VaultUnlockModal, CredentialModal, HostKeyModal,
+    MfaModal, PasteReviewModal, ImportModal, AboutModal, FolderActionModal,
+    CommandPaletteModal, ContextMenuOverlay, QuitConfirmModal
+} from "modals.slint";
+import { SftpWorkspace, SftpAccessModal, SftpPromptModal } from "sftp.slint";
+
+export component AppWindow inherits Window {
+    title: "Remox";
+    icon: @image-url("../assets/remox-icon.png");
+    no-frame: true;
+    preferred-width: 1360px;
+    preferred-height: 820px;
+    min-width: 900px;
+    min-height: 560px;
+    background: Theme.chrome-top;
+    default-font-family: Theme.ui-font;
+    animate background { duration: Theme.motion-normal; easing: ease-out; }
+
+    // State navigasi & tata letak
+    in-out property <bool> sidebar-open: true;
+    in-out property <bool> details-hidden: false;
+    in-out property <bool> focus-mode: false;
+    in-out property <string> sidebar-filter: "all"; // all | favorites | recent
+    in-out property <string> search-query: "";
+    in-out property <bool> credentials-collapsed: false;
+    in-out property <bool> vault-exists: false;
+    in-out property <bool> vault-damaged: false;
+    in-out property <bool> vault-unlocked: false;
+    in-out property <bool> vault-busy: false;
+    in-out property <string> vault-status-msg: "";
+    in-out property <bool> reduced-motion-enabled: false;
+    in-out property <bool> window-maximized: false;
+    in-out property <string> active-session-id: "";
+    in-out property <string> term-font-size-label: "13 pt";
+
+    // Tooltip state (beUI Tooltip)
+    private property <bool> tip-open: false;
+    private property <string> tip-text: "";
+    private property <length> tip-x: 0px;
+    private property <length> tip-y: 0px;
+
+    // Context Menu Dropdown (beUI)
+    in-out property <bool> ctx-open: false;
+    in-out property <length> ctx-x: 0px;
+    in-out property <length> ctx-y: 0px;
+    in-out property <[CtxMenuItem]> ctx-items: [];
+
+    // Animated Toast Stack
+    in-out property <[ToastRow]> toasts: [];
+    in-out property <int> toast-overflow: 0;
+
+    // Popover pengaturan terminal lokal
+    private property <bool> settings-open: false;
+
+    // Daftar sidebar
+    in-out property <[SidebarSessionRow]> sidebar-rows: [];
+    in-out property <string> selected-session-id: "";
+    in-out property <[CredRow]> cred-rows: [];
+    in-out property <[SnippetRow]> snippet-rows: [];
+
+    // Workspace recovery
+    in-out property <int> recovery-count: 0;
+    in-out property <bool> recovery-dismissed: false;
+
+    // Multi-tab aktif
+    in-out property <[TabItemRow]> tabs: [];
+    in-out property <int> active-tab-idx: -1;
+    in-out property <string> active-tab-title: "";
+    in-out property <string> active-tab-host: "";
+    in-out property <string> active-tab-user: "";
+    in-out property <string> active-tab-auth: "";
+    in-out property <string> active-tab-proto: "ssh";
+    in-out property <bool> active-tab-is-rdp: false;
+    in-out property <bool> active-tab-is-vnc: false;
+    in-out property <bool> active-tab-vnc-view-only: false;
+    in-out property <string> vnc-scaling-mode: "fit";
+    property <bool> active-tab-is-desktop: root.active-tab-is-rdp || root.active-tab-is-vnc;
+    in-out property <int> active-tab-status-kind: 0;
+    in-out property <string> active-tab-status-label: "Idle";
+    in-out property <string> active-tab-detail-msg: "";
+    in-out property <string> active-tab-security-info: "-";
+    in-out property <string> active-tab-log-path: "-";
+    in-out property <string> active-tab-notes: "";
+    in-out property <bool> active-tab-recording: false;
+
+    // Viewport & fokus
+    in-out property <image> ssh-image;
+    in-out property <image> rdp-image;
+    in-out property <bool> rdp-smart-sizing: true;
+    in-out property <length> rdp-actual-w: 960px;
+    in-out property <length> rdp-actual-h: 600px;
+    in-out property <bool> ssh-stage-focused: false;
+    in-out property <bool> rdp-stage-focused: false;
+    out property <length> stage-x: stage-container.absolute-position.x;
+    out property <length> stage-y: stage-container.absolute-position.y;
+    out property <length> stage-w: stage-container.width;
+    out property <length> stage-h: stage-container.height;
+
+    // Find bar terminal
+    in-out property <bool> find-open: false;
+    in-out property <string> find-query: "";
+    in-out property <string> find-count-text: "0 matches";
+
+    // Bottom status telemetry
+    in-out property <string> status-text: "Ready. Select a profile in the sidebar or click Quick Connect.";
+    in-out property <string> renderer-badge: "Software";
+    in-out property <string> renderer-pref: "software";
+    in-out property <string> dpi-badge: "DPI: 100%";
+    in-out property <string> perf-badge: "UI p95: 0.0 ms";
+    in-out property <string> term-theme-label: "Graphite";
+    in-out property <string> data-dir-display: "";
+
+    // Modal visibility
+    in-out property <bool> show-quick-connect: false;
+    in-out property <bool> show-session-editor: false;
+    in-out property <bool> show-vault-modal: false;
+    in-out property <bool> show-cred-modal: false;
+    in-out property <bool> show-hostkey-modal: false;
+    in-out property <bool> show-mfa-modal: false;
+    in-out property <bool> show-paste-modal: false;
+    in-out property <bool> show-import-modal: false;
+    in-out property <bool> show-about-modal: false;
+    in-out property <bool> show-folder-modal: false;
+    in-out property <string> folder-modal-mode: "new";
+    in-out property <string> folder-modal-target: "";
+    in-out property <string> folder-modal-input: "";
+    in-out property <string> folder-modal-summary: "";
+    in-out property <string> folder-modal-error: "";
+    in-out property <bool> show-command-palette: false;
+
+    // Properti SFTP Dual-Pane
+    in-out property <bool> sftp-open: false;
+    in-out property <string> sftp-mode-label: "login";
+    in-out property <bool> sftp-follow-terminal: true;
+    in-out property <bool> sftp-sync-browse: false;
+    in-out property <bool> sftp-running: false;
+    in-out property <bool> sftp-connecting: false;
+    in-out property <int> sftp-status-kind: 0;
+    in-out property <string> sftp-status-label: "Stopped";
+    in-out property <string> sftp-local-free-summary: "";
+    in-out property <string> sftp-local-path-text: "";
+    in-out property <bool> sftp-local-path-editing: false;
+    in-out property <string> sftp-local-path-input: "";
+    in-out property <[SftpCrumb]> sftp-local-crumbs: [];
+    in-out property <string> sftp-local-search: "";
+    in-out property <string> sftp-local-sort-col: "name";
+    in-out property <bool> sftp-local-sort-asc: true;
+    in-out property <bool> sftp-local-grid: false;
+    in-out property <[SftpFileRow]> sftp-local-rows: [];
+    in-out property <string> sftp-local-summary: "0 items";
+    in-out property <int> sftp-local-selected-count: 0;
+    in-out property <string> sftp-local-selected-size: "0 B";
+    in-out property <string> sftp-local-selected-label: "";
+    in-out property <string> sftp-remote-free-summary: "";
+    in-out property <string> sftp-remote-path-text: "";
+    in-out property <bool> sftp-remote-path-editing: false;
+    in-out property <string> sftp-remote-path-input: "";
+    in-out property <[SftpCrumb]> sftp-remote-crumbs: [];
+    in-out property <string> sftp-remote-search: "";
+    in-out property <string> sftp-remote-sort-col: "name";
+    in-out property <bool> sftp-remote-sort-asc: true;
+    in-out property <bool> sftp-remote-grid: false;
+    in-out property <[SftpFileRow]> sftp-remote-rows: [];
+    in-out property <string> sftp-remote-summary: "0 items";
+    in-out property <int> sftp-remote-selected-count: 0;
+    in-out property <string> sftp-remote-selected-size: "0 B";
+    in-out property <string> sftp-remote-selected-label: "";
+    out property <bool> sftp-text-input-focused: sftp-ws.text-input-focused;
+    in-out property <[SftpTransferRow]> sftp-transfers: [];
+    in-out property <string> sftp-queue-badge: "0 queued";
+    in-out property <bool> sftp-queue-collapsed: false;
+    in-out property <string> sftp-footer-right-summary: "";
+    in-out property <bool> show-sftp-access-modal: false;
+    in-out property <int> sftp-access-mode: 0;
+    in-out property <string> sftp-access-su-pw: "";
+    in-out property <string> sftp-access-other-user: "";
+    in-out property <bool> sftp-access-remember: true;
+    in-out property <bool> show-sftp-prompt-modal: false;
+    in-out property <string> sftp-prompt-title: "";
+    in-out property <string> sftp-prompt-message: "";
+    in-out property <string> sftp-prompt-confirm-label: "Confirm";
+    in-out property <bool> sftp-prompt-danger: false;
+    in-out property <bool> sftp-prompt-show-input: false;
+    in-out property <string> sftp-prompt-input: "";
+    in-out property <string> sftp-prompt-error: "";
+
+    // Properti konfirmasi keluar saat sesi/transfer masih aktif
+    in-out property <bool> show-quit-modal: false;
+    in-out property <string> quit-lead-text: "";
+    in-out property <[QuitSessionRow]> quit-rows: [];
+    in-out property <string> quit-busy-text: "";
+    in-out property <bool> quit-show-restore-note: false;
+
+    // Properti Quick Connect
+    in-out property <string> qc-proto: "ssh";
+    in-out property <string> qc-conn: "";
+    in-out property <string> qc-host: "";
+    in-out property <string> qc-port: "22";
+    in-out property <string> qc-user: "";
+    in-out property <string> qc-password: "";
+    in-out property <string> qc-cred-id: "";
+    in-out property <bool> qc-save: false;
+    in-out property <string> qc-save-name: "";
+    in-out property <string> qc-error-msg: "";
+
+    // Properti Session Editor
+    in-out property <bool> se-is-new: true;
+    in-out property <string> se-id: "";
+    in-out property <int> se-active-tab: 0;
+    in-out property <string> se-name: "";
+    in-out property <string> se-color: "#2f81f7";
+    in-out property <string> se-proto: "ssh";
+    in-out property <string> se-folder: "";
+    in-out property <[string]> se-folder-options: [];
+    in-out property <bool> se-folder-picker-open: false;
+    in-out property <string> se-host: "";
+    in-out property <string> se-port: "22";
+    in-out property <string> se-user: "";
+    in-out property <string> se-auth-type: "password";
+    in-out property <string> se-cred-id: "";
+    in-out property <string> se-key-file: "";
+    in-out property <string> se-password: "";
+    in-out property <bool> se-no-auto-log: false;
+    in-out property <bool> se-keep-alive: true;
+    in-out property <string> se-keep-alive-sec: "30";
+    in-out property <string> se-terminal-type: "xterm-256color";
+    in-out property <bool> se-compression: false;
+    in-out property <bool> se-agent-forward: false;
+    in-out property <bool> se-legacy-algos: false;
+    in-out property <string> se-ssh-options: "";
+    in-out property <string> se-post-login-cmd: "";
+    in-out property <string> se-post-login-delay: "800";
+    in-out property <string> se-elevate-method: "sudo";
+    in-out property <bool> se-auto-sudo: false;
+    in-out property <string> se-sudo-cmd: "sudo -i";
+    in-out property <bool> se-sudo-use-saved-pw: true;
+    in-out property <bool> se-sftp-sudo: false;
+    in-out property <bool> se-auto-reconnect: false;
+    in-out property <string> se-reconnect-delay: "5";
+    in-out property <string> se-reconnect-max: "5";
+    in-out property <string> se-rdp-resolution: "auto";
+    in-out property <string> se-rdp-scale: "auto";
+    in-out property <string> se-rdp-keyboard: "local";
+    in-out property <bool> se-rdp-clipboard: true;
+    in-out property <bool> se-rdp-drives: false;
+    in-out property <string> se-vnc-scaling: "fit";
+    in-out property <bool> se-vnc-view-only: false;
+    in-out property <bool> se-vnc-clipboard: true;
+    in-out property <string> se-serial-port: "COM3";
+    in-out property <string> se-baud: "9600";
+    in-out property <string> se-data-bits: "8";
+    in-out property <string> se-parity: "N";
+    in-out property <string> se-stop-bits: "1";
+    in-out property <string> se-flow-control: "none";
+    in-out property <[string]> se-serial-ports: [];
+    in-out property <string> se-notes: "";
+    in-out property <string> se-error-msg: "";
+
+    // Properti Vault / HostKey / MFA / Paste / Import / Palette
+    in-out property <string> vault-master-input: "";
+    in-out property <string> vault-confirm-input: "";
+    in-out property <string> new-cred-name: "";
+    in-out property <string> new-cred-user: "";
+    in-out property <string> new-cred-auth: "password";
+    in-out property <string> new-cred-pass: "";
+    in-out property <string> new-cred-key-file: "";
+    in-out property <string> new-cred-key-pass: "";
+
+    in-out property <string> palette-query: "";
+    in-out property <[PaletteRow]> palette-rows: [];
+    in-out property <int> palette-selected-idx: 0;
+
+    in-out property <bool> hk-is-mismatch: false;
+    in-out property <string> hk-host-entry: "";
+    in-out property <string> hk-algo: "";
+    in-out property <string> hk-fingerprint: "";
+    in-out property <string> hk-old-snippet: "";
+    in-out property <string> hk-kind: "ssh";
+
+    in-out property <string> mfa-title: "";
+    in-out property <string> mfa-instructions: "";
+    in-out property <[MfaPromptRow]> mfa-prompts: [];
+    in-out property <string> mfa-answer-0: "";
+    in-out property <string> mfa-answer-1: "";
+
+    in-out property <string> paste-summary: "";
+    in-out property <string> paste-preview: "";
+
+    in-out property <string> import-modal-mode: "import";
+    in-out property <string> import-format: "netshell";
+    in-out property <string> import-source-path: "";
+    in-out property <string> import-master-password: "";
+    in-out property <string> export-dest-path: "";
+    in-out property <string> import-report-text: "Select format and path, then inspect or import your sessions.";
+
+    // Callbacks sidebar & UI
+    callback toggle-ui-theme();
+    callback toggle-sidebar();
+    callback toggle-focus-mode();
+    callback toggle-details();
+    callback filter-changed(string);
+    callback search-changed(string);
+    callback toggle-folder(string);
+    callback toggle-favorite(string);
+    callback open-session(string);
+    callback open-new-session-editor();
+    callback open-edit-session-editor(string);
+    callback toggle-credentials-drawer();
+    callback restore-workspace();
+    callback dismiss-workspace();
+
+    // Callbacks tabs & toolbar
+    callback select-tab(int);
+    callback close-tab(int);
+    callback duplicate-tab(int);
+    callback reconnect-active-tab();
+    callback cycle-terminal-theme();
+    callback adjust-terminal-font(int);
+    callback toggle-active-recording();
+    callback update-find-query(string);
+    callback close-find-bar();
+    callback send-snippet(string);
+    callback rdp-send-cad();
+    callback open-rdp-keys-menu(length, length);
+    callback toggle-rdp-smart-sizing();
+    callback toggle-vnc-view-only();
+
+    // Callbacks interaksi stage SSH / RDP
+    callback ssh-pointer-down(float, float);
+    callback ssh-pointer-move(float, float);
+    callback ssh-pointer-up(float, float);
+    callback ssh-scroll(float);
+    callback rdp-pointer-move(float, float);
+    callback rdp-pointer-button(int, bool);
+    callback rdp-pointer-wheel(float, float);
+
+    // Callbacks window frameless & context menu & modals
+    callback start-window-drag();
+    callback start-window-resize(int);
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close();
+    callback open-app-menu(length, length);
+    callback open-sidebar-ctx(length, length);
+    callback open-session-ctx(string, length, length);
+    callback open-folder-ctx(string, length, length);
+    callback open-tab-ctx(int, length, length);
+    callback ctx-action(string);
+    callback close-ctx();
+    callback apply-reduced-motion-changed(bool);
+    callback set-renderer-pref(string);
+    callback open-vault-or-creds();
+    callback vault-modal-closed();
+    callback open-command-palette();
+    callback palette-query-changed(string);
+    callback palette-execute(string);
+    callback dismiss-toast(int);
+    callback submit-quick-connect();
+    callback save-session-editor();
+    callback duplicate-from-editor();
+    callback delete-from-editor();
+    callback open-vault-from-editor();
+    callback scan-serial-ports();
+    callback request-new-folder-from-editor();
+    callback submit-folder-modal();
+    callback vault-unlock-or-create();
+    callback vault-reset-create();
+    callback vault-lock();
+    callback vault-add-cred();
+    callback vault-delete-cred(string);
+    callback hostkey-decide(int); // 0 = reject, 1 = once, 2 = pin
+    callback mfa-submit();
+    callback mfa-cancel();
+
+    // Callbacks SFTP
+    callback toggle-sftp-mode();
+    callback sftp-open-access-modal();
+    callback sftp-toggle-follow-terminal();
+    callback sftp-toggle-sync-browse();
+    callback sftp-request-new-folder(int);
+    callback sftp-open-overflow(length, length);
+    callback sftp-open-pane-menu(int, length, length);
+    callback sftp-toggle-pane-view(int, bool);
+    callback sftp-nav-back(int);
+    callback sftp-nav-forward(int);
+    callback sftp-nav-up(int);
+    callback sftp-nav-refresh(int);
+    callback sftp-nav-home(int);
+    callback sftp-nav-crumb(int, string);
+    callback sftp-nav-path-submit(int, string);
+    callback sftp-search-changed(int, string);
+    callback sftp-sort-clicked(int, string);
+    callback sftp-row-clicked(int, int);
+    callback sftp-row-double-clicked(int, int);
+    callback sftp-open-row-ctx(int, int, length, length);
+    callback sftp-open-empty-ctx(int, length, length);
+    callback sftp-clear-selection(int);
+    callback sftp-upload-selected();
+    callback sftp-download-selected();
+    callback sftp-delete-selected(int);
+    callback sftp-toggle-transfer-pause(string);
+    callback sftp-cancel-transfer(string);
+    callback sftp-clear-done-transfers();
+    callback sftp-toggle-running();
+    callback sftp-access-apply();
+    callback sftp-prompt-confirm();
+    callback paste-confirm();
+    callback paste-cancel();
+    callback import-format-changed(string);
+    callback import-browse();
+    callback export-browse();
+    callback import-dry-run();
+    callback import-apply();
+    callback export-bundle-apply();
+    callback quit-confirm();
+    callback quit-cancel();
+
+    // Sinkronkan skema warna widget bawaan dengan Theme.light-mode agar kontras terjaga di OS terang/gelap.
+    public function apply-color-scheme(light: bool) {
+        Theme.light-mode = light;
+        Palette.color-scheme = light ? ColorScheme.light : ColorScheme.dark;
+    }
+
+    public function focus-sftp-path-edit(pane: int) {
+        sftp-ws.start-path-edit(pane);
+    }
+
+    public function ensure-tab-visible(idx: int) {
+        if (tab-flick.content-width <= tab-flick.width) {
+            tab-flick.content-x = 0px;
+            return;
+        }
+        if (idx * 152px < -tab-flick.content-x) {
+            tab-flick.content-x = max(-(tab-flick.content-width - tab-flick.width), min(0px, -(idx * 152px)));
+        } else if ((idx + 1) * 152px > -tab-flick.content-x + tab-flick.width) {
+            tab-flick.content-x = max(-(tab-flick.content-width - tab-flick.width), min(0px, -((idx + 1) * 152px - tab-flick.width)));
+        }
+    }
+
+    public function apply-reduced-motion(reduced: bool) {
+        root.reduced-motion-enabled = reduced;
+        Theme.reduced-motion = reduced;
+    }
+
+    public function focus-palette-search() {
+        pal-modal.focus-search();
+    }
+
+    public function preview-tooltip(show: bool, txt: string, tx: length, ty: length) {
+        root.set-tip(show, txt, tx, ty);
+    }
+
+    function set-tip(show: bool, txt: string, tx: length, ty: length) {
+        if (show) {
+            root.tip-open = true;
+            root.tip-text = txt;
+            root.tip-x = tx;
+            root.tip-y = ty;
+        } else if (txt == "" || root.tip-text == txt) {
+            root.tip-open = false;
+            root.tip-text = "";
+        }
+    }
+
+    // Helper global agar Rust bisa memaksa fokus kembali ke stage saat tab aktif berubah.
+    public function focus-active-stage() {
+        if (root.tabs.length > 0) {
+            if (root.active-tab-is-desktop) {
+                rdp-focus.focus();
+            } else {
+                ssh-focus.focus();
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+        padding: 0px;
+
+        // 0. FRAMELESS TITLEBAR KUSTOM (BTM Obsidian Topbar #1C1C1C + RoyalBlue bottom hairline)
+        if !root.focus-mode : Rectangle {
+            height: 38px;
+            background: Theme.chrome-top;
+            animate background { duration: Theme.motion-normal; easing: ease-out; }
+
+            TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                        root.start-window-drag();
+                    }
+                }
+                double-clicked => { root.window-toggle-maximize(); }
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 4px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 4px;
+
+                RemoxIconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: @image-url("../assets/icons/menu.svg");
+                    icon-size: 16px;
+                    tooltip: "Menu";
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.open-app-menu(8px, 42px); }
+                }
+                RemoxIconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: @image-url("../assets/icons/sidebar.svg");
+                    icon-size: 16px;
+                    active: root.sidebar-open;
+                    tooltip: "Toggle sidebar";
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.toggle-sidebar(); }
+                }
+                RemoxIconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: @image-url("../assets/icons/search.svg");
+                    icon-size: 15px;
+                    tooltip: "Command palette (Ctrl+K)";
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.open-command-palette(); }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: transparent;
+                }
+
+                RemoxIconButton {
+                    width: 30px;
+                    height: 28px;
+                    icon: @image-url("../assets/icons/panel-right.svg");
+                    icon-size: 16px;
+                    active: root.tabs.length > 0 && !root.details-hidden;
+                    enabled: root.tabs.length > 0;
+                    tooltip: "Session details";
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.toggle-details(); }
+                }
+                RemoxIconButton {
+                    width: 36px;
+                    height: 28px;
+                    icon: @image-url("../assets/icons/minimize.svg");
+                    icon-size: 13px;
+                    tooltip: "Minimize";
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.window-minimize(); }
+                }
+                RemoxIconButton {
+                    width: 36px;
+                    height: 28px;
+                    icon: root.window-maximized
+                        ? @image-url("../assets/icons/restore-win.svg")
+                        : @image-url("../assets/icons/maximize.svg");
+                    icon-size: 12px;
+                    tooltip: root.window-maximized ? "Restore window" : "Maximize";
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.window-toggle-maximize(); }
+                }
+                Rectangle {
+                    width: 38px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: win-close-ta.has-hover ? #c42b1c : transparent;
+                    animate background { duration: Theme.motion-fast; easing: ease-out; }
+                    Image {
+                        width: 13px;
+                        height: 13px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/close.svg");
+                        colorize: win-close-ta.has-hover ? #ffffff : Theme.muted;
+                    }
+                    win-close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.window-close(); }
+                    }
+                }
+            }
+        }
+
+        // KONTEN UTAMA (Sidebar BTM Obsidian + RoyalBlue Stage + Details)
+        Rectangle {
+            vertical-stretch: 1;
+            background: @linear-gradient(180deg, Theme.sidebar-top 0%, Theme.sidebar-mid 55%, Theme.sidebar-bottom 100%);
+            animate background { duration: Theme.motion-normal; easing: ease-out; }
+
+            HorizontalLayout {
+                spacing: 0px;
+
+                // 1. SIDEBAR KIRI (266px, BTM Obsidian #1C1C1C -> #171717 -> #121212)
+                Rectangle {
+                    width: (root.sidebar-open && !root.focus-mode) ? 266px : 0px;
+                    clip: true;
+                    visible: self.width > 1px;
+                    background: transparent;
+                    animate width { duration: Theme.motion-normal; easing: ease-out; }
+
+                VerticalLayout {
+                    width: 266px;
+                    padding: 0px;
+                    spacing: 0px;
+
+                    // Workspace brand header (.workspace-brand)
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        padding-top: 16px;
+                        padding-bottom: 6px;
+                        spacing: 9px;
+
+                        Image {
+                            width: 22px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/remox-mark.svg");
+                            colorize: Theme.light-mode ? #192333 : #e7e8eb;
+                            image-fit: contain;
+                        }
+                        Text {
+                            text: "REMOX";
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 700;
+                            letter-spacing: 0.3px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Rectangle {
+                            width: theme-pill.preferred-width;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: theme-ta.has-hover ? Theme.surface : transparent;
+                            animate background { duration: Theme.motion-fast; easing: ease-out; }
+                            theme-pill := HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 5px;
+                                Image {
+                                    width: 12px;
+                                    height: 12px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: Theme.light-mode
+                                        ? @image-url("../assets/icons/moon.svg")
+                                        : @image-url("../assets/icons/sun.svg");
+                                    colorize: theme-ta.has-hover ? Theme.text : Theme.muted;
+                                }
+                                Text {
+                                    text: Theme.light-mode ? "Dark mode" : "Light mode";
+                                    color: theme-ta.has-hover ? Theme.text : Theme.muted;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            theme-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-ui-theme(); }
+                            }
+                        }
+                        RemoxIconButton {
+                            width: 26px;
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            icon: @image-url("../assets/icons/info.svg");
+                            icon-size: 15px;
+                            tooltip: "About Remox";
+                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                            clicked => { root.show-about-modal = true; }
+                        }
+                    }
+
+                    // Action Pad (.pad)
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 10px;
+                        padding-bottom: 8px;
+                        spacing: 9px;
+
+                        // Baris utama: + New session + Quick Connect bolt
+                        HorizontalLayout {
+                            height: 36px;
+                            spacing: 8px;
+                            RemoxButton {
+                                horizontal-stretch: 1;
+                                height: 36px;
+                                text: "New session";
+                                primary: true;
+                                has-icon: true;
+                                icon: @image-url("../assets/icons/plus.svg");
+                                clicked => { root.open-new-session-editor(); }
+                            }
+                            RemoxIconButton {
+                                width: 36px;
+                                height: 36px;
+                                bordered: true;
+                                icon: @image-url("../assets/icons/bolt.svg");
+                                icon-size: 16px;
+                                tooltip: "Quick connect (Ctrl+Shift+Q)";
+                                hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                clicked => { root.show-quick-connect = true; }
+                            }
+                        }
+
+                        // Subrow: Import & Credential Vault
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 8px;
+                            RemoxButton {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                ghost: true;
+                                text: "Migrate";
+                                has-icon: true;
+                                icon: @image-url("../assets/icons/upload.svg");
+                                clicked => { root.show-import-modal = true; }
+                            }
+                            RemoxButton {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                ghost: true;
+                                text: root.vault-unlocked ? "Vault open" : "Credential";
+                                has-icon: true;
+                                icon: @image-url("../assets/icons/key.svg");
+                                clicked => { root.open-vault-or-creds(); }
+                            }
+                        }
+
+                        // Search bar (.search)
+                        RemoxInput {
+                            use-bg: true;
+                            has-icon: true;
+                            icon: @image-url("../assets/icons/search.svg");
+                            text <=> root.search-query;
+                            placeholder-text: "Search sessions...";
+                            edited(txt) => { root.search-changed(txt); }
+                        }
+                    }
+
+                    // Filter Tabs (.sidebar-views) dengan sliding indicator beUI Tabs
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+
+                        Rectangle {
+                            height: 30px;
+                            horizontal-stretch: 1;
+                            border-radius: 8px;
+                            background: Theme.term;
+                            border-width: 1px;
+                            border-color: Theme.line-soft;
+
+                            Rectangle {
+                                property <int> flt-idx: root.sidebar-filter == "favorites" ? 1
+                                    : root.sidebar-filter == "recent" ? 2 : 0;
+                                x: 2px + self.flt-idx * ((parent.width - 4px) / 3);
+                                y: 2px;
+                                width: (parent.width - 4px) / 3;
+                                height: parent.height - 4px;
+                                border-radius: 6px;
+                                background: Theme.accent-tint;
+                                border-width: 1px;
+                                border-color: Theme.accent-glow-soft;
+                                animate x { duration: Theme.motion-normal; easing: ease-out; }
+                            }
+
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 0px;
+
+                                for flt in [
+                                    { key: "all", label: "All" },
+                                    { key: "favorites", label: "Favorites" },
+                                    { key: "recent", label: "Recent" }
+                                ] : Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 6px;
+                                    background: (root.sidebar-filter != flt.key && flt-ta.has-hover) ? Theme.surface : transparent;
+                                    Text {
+                                        text: flt.label;
+                                        color: root.sidebar-filter == flt.key ? Theme.accent2 : Theme.muted;
+                                        font-size: 11px;
+                                        font-weight: root.sidebar-filter == flt.key ? 600 : 500;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    flt-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.sidebar-filter = flt.key;
+                                            root.filter-changed(flt.key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Section header CONNECTIONS
+                    Rectangle {
+                        height: 28px;
+                        TouchArea {
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    root.open-sidebar-ctx(
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y
+                                    );
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 14px;
+                            padding-top: 8px;
+                            padding-bottom: 4px;
+                            Text {
+                                text: "CONNECTIONS";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                font-weight: 600;
+                                letter-spacing: 0.7px;
+                            }
+                        }
+                    }
+
+                    // Daftar Folder & Sesi (.list)
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        TouchArea {
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    root.open-sidebar-ctx(
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y
+                                    );
+                                }
+                            }
+                        }
+
+                        ListView {
+                            width: 100%;
+                            height: 100%;
+                            for row in root.sidebar-rows : Rectangle {
+                            height: row.is_header ? 34px : 50px;
+
+                            if row.is_header : Rectangle {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: 34px;
+                                border-radius: 6px;
+                                background: hdr-touch.has-hover ? Theme.surface : transparent;
+                                animate background { duration: Theme.motion-fast; easing: ease-out; }
+
+                                hdr-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.set-tip(false, "", 0px, 0px);
+                                        root.toggle-folder(row.folder);
+                                    }
+                                    changed has-hover => {
+                                        root.set-tip(
+                                            self.has-hover,
+                                            row.title,
+                                            self.absolute-position.x + self.width / 2,
+                                            self.absolute-position.y + self.height + 4px
+                                        );
+                                    }
+                                    pointer-event(ev) => {
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            root.set-tip(false, "", 0px, 0px);
+                                            root.open-folder-ctx(
+                                                row.folder,
+                                                self.absolute-position.x + self.mouse-x,
+                                                self.absolute-position.y + self.mouse-y
+                                            );
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 7px;
+
+                                    Image {
+                                        width: 14px;
+                                        height: 14px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: row.collapsed
+                                            ? @image-url("../assets/icons/chevron-right.svg")
+                                            : @image-url("../assets/icons/chevron-down.svg");
+                                        colorize: Theme.faint;
+                                    }
+                                    Image {
+                                        width: 15px;
+                                        height: 15px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("../assets/icons/folder.svg");
+                                        colorize: Theme.muted;
+                                    }
+                                    Text {
+                                        text: row.title;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            if !row.is_header && row.folder != "" : Rectangle {
+                                x: 22px;
+                                y: 0px;
+                                width: 1px;
+                                height: parent.height;
+                                background: Theme.tree-line;
+                            }
+
+                            if !row.is_header : Rectangle {
+                                property <bool> is-active-sess: row.id != "" && row.id == root.active-session-id;
+                                property <bool> is-selected-sess: row.id != "" && row.id == root.selected-session-id;
+                                property <string> row-tip: row.subtitle != "" ? (row.title + " (" + row.subtitle + ")") : row.title;
+                                x: row.folder != "" ? 30px : 8px;
+                                width: parent.width - (row.folder != "" ? 38px : 16px);
+                                height: 48px;
+                                y: 1px;
+                                border-radius: 7px;
+                                border-width: (self.is-active-sess || self.is-selected-sess) ? 1px : 0px;
+                                border-color: self.is-active-sess ? Theme.accent-glow : (self.is-selected-sess ? Theme.border : transparent);
+                                background: self.is-active-sess
+                                    ? (Theme.light-mode ? Theme.accent-tint : #1c2235)
+                                    : (self.is-selected-sess
+                                        ? Theme.surface2
+                                        : (item-touch.has-hover ? Theme.surface : transparent));
+                                animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                if self.is-active-sess : Rectangle {
+                                    x: 0px;
+                                    y: 8px;
+                                    width: 2px;
+                                    height: parent.height - 16px;
+                                    border-radius: 1px;
+                                    background: Theme.accent;
+                                    drop-shadow-blur: 6px;
+                                    drop-shadow-color: Theme.accent-glow;
+                                }
+
+                                item-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.selected-session-id = row.id; }
+                                    double-clicked => {
+                                        root.set-tip(false, "", 0px, 0px);
+                                        root.selected-session-id = row.id;
+                                        root.open-session(row.id);
+                                    }
+                                    changed has-hover => {
+                                        root.set-tip(
+                                            self.has-hover,
+                                            parent.row-tip,
+                                            self.absolute-position.x + self.width / 2,
+                                            self.absolute-position.y + self.height + 4px
+                                        );
+                                    }
+                                    pointer-event(ev) => {
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            root.set-tip(false, "", 0px, 0px);
+                                            root.selected-session-id = row.id;
+                                            root.open-session-ctx(
+                                                row.id,
+                                                self.absolute-position.x + self.mouse-x,
+                                                self.absolute-position.y + self.mouse-y
+                                            );
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 6px;
+                                    spacing: 9px;
+
+                                    // Status dot (.sdot)
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: row.status_kind == 2 ? Theme.green
+                                            : row.status_kind == 1 ? Theme.amber
+                                            : row.status_kind == 3 ? Theme.red
+                                            : transparent;
+                                    }
+
+                                    // Ikon protokol 17x17
+                                    Image {
+                                        width: 17px;
+                                        height: 17px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: row.conn_type == "rdp" ? @image-url("../assets/icons/rdp.svg")
+                                            : row.conn_type == "vnc" ? @image-url("../assets/icons/vnc.svg")
+                                            : row.conn_type == "serial" ? @image-url("../assets/icons/serial.svg")
+                                            : @image-url("../assets/icons/terminal.svg");
+                                        colorize: row.conn_type == "rdp" ? Theme.purple
+                                            : row.conn_type == "vnc" ? Theme.green
+                                            : row.conn_type == "serial" ? Theme.amber
+                                            : Theme.accent;
+                                    }
+
+                                    // Nama + subtitle monospace
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        spacing: 1px;
+                                        Text {
+                                            text: row.title;
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.subtitle;
+                                            color: Theme.faint;
+                                            font-size: 10.5px;
+                                            font-family: Theme.mono-font;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Aksi hover: Star & Edit icon button 24x24
+                                    HorizontalLayout {
+                                        spacing: 2px;
+                                        y: (parent.height - 24px) / 2;
+                                        height: 24px;
+                                        RemoxIconButton {
+                                            width: 24px;
+                                            height: 24px;
+                                            icon: @image-url("../assets/icons/star.svg");
+                                            icon-size: 13px;
+                                            active: row.is_favorite;
+                                            icon-color: row.is_favorite ? Theme.amber : Theme.faint;
+                                            tooltip: row.is_favorite ? "Remove from favorites" : "Add to favorites";
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                            clicked => { root.toggle-favorite(row.id); }
+                                        }
+                                        RemoxIconButton {
+                                            width: 24px;
+                                            height: 24px;
+                                            icon: @image-url("../assets/icons/edit.svg");
+                                            icon-size: 13px;
+                                            icon-color: Theme.faint;
+                                            tooltip: "Edit session";
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                            clicked => { root.open-edit-session-editor(row.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        }
+                    }
+
+                    // Bottom CREDENTIALS drawer
+                    Rectangle { height: 1px; background: Theme.line-soft; }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 6px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 28px;
+                            border-radius: 6px;
+                            background: cred-hdr-ta.has-hover ? Theme.surface : transparent;
+                            cred-hdr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-credentials-drawer(); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                spacing: 7px;
+                                Image {
+                                    width: 14px;
+                                    height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: root.credentials-collapsed
+                                        ? @image-url("../assets/icons/chevron-right.svg")
+                                        : @image-url("../assets/icons/chevron-down.svg");
+                                    colorize: Theme.faint;
+                                }
+                                Text {
+                                    text: "CREDENTIALS (" + root.cred-rows.length + ")";
+                                    color: Theme.muted;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    letter-spacing: 0.7px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        RemoxButton {
+                            text: root.vault-unlocked ? "Manage" : "Unlock";
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.open-vault-or-creds(); }
+                        }
+                    }
+
+                    Rectangle {
+                        height: (!root.credentials-collapsed && root.cred-rows.length > 0)
+                            ? min(120px, root.cred-rows.length * 32px) : 0px;
+                        clip: true;
+                        visible: self.height > 1px;
+                        animate height { duration: Theme.motion-normal; easing: ease-out; }
+
+                        ListView {
+                            height: min(120px, max(32px, root.cred-rows.length * 32px));
+                            for c in root.cred-rows : Rectangle {
+                                height: 32px;
+                                background: ct.has-hover ? Theme.surface : transparent;
+                                ct := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-vault-or-creds(); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 18px;
+                                    padding-right: 14px;
+                                    spacing: 10px;
+                                    Image {
+                                        width: 14px;
+                                        height: 14px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("../assets/icons/key.svg");
+                                        colorize: Theme.accent2;
+                                    }
+                                    Text {
+                                        text: c.name + " (" + c.subtitle + ")";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. AREA UTAMA (.main dengan latar Theme.term & lekukan rounded jelas)
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding-top: 2px;
+                padding-right: 6px;
+                padding-bottom: 6px;
+                padding-left: (root.sidebar-open && !root.focus-mode) ? 4px : 6px;
+                spacing: 0px;
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.term;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: Theme.line-soft;
+                    clip: true;
+                    animate background { duration: Theme.motion-normal; easing: ease-out; }
+
+                VerticalLayout {
+                    padding: 0px;
+                    spacing: 0px;
+
+                    // SESSION ISLAND BAR (tampil ketika ada tab terbuka)
+                    VerticalLayout {
+                        visible: root.tabs.length > 0;
+                        height: root.tabs.length > 0 ? 54px : 0px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: root.tabs.length > 0 ? 6px : 0px;
+                        padding-bottom: root.tabs.length > 0 ? 2px : 0px;
+
+                        island-rect := Rectangle {
+                            property <color> island-bg: Theme.light-mode ? Theme.surface : Theme.panel;
+                            property <bool> tabs-overflow: tab-row.preferred-width > (island-rect.width - right-tools-box.width - 24px) || tab-flick.content-x < -1px;
+                            height: 46px;
+                            background: island-bg;
+                            border-radius: 13px;
+                            border-width: 0px;
+
+                        HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 100%;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+
+                            if island-rect.tabs-overflow : RemoxIconButton {
+                                width: 26px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                bordered: true;
+                                icon: @image-url("../assets/icons/chevron-left.svg");
+                                icon-size: 13px;
+                                enabled: tab-flick.content-x < -2px;
+                                tooltip: "Scroll tabs left";
+                                hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                clicked => {
+                                    tab-flick.content-x = min(0px, tab-flick.content-x + 170px);
+                                }
+                            }
+
+                            // Strip Tab estetik tanpa batang scrollbar bawaan (scroll horizontal halus via wheel/tombol)
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 100%;
+                                clip: true;
+
+                                tab-flick := Flickable {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: max(self.width, tab-row.preferred-width);
+                                    content-height: self.height;
+                                    interactive: false;
+                                    animate content-x { duration: Theme.motion-fast; easing: ease-out; }
+
+                                    TouchArea {
+                                        width: parent.content-width;
+                                        height: parent.height;
+                                        scroll-event(ev) => {
+                                            if (tab-flick.content-width > tab-flick.width + 1px) {
+                                                tab-flick.content-x = max(
+                                                    -(tab-flick.content-width - tab-flick.width),
+                                                    min(0px, tab-flick.content-x + (ev.delta-x != 0px ? ev.delta-x : ev.delta-y))
+                                                );
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                    }
+
+                                    tab-row := HorizontalLayout {
+                                        width: max(parent.width, self.preferred-width);
+                                        height: parent.height;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        spacing: 4px;
+                                        alignment: start;
+
+                                        for t[idx] in root.tabs : Rectangle {
+                                            width: 148px;
+                                            height: 34px;
+                                            border-radius: 7px;
+                                            background: idx == root.active-tab-idx ? Theme.surface
+                                                : (tt.has-hover ? Theme.surface2 : transparent);
+                                            border-width: 1px;
+                                            border-color: idx == root.active-tab-idx ? Theme.border : transparent;
+                                            animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                            tt := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.set-tip(false, "", 0px, 0px);
+                                                    root.select-tab(idx);
+                                                    root.focus-active-stage();
+                                                }
+                                                changed has-hover => {
+                                                    root.set-tip(
+                                                        self.has-hover,
+                                                        t.title,
+                                                        self.absolute-position.x + self.width / 2,
+                                                        self.absolute-position.y + self.height + 6px
+                                                    );
+                                                }
+                                                scroll-event(ev) => {
+                                                    if (tab-flick.content-width > tab-flick.width + 1px) {
+                                                        tab-flick.content-x = max(
+                                                            -(tab-flick.content-width - tab-flick.width),
+                                                            min(0px, tab-flick.content-x + (ev.delta-x != 0px ? ev.delta-x : ev.delta-y))
+                                                        );
+                                                        return accept;
+                                                    }
+                                                    reject
+                                                }
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                        root.set-tip(false, "", 0px, 0px);
+                                                        root.open-tab-ctx(
+                                                            idx,
+                                                            self.absolute-position.x + self.mouse-x,
+                                                            self.absolute-position.y + self.mouse-y
+                                                        );
+                                                    }
+                                                }
+                                            }
+
+                                            if idx == root.active-tab-idx : Rectangle {
+                                                x: 10px;
+                                                y: parent.height - 2px;
+                                                width: parent.width - 20px;
+                                                height: 2px;
+                                                border-radius: 1px;
+                                                background: Theme.accent;
+                                                drop-shadow-blur: 8px;
+                                                drop-shadow-color: Theme.accent-glow;
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 6px;
+                                                spacing: 8px;
+
+                                                Rectangle {
+                                                    width: 8px;
+                                                    height: 8px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 4px;
+                                                    background: t.status_kind == 2 ? Theme.green
+                                                        : t.status_kind == 1 ? Theme.amber
+                                                        : t.status_kind == 3 ? Theme.red
+                                                        : Theme.faint;
+                                                }
+
+                                                Text {
+                                                    text: t.title;
+                                                    color: idx == root.active-tab-idx ? Theme.text : Theme.muted;
+                                                    font-size: 12.5px;
+                                                    font-weight: idx == root.active-tab-idx ? 600 : 500;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+
+                                                RemoxIconButton {
+                                                    width: 20px;
+                                                    height: 20px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    icon: @image-url("../assets/icons/close.svg");
+                                                    icon-size: 12px;
+                                                    icon-color: Theme.faint;
+                                                    clicked => { root.close-tab(idx); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Gradasi tepi halus kiri/kanan (tidak menumpuk tombol tab)
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 16px;
+                                    height: parent.height;
+                                    visible: tab-flick.content-x < -2px;
+                                    background: @linear-gradient(90deg, island-bg 0%, transparent 100%);
+                                }
+
+                                Rectangle {
+                                    x: parent.width - 16px;
+                                    y: 0px;
+                                    width: 16px;
+                                    height: parent.height;
+                                    visible: tab-flick.content-width > tab-flick.width + 1px
+                                        && tab-flick.content-x > -(tab-flick.content-width - tab-flick.width) + 2px;
+                                    background: @linear-gradient(270deg, island-bg 0%, transparent 100%);
+                                }
+                            }
+
+                            if island-rect.tabs-overflow : RemoxIconButton {
+                                width: 26px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                bordered: true;
+                                icon: @image-url("../assets/icons/chevron-right.svg");
+                                icon-size: 13px;
+                                enabled: tab-flick.content-width > tab-flick.width + 1px
+                                    && tab-flick.content-x > -(tab-flick.content-width - tab-flick.width) + 2px;
+                                tooltip: "Scroll tabs right";
+                                hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                clicked => {
+                                    tab-flick.content-x = max(
+                                        -(tab-flick.content-width - tab-flick.width),
+                                        tab-flick.content-x - 170px
+                                    );
+                                }
+                            }
+
+                            // Toolbar sesi kanan (Host monospace + status pill + ikon 30x30)
+                            right-tools-box := Rectangle {
+                                horizontal-stretch: 0;
+                                width: right-tools.preferred-width;
+                                height: 100%;
+
+                            right-tools := HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: 100%;
+                                height: 100%;
+                                spacing: 3px;
+                                alignment: end;
+
+                                Text {
+                                    text: root.active-tab-host;
+                                    color: Theme.faint;
+                                    font-size: 11px;
+                                    font-family: Theme.mono-font;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    max-width: 160px;
+                                }
+
+                                // Status Pill
+                                Rectangle {
+                                    height: 24px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 12px;
+                                    background: root.active-tab-status-kind == 2 ? Theme.green-tint
+                                        : root.active-tab-status-kind == 1 ? Theme.amber-tint
+                                        : root.active-tab-status-kind == 3 ? Theme.red-tint
+                                        : Theme.surface;
+                                    animate background { duration: Theme.motion-fast; easing: ease-out; }
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 10px;
+                                        spacing: 6px;
+                                        Rectangle {
+                                            width: 7px;
+                                            height: 7px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            background: root.active-tab-status-kind == 2 ? Theme.green
+                                                : root.active-tab-status-kind == 1 ? Theme.amber
+                                                : root.active-tab-status-kind == 3 ? Theme.red
+                                                : Theme.faint;
+                                            drop-shadow-blur: root.active-tab-status-kind == 2 ? 6px : 0px;
+                                            drop-shadow-color: Theme.green;
+                                        }
+                                        Text {
+                                            text: root.active-tab-status-label;
+                                            color: root.active-tab-status-kind == 2 ? Theme.green
+                                                : root.active-tab-status-kind == 1 ? Theme.amber
+                                                : root.active-tab-status-kind == 3 ? Theme.red
+                                                : Theme.muted;
+                                            font-size: 11.5px;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Switcher Terminal / SFTP
+                                if root.active-tab-proto == "SSH" : Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    preferred-width: sw-row.preferred-width + 4px;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.surface;
+
+                                    sw-row := HorizontalLayout {
+                                        padding: 2px;
+                                        spacing: 2px;
+
+                                        Rectangle {
+                                            height: 20px;
+                                            preferred-width: st-t.preferred-width + 14px;
+                                            border-radius: 5px;
+                                            background: !root.sftp-open ? Theme.accent-tint : transparent;
+                                            border-width: !root.sftp-open ? 1px : 0px;
+                                            border-color: Theme.accent;
+                                            st-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { if (root.sftp-open) { root.toggle-sftp-mode(); } }
+                                            }
+                                            st-t := HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                spacing: 4px;
+                                                Image {
+                                                    width: 12px; height: 12px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    source: @image-url("../assets/icons/terminal.svg");
+                                                    colorize: !root.sftp-open ? Theme.accent2 : Theme.muted;
+                                                }
+                                                Text {
+                                                    text: "Terminal";
+                                                    color: !root.sftp-open ? Theme.text : Theme.muted;
+                                                    font-size: 11px;
+                                                    font-weight: !root.sftp-open ? 600 : 500;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 20px;
+                                            preferred-width: sf-t.preferred-width + 14px;
+                                            border-radius: 5px;
+                                            background: root.sftp-open ? Theme.accent-tint : transparent;
+                                            border-width: root.sftp-open ? 1px : 0px;
+                                            border-color: Theme.accent;
+                                            sf-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { if (!root.sftp-open) { root.toggle-sftp-mode(); } }
+                                            }
+                                            sf-t := HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                spacing: 4px;
+                                                Image {
+                                                    width: 12px; height: 12px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    source: @image-url("../assets/icons/folder.svg");
+                                                    colorize: root.sftp-open ? Theme.accent2 : Theme.muted;
+                                                }
+                                                Text {
+                                                    text: "SFTP";
+                                                    color: root.sftp-open ? Theme.text : Theme.muted;
+                                                    font-size: 11px;
+                                                    font-weight: root.sftp-open ? 600 : 500;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !root.active-tab-is-desktop && !root.sftp-open : RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: @image-url("../assets/icons/search.svg");
+                                    active: root.find-open;
+                                    tooltip: "Find in terminal (Ctrl+Shift+F)";
+                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    clicked => { root.find-open = !root.find-open; }
+                                }
+                                if !root.active-tab-is-desktop : RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: @image-url("../assets/icons/rec.svg");
+                                    icon-size: 13px;
+                                    danger-active: root.active-tab-recording;
+                                    tooltip: root.active-tab-recording ? "Stop session log" : "Record session log";
+                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    clicked => { root.toggle-active-recording(); }
+                                }
+                                if !root.active-tab-is-desktop && !root.sftp-open : RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: @image-url("../assets/icons/settings.svg");
+                                    active: root.settings-open;
+                                    tooltip: "Terminal settings";
+                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    clicked => { root.settings-open = !root.settings-open; }
+                                }
+                                if root.active-tab-is-vnc : Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 44px;
+                                    height: 24px;
+                                    border-radius: 7px;
+                                    background: root.active-tab-vnc-view-only ? Theme.accent-tint : (vo-ta.has-hover ? Theme.panel : transparent);
+                                    border-width: 1px;
+                                    border-color: root.active-tab-vnc-view-only ? Theme.amber : Theme.border;
+                                    Text {
+                                        text: "View";
+                                        color: root.active-tab-vnc-view-only ? Theme.amber : Theme.muted;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    vo-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-vnc-view-only(); }
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                root.set-tip(
+                                                    true,
+                                                    root.active-tab-vnc-view-only ? "View-only mode: ON (click for interactive)" : "View-only mode: OFF (click to lock input)",
+                                                    self.absolute-position.x + self.width / 2,
+                                                    self.absolute-position.y + self.height + 6px
+                                                );
+                                            } else {
+                                                root.set-tip(false, "", 0px, 0px);
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.active-tab-is-desktop : Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    width: root.active-tab-is-vnc && root.vnc-scaling-mode == "remote" ? 44px : 36px;
+                                    height: 24px;
+                                    border-radius: 7px;
+                                    property <bool> scale-active: root.active-tab-is-vnc ? (root.vnc-scaling-mode != "actual") : root.rdp-smart-sizing;
+                                    background: self.scale-active ? Theme.accent-tint : (fit-ta.has-hover ? Theme.panel : transparent);
+                                    border-width: 1px;
+                                    border-color: self.scale-active ? Theme.accent2 : Theme.border;
+                                    Text {
+                                        text: root.active-tab-is-vnc
+                                            ? (root.vnc-scaling-mode == "remote" ? "Auto" : (root.vnc-scaling-mode == "actual" ? "1:1" : "Fit"))
+                                            : (root.rdp-smart-sizing ? "Fit" : "1:1");
+                                        color: parent.scale-active ? Theme.accent2 : Theme.muted;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    fit-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-rdp-smart-sizing(); }
+                                        changed has-hover => {
+                                            if (self.has-hover) {
+                                                root.set-tip(
+                                                    true,
+                                                    root.active-tab-is-vnc
+                                                        ? (root.vnc-scaling-mode == "remote"
+                                                            ? "Scaling: Resize remote desktop (click to cycle)"
+                                                            : (root.vnc-scaling-mode == "actual"
+                                                                ? "Scaling: Actual 1:1 size (click to cycle)"
+                                                                : "Scaling: Fit to window (click to cycle)"))
+                                                        : (root.rdp-smart-sizing
+                                                            ? "Smart sizing: Fit (click for 1:1)"
+                                                            : "Actual size: 1:1 (click for Smart sizing)"),
+                                                    self.absolute-position.x + self.width / 2,
+                                                    self.absolute-position.y + self.height + 6px
+                                                );
+                                            } else {
+                                                root.set-tip(false, "", 0px, 0px);
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.active-tab-is-desktop : RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: @image-url("../assets/icons/keyboard.svg");
+                                    tooltip: "Send keys & clipboard";
+                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    clicked => {
+                                        root.open-rdp-keys-menu(max(12px, self.absolute-position.x - 160px), self.absolute-position.y + self.height + 6px);
+                                    }
+                                }
+                                RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: @image-url("../assets/icons/refresh.svg");
+                                    tooltip: "Reconnect";
+                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    clicked => { root.reconnect-active-tab(); }
+                                }
+                                RemoxIconButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon: @image-url("../assets/icons/focus.svg");
+                                    active: root.focus-mode;
+                                    tooltip: "Focus mode";
+                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    clicked => { root.toggle-focus-mode(); }
+                                }
+                            }
+                            }
+                        }
+                        }
+                    }
+
+                    // STAGE + DETAIL KANAN
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 0px;
+                        padding: 0px;
+
+                        stage-container := Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.term;
+                            clip: true;
+
+                            // EMPTY HOME STATE (.empty)
+                            if root.tabs.length == 0 : VerticalLayout {
+                                alignment: center;
+                                spacing: 14px;
+                                padding: 24px;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Image {
+                                        width: 86px;
+                                        height: 86px;
+                                        source: @image-url("../assets/remox-mark.svg");
+                                        colorize: Theme.light-mode ? #192333 : #eceef2;
+                                        image-fit: contain;
+                                    }
+                                }
+
+                                Text {
+                                    text: "Your workspace, ready.";
+                                    color: Theme.text;
+                                    font-size: 24px;
+                                    font-weight: 600;
+                                    letter-spacing: -0.4px;
+                                    horizontal-alignment: center;
+                                }
+
+                                if root.recovery-count > 0 && !root.recovery-dismissed : Rectangle {
+                                    width: min(460px, parent.width - 40px);
+                                    height: rec-card.preferred-height;
+                                    x: (parent.width - self.width) / 2;
+                                    background: Theme.panel;
+                                    border-radius: 12px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+
+                                    rec-card := HorizontalLayout {
+                                        padding: 16px;
+                                        spacing: 14px;
+
+                                        Rectangle {
+                                            width: 36px;
+                                            height: 36px;
+                                            border-radius: 9px;
+                                            background: Theme.accent-tint;
+                                            Image {
+                                                width: 18px;
+                                                height: 18px;
+                                                x: 9px;
+                                                y: 9px;
+                                                source: @image-url("../assets/icons/restore.svg");
+                                                colorize: Theme.accent2;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Pick up where you left off";
+                                                color: Theme.text;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                            }
+                                            Text {
+                                                text: root.recovery-count + " session tab(s) from your last workspace.";
+                                                color: Theme.muted;
+                                                font-size: 12.5px;
+                                                wrap: word-wrap;
+                                            }
+                                            HorizontalLayout {
+                                                padding-top: 8px;
+                                                height: 42px;
+                                                spacing: 8px;
+                                                RemoxButton {
+                                                    text: "Restore " + root.recovery-count + " sessions";
+                                                    primary: true;
+                                                    height: 34px;
+                                                    clicked => { root.restore-workspace(); }
+                                                }
+                                                RemoxButton {
+                                                    text: "Start fresh";
+                                                    height: 34px;
+                                                    clicked => { root.dismiss-workspace(); }
+                                                }
+                                            }
+                                            Text {
+                                                text: "Each session reconnects securely. Quick connect sessions are not restored automatically.";
+                                                color: Theme.faint;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Open a saved connection from the sidebar,\nor start a new session.";
+                                    color: Theme.faint;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 10px;
+                                    RemoxButton {
+                                        text: "New session";
+                                        primary: true;
+                                        height: 36px;
+                                        has-icon: true;
+                                        icon: @image-url("../assets/icons/plus.svg");
+                                        clicked => { root.open-new-session-editor(); }
+                                    }
+                                    RemoxButton {
+                                        text: "Quick connect";
+                                        height: 36px;
+                                        has-icon: true;
+                                        icon: @image-url("../assets/icons/bolt.svg");
+                                        clicked => { root.show-quick-connect = true; }
+                                    }
+                                    RemoxButton {
+                                        text: "Import / Export .netshell";
+                                        height: 36px;
+                                        has-icon: true;
+                                        icon: @image-url("../assets/icons/upload.svg");
+                                        clicked => { root.show-import-modal = true; }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 10px;
+                                    Text { text: "Quick connect"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
+                                    KbdChip { text: "Ctrl+Shift+Q"; }
+                                    Text { text: "Find"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
+                                    KbdChip { text: "Ctrl+Shift+F"; }
+                                    Text { text: "Tabs"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
+                                    KbdChip { text: "Ctrl+Tab"; }
+                                }
+
+                                Text {
+                                    text: "Remox Preview · Native Rust Desktop Client";
+                                    color: Theme.faint;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            // STAGE SSH AKTIF (selalu di tree agar FocusScope stabil saat ganti tab)
+                            Rectangle {
+                                visible: root.tabs.length > 0 && !root.active-tab-is-desktop && !root.sftp-open;
+                                width: 100%;
+                                height: 100%;
+
+                                ssh-focus := FocusScope {
+                                    width: 100%;
+                                    height: 100%;
+                                    focus-changed-event => {
+                                        root.ssh-stage-focused = self.has-focus;
+                                    }
+                                }
+
+                                Image {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 100%;
+                                    height: 100%;
+                                    source: root.ssh-image;
+                                    image-fit: fill;
+                                }
+
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    pointer-event(ev) => {
+                                        if (ev.kind == PointerEventKind.down) {
+                                            ssh-focus.focus();
+                                            root.ssh-pointer-down(
+                                                self.mouse-x / max(1px, self.width),
+                                                self.mouse-y / max(1px, self.height)
+                                            );
+                                        } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                                            root.ssh-pointer-move(
+                                                self.mouse-x / max(1px, self.width),
+                                                self.mouse-y / max(1px, self.height)
+                                            );
+                                        } else if (ev.kind == PointerEventKind.up) {
+                                            root.ssh-pointer-up(
+                                                self.mouse-x / max(1px, self.width),
+                                                self.mouse-y / max(1px, self.height)
+                                            );
+                                        }
+                                    }
+                                    scroll-event(ev) => {
+                                        root.ssh-scroll(ev.delta-y / 1px);
+                                        accept
+                                    }
+                                }
+                            }
+
+                            // STAGE SFTP DUAL-PANE AKTIF
+                            sftp-ws := SftpWorkspace {
+                                visible: root.tabs.length > 0 && !root.active-tab-is-desktop && root.sftp-open;
+                                width: 100%;
+                                height: 100%;
+                                server-host: root.active-tab-host;
+                                mode-label: root.sftp-mode-label;
+                                follow-terminal: root.sftp-follow-terminal;
+                                sync-browse: root.sftp-sync-browse;
+                                sftp-running: root.sftp-running;
+                                sftp-connecting: root.sftp-connecting;
+                                sftp-status-kind: root.sftp-status-kind;
+                                sftp-status-label: root.sftp-status-label;
+                                local-free-summary: root.sftp-local-free-summary;
+                                local-path-text: root.sftp-local-path-text;
+                                local-path-editing <=> root.sftp-local-path-editing;
+                                local-path-input <=> root.sftp-local-path-input;
+                                local-crumbs: root.sftp-local-crumbs;
+                                local-search <=> root.sftp-local-search;
+                                local-sort-col: root.sftp-local-sort-col;
+                                local-sort-asc: root.sftp-local-sort-asc;
+                                local-grid: root.sftp-local-grid;
+                                local-rows: root.sftp-local-rows;
+                                local-summary: root.sftp-local-summary;
+                                local-selected-count: root.sftp-local-selected-count;
+                                local-selected-size: root.sftp-local-selected-size;
+                                local-selected-label: root.sftp-local-selected-label;
+                                remote-free-summary: root.sftp-remote-free-summary;
+                                remote-path-text: root.sftp-remote-path-text;
+                                remote-path-editing <=> root.sftp-remote-path-editing;
+                                remote-path-input <=> root.sftp-remote-path-input;
+                                remote-crumbs: root.sftp-remote-crumbs;
+                                remote-search <=> root.sftp-remote-search;
+                                remote-sort-col: root.sftp-remote-sort-col;
+                                remote-sort-asc: root.sftp-remote-sort-asc;
+                                remote-grid: root.sftp-remote-grid;
+                                remote-rows: root.sftp-remote-rows;
+                                remote-summary: root.sftp-remote-summary;
+                                remote-selected-count: root.sftp-remote-selected-count;
+                                remote-selected-size: root.sftp-remote-selected-size;
+                                remote-selected-label: root.sftp-remote-selected-label;
+                                transfers: root.sftp-transfers;
+                                queue-badge: root.sftp-queue-badge;
+                                queue-collapsed <=> root.sftp-queue-collapsed;
+                                footer-right-summary: root.sftp-footer-right-summary;
+                                open-access-modal => { root.sftp-open-access-modal(); }
+                                toggle-follow-terminal => { root.sftp-toggle-follow-terminal(); }
+                                toggle-sync-browse => { root.sftp-toggle-sync-browse(); }
+                                request-new-folder(p) => { root.sftp-request-new-folder(p); }
+                                open-overflow-menu(x, y) => { root.sftp-open-overflow(x, y); }
+                                open-pane-menu(p, x, y) => { root.sftp-open-pane-menu(p, x, y); }
+                                toggle-pane-view(p, g) => { root.sftp-toggle-pane-view(p, g); }
+                                nav-back(p) => { root.sftp-nav-back(p); }
+                                nav-forward(p) => { root.sftp-nav-forward(p); }
+                                nav-up(p) => { root.sftp-nav-up(p); }
+                                nav-refresh(p) => { root.sftp-nav-refresh(p); }
+                                nav-home(p) => { root.sftp-nav-home(p); }
+                                nav-crumb(p, path) => { root.sftp-nav-crumb(p, path); }
+                                nav-path-submit(p, path) => { root.sftp-nav-path-submit(p, path); }
+                                search-changed(p, q) => { root.sftp-search-changed(p, q); }
+                                sort-clicked(p, c) => { root.sftp-sort-clicked(p, c); }
+                                row-clicked(p, i) => { root.sftp-row-clicked(p, i); }
+                                row-double-clicked(p, i) => { root.sftp-row-double-clicked(p, i); }
+                                open-row-ctx(p, i, x, y) => { root.sftp-open-row-ctx(p, i, x, y); }
+                                open-empty-ctx(p, x, y) => { root.sftp-open-empty-ctx(p, x, y); }
+                                clear-selection(p) => { root.sftp-clear-selection(p); }
+                                upload-selected => { root.sftp-upload-selected(); }
+                                download-selected => { root.sftp-download-selected(); }
+                                delete-selected(p) => { root.sftp-delete-selected(p); }
+                                toggle-transfer-pause(id) => { root.sftp-toggle-transfer-pause(id); }
+                                cancel-transfer(id) => { root.sftp-cancel-transfer(id); }
+                                clear-done-transfers => { root.sftp-clear-done-transfers(); }
+                                toggle-sftp-running => { root.sftp-toggle-running(); }
+                                hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                            }
+
+                            // STAGE RDP / VNC AKTIF
+                            Rectangle {
+                                visible: root.tabs.length > 0 && root.active-tab-is-desktop;
+                                width: 100%;
+                                height: 100%;
+                                background: #0B0C0F;
+                                clip: true;
+
+                                rdp-focus := FocusScope {
+                                    width: 100%;
+                                    height: 100%;
+                                    focus-changed-event => {
+                                        root.rdp-stage-focused = self.has-focus;
+                                    }
+                                }
+
+                                if root.rdp-smart-sizing : Rectangle {
+                                    width: 100%;
+                                    height: 100%;
+
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: root.rdp-image;
+                                        image-fit: contain;
+                                    }
+
+                                    TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        clicked => { rdp-focus.focus(); }
+                                        moved => {
+                                            root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                        }
+                                        pointer-event(ev) => {
+                                            if (ev.kind == PointerEventKind.move) {
+                                                root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                            } else if (ev.kind == PointerEventKind.down) {
+                                                root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                                rdp-focus.focus();
+                                                root.rdp-pointer-button(
+                                                    ev.button == PointerEventButton.right ? 1 : (ev.button == PointerEventButton.middle ? 2 : 0),
+                                                    true
+                                                );
+                                            } else if (ev.kind == PointerEventKind.up) {
+                                                root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                                root.rdp-pointer-button(
+                                                    ev.button == PointerEventButton.right ? 1 : (ev.button == PointerEventButton.middle ? 2 : 0),
+                                                    false
+                                                );
+                                            }
+                                        }
+                                        scroll-event(ev) => {
+                                            root.rdp-pointer-wheel(ev.delta-x / 1px, ev.delta-y / 1px);
+                                            accept
+                                        }
+                                    }
+                                }
+
+                                if !root.rdp-smart-sizing : Flickable {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: max(self.width, root.rdp-actual-w);
+                                    content-height: max(self.height, root.rdp-actual-h);
+
+                                    Rectangle {
+                                        width: max(parent.width, root.rdp-actual-w);
+                                        height: max(parent.height, root.rdp-actual-h);
+
+                                        Rectangle {
+                                            width: root.rdp-actual-w;
+                                            height: root.rdp-actual-h;
+                                            x: max(0px, (parent.width - self.width) / 2);
+                                            y: max(0px, (parent.height - self.height) / 2);
+
+                                            Image {
+                                                width: 100%;
+                                                height: 100%;
+                                                source: root.rdp-image;
+                                                image-fit: fill;
+                                            }
+
+                                            TouchArea {
+                                                width: 100%;
+                                                height: 100%;
+                                                clicked => { rdp-focus.focus(); }
+                                                moved => {
+                                                    root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                                }
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.move) {
+                                                        root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                                    } else if (ev.kind == PointerEventKind.down) {
+                                                        root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                                        rdp-focus.focus();
+                                                        root.rdp-pointer-button(
+                                                            ev.button == PointerEventButton.right ? 1 : (ev.button == PointerEventButton.middle ? 2 : 0),
+                                                            true
+                                                        );
+                                                    } else if (ev.kind == PointerEventKind.up) {
+                                                        root.rdp-pointer-move(self.mouse-x / max(1px, self.width), self.mouse-y / max(1px, self.height));
+                                                        root.rdp-pointer-button(
+                                                            ev.button == PointerEventButton.right ? 1 : (ev.button == PointerEventButton.middle ? 2 : 0),
+                                                            false
+                                                        );
+                                                    }
+                                                }
+                                                scroll-event(ev) => {
+                                                    root.rdp-pointer-wheel(ev.delta-x / 1px, ev.delta-y / 1px);
+                                                    accept
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Overlay status RDP (Connecting / Disconnected / Failed)
+                                if root.active-tab-status-kind != 2 : Rectangle {
+                                    width: min(390px, parent.width - 40px);
+                                    height: rdp-ov-box.preferred-height;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 14px;
+                                    background: Theme.panel;
+                                    border-width: 1px;
+                                    border-color: root.active-tab-status-kind == 3 ? Theme.red : Theme.border;
+                                    drop-shadow-blur: 14px;
+                                    drop-shadow-offset-y: 6px;
+                                    drop-shadow-color: Theme.light-mode ? #19233322 : #00000078;
+
+                                    TouchArea { }
+
+                                    rdp-ov-box := VerticalLayout {
+                                        padding: 20px;
+                                        spacing: 10px;
+                                        alignment: center;
+
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 42px;
+                                                height: 42px;
+                                                border-radius: 11px;
+                                                background: root.active-tab-status-kind == 3 ? Theme.red-tint : Theme.accent-tint;
+                                                Image {
+                                                    width: 20px;
+                                                    height: 20px;
+                                                    x: 11px;
+                                                    y: 11px;
+                                                    source: root.active-tab-is-vnc ? @image-url("../assets/icons/vnc.svg") : @image-url("../assets/icons/rdp.svg");
+                                                    colorize: root.active-tab-status-kind == 3 ? Theme.red : Theme.accent2;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: root.active-tab-is-vnc
+                                                ? (root.active-tab-status-kind == 1 ? "Connecting to VNC desktop..."
+                                                    : root.active-tab-status-kind == 3 ? "VNC connection failed"
+                                                    : "VNC session disconnected")
+                                                : (root.active-tab-status-kind == 1 ? "Connecting to remote desktop..."
+                                                    : root.active-tab-status-kind == 3 ? "RDP connection failed"
+                                                    : "RDP session disconnected");
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: root.active-tab-host;
+                                            color: Theme.accent2;
+                                            font-size: 12px;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: center;
+                                        }
+
+                                        if root.active-tab-detail-msg != "" : Text {
+                                            text: root.active-tab-detail-msg;
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                            horizontal-alignment: center;
+                                        }
+
+                                        if root.active-tab-status-kind == 0 || root.active-tab-status-kind == 3 : HorizontalLayout {
+                                            padding-top: 6px;
+                                            height: 40px;
+                                            alignment: center;
+                                            RemoxButton {
+                                                text: "Reconnect";
+                                                primary: true;
+                                                height: 34px;
+                                                has-icon: true;
+                                                icon: @image-url("../assets/icons/refresh.svg");
+                                                clicked => { root.reconnect-active-tab(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // FLOATING FINDBAR OVERLAY (.findbar)
+                            Rectangle {
+                                property <bool> shown: root.tabs.length > 0 && root.find-open && !root.active-tab-is-desktop;
+                                visible: self.shown || self.opacity > 0.01;
+                                opacity: self.shown ? 1.0 : 0.0;
+                                animate opacity { duration: Theme.motion-fast; easing: ease-out; }
+                                x: max(10px, parent.width - self.width - 14px);
+                                y: self.shown ? 8px : 2px;
+                                animate y { duration: Theme.motion-fast; easing: ease-out; }
+                                width: 310px;
+                                height: 40px;
+                                background: Theme.surface2;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+
+                                    RemoxInput {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        text <=> root.find-query;
+                                        placeholder-text: "Find in terminal...";
+                                        edited(txt) => { root.update-find-query(txt); }
+                                    }
+                                    Text {
+                                        text: root.find-count-text;
+                                        color: Theme.faint;
+                                        font-size: 11.5px;
+                                        font-family: Theme.mono-font;
+                                        vertical-alignment: center;
+                                    }
+                                    RemoxIconButton {
+                                        width: 28px;
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        icon: @image-url("../assets/icons/close.svg");
+                                        icon-size: 14px;
+                                        clicked => { root.close-find-bar(); }
+                                    }
+                                }
+                            }
+
+                            // FLOATING SETTINGS POPOVER (.popover)
+                            Rectangle {
+                                property <bool> shown: root.tabs.length > 0 && root.settings-open && !root.active-tab-is-desktop;
+                                visible: self.shown || self.opacity > 0.01;
+                                opacity: self.shown ? 1.0 : 0.0;
+                                animate opacity { duration: Theme.motion-fast; easing: ease-out; }
+                                x: max(10px, parent.width - self.width - 14px);
+                                y: self.shown ? 8px : 2px;
+                                animate y { duration: Theme.motion-fast; easing: ease-out; }
+                                width: 262px;
+                                height: pop-box.preferred-height;
+                                background: Theme.surface2;
+                                border-radius: 12px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                drop-shadow-blur: 12px;
+                                drop-shadow-offset-y: 4px;
+                                drop-shadow-color: Theme.light-mode ? #19233322 : #00000070;
+                                clip: true;
+
+                                TouchArea { enabled: parent.shown; }
+
+                                pop-box := VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: "FONT SIZE";
+                                            color: Theme.faint;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            letter-spacing: 0.9px;
+                                            vertical-alignment: center;
+                                        }
+                                        RemoxIconButton {
+                                            width: 22px;
+                                            height: 22px;
+                                            icon: @image-url("../assets/icons/close.svg");
+                                            icon-size: 12px;
+                                            clicked => { root.settings-open = false; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        height: 30px;
+                                        spacing: 8px;
+                                        RemoxButton {
+                                            text: "-";
+                                            width: 44px;
+                                            height: 30px;
+                                            clicked => { root.adjust-terminal-font(-1); }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.term-font-size-label;
+                                            color: Theme.accent2;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        RemoxButton {
+                                            text: "+";
+                                            width: 44px;
+                                            height: 30px;
+                                            clicked => { root.adjust-terminal-font(1); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "TERMINAL THEME";
+                                        color: Theme.faint;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.9px;
+                                    }
+                                    RemoxButton {
+                                        width: 100%;
+                                        height: 32px;
+                                        text: "Theme: " + root.term-theme-label;
+                                        clicked => { root.cycle-terminal-theme(); }
+                                    }
+
+                                    Rectangle { height: 1px; background: Theme.line-soft; }
+
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: "Reduced motion";
+                                            color: Theme.text;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        ThemeSwitch {
+                                            y: (parent.height - self.height) / 2;
+                                            checked: root.reduced-motion-enabled;
+                                            toggled(v) => { root.apply-reduced-motion-changed(v); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "RENDERER (NEXT LAUNCH)";
+                                        color: Theme.faint;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.9px;
+                                    }
+                                    HorizontalLayout {
+                                        height: 28px;
+                                        spacing: 8px;
+                                        RemoxButton {
+                                            horizontal-stretch: 1;
+                                            height: 28px;
+                                            text: "Software";
+                                            primary: root.renderer-pref != "gpu";
+                                            clicked => { root.set-renderer-pref("software"); }
+                                        }
+                                        RemoxButton {
+                                            horizontal-stretch: 1;
+                                            height: 28px;
+                                            text: "GPU";
+                                            primary: root.renderer-pref == "gpu";
+                                            clicked => { root.set-renderer-pref("gpu"); }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Applies after restart (fallback to Software if GPU fails).";
+                                        color: Theme.muted;
+                                        font-size: 10.5px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    RemoxButton {
+                                        width: 100%;
+                                        height: 30px;
+                                        text: "Command palette (Ctrl+Shift+P)";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/icons/search.svg");
+                                        clicked => {
+                                            root.settings-open = false;
+                                            root.open-command-palette();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. PANEL KANAN: SESSION DETAILS (248px, Theme.panel, animated drawer)
+                        Rectangle {
+                            property <bool> shown: root.tabs.length > 0 && !root.focus-mode && !root.details-hidden;
+                            width: self.shown ? 248px : 0px;
+                            clip: true;
+                            visible: self.width > 1px;
+                            background: Theme.panel;
+                            border-width: self.width > 1px ? 1px : 0px;
+                            border-color: Theme.line-soft;
+                            animate width { duration: Theme.motion-normal; easing: ease-out; }
+
+                            VerticalLayout {
+                                width: 248px;
+                                padding: 0px;
+                                spacing: 0px;
+
+                                // Header Session details (.d-head)
+                                HorizontalLayout {
+                                    height: 44px;
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    Text {
+                                        text: "Session details";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                // Session info card (.card)
+                                Rectangle {
+                                    background: transparent;
+                                    height: card-box.preferred-height;
+                                    card-box := VerticalLayout {
+                                        padding-left: 18px;
+                                        padding-right: 18px;
+                                        padding-top: 8px;
+                                        padding-bottom: 14px;
+                                        spacing: 6px;
+
+                                        Text {
+                                            text: root.active-tab-title != "" ? root.active-tab-title : "Session info";
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        for kv in [
+                                            { k: "Status", v: root.active-tab-status-label },
+                                            { k: "Protocol", v: root.active-tab-proto },
+                                            { k: "Server", v: root.active-tab-host },
+                                            { k: "User", v: root.active-tab-user != "" ? root.active-tab-user : "-" },
+                                            { k: "Auth", v: root.active-tab-auth != "" ? root.active-tab-auth : "-" },
+                                            { k: "Log", v: root.active-tab-recording ? "Recording" : "Off" }
+                                        ] : HorizontalLayout {
+                                            height: 22px;
+                                            spacing: 8px;
+                                            Text { text: kv.k; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: kv.v;
+                                                color: Theme.text;
+                                                font-size: 11.5px;
+                                                font-family: Theme.mono-font;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        if root.active-tab-security-info != "-" && root.active-tab-security-info != "" : Text {
+                                            text: root.active-tab-security-info;
+                                            color: Theme.accent2;
+                                            font-size: 10.5px;
+                                            font-family: Theme.mono-font;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.active-tab-notes != "" : Text {
+                                            text: root.active-tab-notes;
+                                            color: Theme.faint;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Theme.border; }
+
+                                // TOOLS section (.tool)
+                                VerticalLayout {
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    padding-top: 14px;
+                                    padding-bottom: 6px;
+                                    Text {
+                                        text: "TOOLS";
+                                        color: Theme.faint;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.7px;
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 2px;
+
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: 6px;
+                                        background: dup-ta.has-hover ? Theme.surface2 : transparent;
+                                        animate background { duration: Theme.motion-fast; easing: ease-out; }
+                                        dup-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.duplicate-tab(root.active-tab-idx); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            spacing: 10px;
+                                            Image {
+                                                width: 15px;
+                                                height: 15px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: @image-url("../assets/icons/duplicate.svg");
+                                                colorize: Theme.muted;
+                                            }
+                                            Text { text: "Duplicate tab"; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
+                                        }
+                                    }
+
+                                    if root.active-tab-proto == "SSH" : Rectangle {
+                                        height: 32px;
+                                        border-radius: 6px;
+                                        background: sftp-det-ta.has-hover ? Theme.surface2 : transparent;
+                                        sftp-det-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-sftp-mode(); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            spacing: 10px;
+                                            Image {
+                                                width: 14px;
+                                                height: 14px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: root.sftp-open ? @image-url("../assets/icons/terminal.svg") : @image-url("../assets/icons/folder.svg");
+                                                colorize: root.sftp-open ? Theme.accent2 : Theme.muted;
+                                            }
+                                            Text {
+                                                text: root.sftp-open ? "Back to terminal" : "Open SFTP";
+                                                color: root.sftp-open ? Theme.accent2 : Theme.muted;
+                                                font-size: 12.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    if !root.active-tab-is-desktop : Rectangle {
+                                        height: 32px;
+                                        border-radius: 6px;
+                                        background: log-ta.has-hover ? Theme.surface2 : transparent;
+                                        log-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-active-recording(); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            spacing: 10px;
+                                            Image {
+                                                width: 14px;
+                                                height: 14px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: @image-url("../assets/icons/rec.svg");
+                                                colorize: root.active-tab-recording ? Theme.red : Theme.muted;
+                                            }
+                                            Text {
+                                                text: root.active-tab-recording ? "Stop session log" : "Start session log";
+                                                color: root.active-tab-recording ? Theme.red : Theme.muted;
+                                                font-size: 12.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // SNIPPETS section (.snip)
+                                if !root.active-tab-is-desktop : VerticalLayout {
+                                    vertical-stretch: 1;
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    padding-top: 14px;
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "SNIPPETS";
+                                        color: Theme.faint;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.7px;
+                                    }
+
+                                    ListView {
+                                        vertical-stretch: 1;
+                                        for sn in root.snippet-rows : Rectangle {
+                                            height: 34px;
+                                            border-radius: 8px;
+                                            background: snt.has-hover ? Theme.surface : transparent;
+                                            animate background { duration: Theme.motion-fast; easing: ease-out; }
+                                            snt := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.send-snippet(sn.cmd); }
+                                            }
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: sn.name;
+                                                    color: Theme.text;
+                                                    font-size: 12.5px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+        }
+    }
+
+    // LAPISAN MODAL OVERLAY (Center Morph Modal per beUI)
+    QuickConnectModal {
+        open: root.show-quick-connect;
+        proto <=> root.qc-proto;
+        conn <=> root.qc-conn;
+        host <=> root.qc-host;
+        port <=> root.qc-port;
+        username <=> root.qc-user;
+        password <=> root.qc-password;
+        cred-id <=> root.qc-cred-id;
+        save-profile <=> root.qc-save;
+        save-name <=> root.qc-save-name;
+        vault-unlocked: root.vault-unlocked;
+        credentials: root.cred-rows;
+        error-msg: root.qc-error-msg;
+        close-requested => { root.show-quick-connect = false; }
+        submit => { root.submit-quick-connect(); }
+    }
+
+    SessionEditorModal {
+        open: root.show-session-editor;
+        is-new <=> root.se-is-new;
+        edit-id <=> root.se-id;
+        active-tab <=> root.se-active-tab;
+        name <=> root.se-name;
+        swatch-hex <=> root.se-color;
+        proto <=> root.se-proto;
+        folder <=> root.se-folder;
+        folder-options: root.se-folder-options;
+        folder-picker-open <=> root.se-folder-picker-open;
+        host <=> root.se-host;
+        port <=> root.se-port;
+        username <=> root.se-user;
+        auth-type <=> root.se-auth-type;
+        credential-id <=> root.se-cred-id;
+        key-file <=> root.se-key-file;
+        password <=> root.se-password;
+        no-auto-log <=> root.se-no-auto-log;
+        keep-alive <=> root.se-keep-alive;
+        keep-alive-sec <=> root.se-keep-alive-sec;
+        terminal-type <=> root.se-terminal-type;
+        compression <=> root.se-compression;
+        agent-forward <=> root.se-agent-forward;
+        legacy-algos <=> root.se-legacy-algos;
+        ssh-options <=> root.se-ssh-options;
+        post-login-cmd <=> root.se-post-login-cmd;
+        post-login-delay <=> root.se-post-login-delay;
+        elevate-method <=> root.se-elevate-method;
+        auto-sudo <=> root.se-auto-sudo;
+        sudo-cmd <=> root.se-sudo-cmd;
+        sudo-use-saved-pw <=> root.se-sudo-use-saved-pw;
+        sftp-sudo <=> root.se-sftp-sudo;
+        auto-reconnect <=> root.se-auto-reconnect;
+        reconnect-delay <=> root.se-reconnect-delay;
+        reconnect-max <=> root.se-reconnect-max;
+        rdp-resolution <=> root.se-rdp-resolution;
+        rdp-scale <=> root.se-rdp-scale;
+        rdp-keyboard <=> root.se-rdp-keyboard;
+        rdp-clipboard <=> root.se-rdp-clipboard;
+        rdp-drives <=> root.se-rdp-drives;
+        vnc-scaling <=> root.se-vnc-scaling;
+        vnc-view-only <=> root.se-vnc-view-only;
+        vnc-clipboard <=> root.se-vnc-clipboard;
+        serial-port <=> root.se-serial-port;
+        baud <=> root.se-baud;
+        data-bits <=> root.se-data-bits;
+        parity <=> root.se-parity;
+        stop-bits <=> root.se-stop-bits;
+        flow-control <=> root.se-flow-control;
+        serial-port-options: root.se-serial-ports;
+        notes <=> root.se-notes;
+        error-msg: root.se-error-msg;
+        vault-unlocked: root.vault-unlocked;
+        credentials: root.cred-rows;
+        close-requested => { root.show-session-editor = false; }
+        save => { root.save-session-editor(); }
+        duplicate-profile => { root.duplicate-from-editor(); }
+        delete-profile => { root.delete-from-editor(); }
+        open-vault => { root.open-vault-from-editor(); }
+        scan-serial-ports => { root.scan-serial-ports(); }
+        request-new-folder => { root.request-new-folder-from-editor(); }
+    }
+
+    FolderActionModal {
+        open: root.show-folder-modal;
+        mode: root.folder-modal-mode;
+        target-name: root.folder-modal-target;
+        input-value <=> root.folder-modal-input;
+        summary-text: root.folder-modal-summary;
+        error-msg: root.folder-modal-error;
+        close-requested => { root.show-folder-modal = false; }
+        submit => { root.submit-folder-modal(); }
+    }
+
+    VaultUnlockModal {
+        open: root.show-vault-modal;
+        vault-exists: root.vault-exists;
+        vault-damaged: root.vault-damaged;
+        busy: root.vault-busy;
+        status-msg: root.vault-status-msg;
+        master-password <=> root.vault-master-input;
+        confirm-password <=> root.vault-confirm-input;
+        close-requested => { root.show-vault-modal = false; root.vault-modal-closed(); }
+        unlock-or-create => { root.vault-unlock-or-create(); }
+        reset-and-create => { root.vault-reset-create(); }
+    }
+
+    CredentialModal {
+        open: root.show-cred-modal;
+        status-msg: root.vault-status-msg;
+        credentials: root.cred-rows;
+        new-cred-name <=> root.new-cred-name;
+        new-cred-user <=> root.new-cred-user;
+        new-cred-auth <=> root.new-cred-auth;
+        new-cred-pass <=> root.new-cred-pass;
+        new-cred-key-file <=> root.new-cred-key-file;
+        new-cred-key-pass <=> root.new-cred-key-pass;
+        close-requested => { root.show-cred-modal = false; }
+        lock-vault => { root.vault-lock(); }
+        add-credential => { root.vault-add-cred(); }
+        delete-credential(cid) => { root.vault-delete-cred(cid); }
+    }
+
+    HostKeyModal {
+        open: root.show-hostkey-modal;
+        kind: root.hk-kind;
+        is-mismatch: root.hk-is-mismatch;
+        host-entry: root.hk-host-entry;
+        key-algo: root.hk-algo;
+        fingerprint: root.hk-fingerprint;
+        old-key-snippet: root.hk-old-snippet;
+        close-requested => { root.hostkey-decide(0); }
+        reject => { root.hostkey-decide(0); }
+        accept-once => { root.hostkey-decide(1); }
+        accept-pin => { root.hostkey-decide(2); }
+    }
+
+    MfaModal {
+        open: root.show-mfa-modal;
+        title-text: root.mfa-title;
+        instructions: root.mfa-instructions;
+        prompts: root.mfa-prompts;
+        answer-0 <=> root.mfa-answer-0;
+        answer-1 <=> root.mfa-answer-1;
+        close-requested => { root.mfa-cancel(); }
+        cancel-mfa => { root.mfa-cancel(); }
+        submit => { root.mfa-submit(); }
+    }
+
+    PasteReviewModal {
+        open: root.show-paste-modal;
+        summary-text: root.paste-summary;
+        preview-text: root.paste-preview;
+        close-requested => { root.paste-cancel(); }
+        confirm-paste => { root.paste-confirm(); }
+    }
+
+    ImportModal {
+        open: root.show-import-modal;
+        mode <=> root.import-modal-mode;
+        format <=> root.import-format;
+        source-path <=> root.import-source-path;
+        master-password <=> root.import-master-password;
+        export-dest-path <=> root.export-dest-path;
+        report-text: root.import-report-text;
+        close-requested => { root.show-import-modal = false; }
+        format-changed(fmt) => { root.import-format-changed(fmt); }
+        browse-import-path => { root.import-browse(); }
+        browse-export-path => { root.export-browse(); }
+        run-dry => { root.import-dry-run(); }
+        apply-import => { root.import-apply(); }
+        apply-export => { root.export-bundle-apply(); }
+    }
+
+    AboutModal {
+        open: root.show-about-modal;
+        data-dir-text: root.data-dir-display;
+        renderer-text: root.renderer-badge;
+        dpi-text: root.dpi-badge;
+        perf-text: root.perf-badge;
+        renderer-pref: root.renderer-pref;
+        set-renderer-pref(pref) => { root.set-renderer-pref(pref); }
+        close-requested => { root.show-about-modal = false; }
+    }
+
+    pal-modal := CommandPaletteModal {
+        open: root.show-command-palette;
+        query <=> root.palette-query;
+        rows: root.palette-rows;
+        selected-idx <=> root.palette-selected-idx;
+        close-requested => { root.show-command-palette = false; }
+        query-changed(q) => { root.palette-query-changed(q); }
+        execute(pid) => { root.palette-execute(pid); }
+    }
+
+    SftpAccessModal {
+        open: root.show-sftp-access-modal;
+        login-user: root.active-tab-user;
+        selected-mode <=> root.sftp-access-mode;
+        su-password <=> root.sftp-access-su-pw;
+        other-account <=> root.sftp-access-other-user;
+        remember-for-session <=> root.sftp-access-remember;
+        close-requested => { root.show-sftp-access-modal = false; }
+        apply => { root.sftp-access-apply(); }
+    }
+
+    SftpPromptModal {
+        open: root.show-sftp-prompt-modal;
+        title-text: root.sftp-prompt-title;
+        message-text: root.sftp-prompt-message;
+        confirm-label: root.sftp-prompt-confirm-label;
+        danger: root.sftp-prompt-danger;
+        show-input: root.sftp-prompt-show-input;
+        input-text <=> root.sftp-prompt-input;
+        error-text: root.sftp-prompt-error;
+        close-requested => { root.show-sftp-prompt-modal = false; }
+        confirm => { root.sftp-prompt-confirm(); }
+    }
+
+    QuitConfirmModal {
+        open: root.show-quit-modal;
+        lead-text: root.quit-lead-text;
+        items: root.quit-rows;
+        busy-text: root.quit-busy-text;
+        show-restore-note: root.quit-show-restore-note;
+        close-requested => { root.quit-cancel(); }
+        confirm-quit => { root.quit-confirm(); }
+    }
+
+    // DROPDOWN CONTEXT MENU (beUI Dropdown Menu)
+    ContextMenuOverlay {
+        open: root.ctx-open;
+        anchor-x: root.ctx-x;
+        anchor-y: root.ctx-y;
+        items: root.ctx-items;
+        close-requested => { root.close-ctx(); }
+        item-clicked(cid) => { root.ctx-action(cid); }
+    }
+
+    // PEGANGAN RESIZE JENDELA FRAMELESS (8 sisi)
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: 8px; y: 0px; width: parent.width - 16px; height: 4px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(0); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: 8px; y: parent.height - 4px; width: parent.width - 16px; height: 4px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(1); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: 0px; y: 8px; width: 4px; height: parent.height - 16px;
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(2); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: parent.width - 4px; y: 8px; width: 4px; height: parent.height - 16px;
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(3); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: 0px; y: 0px; width: 8px; height: 8px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(4); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: parent.width - 8px; y: 0px; width: 8px; height: 8px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(5); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: 0px; y: parent.height - 8px; width: 8px; height: 8px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(6); } }
+    }
+    if !root.window-maximized && !root.ctx-open : TouchArea {
+        x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.start-window-resize(7); } }
+    }
+
+    // ANIMATED TOAST STACK (kanan bawah di atas status bar & overlay modal)
+    if root.toasts.length > 0 : VerticalLayout {
+        x: max(12px, parent.width - self.width - 16px);
+        y: max(12px, parent.height - 26px - 14px - self.preferred-height);
+        width: min(360px, parent.width - 32px);
+        spacing: 6px;
+
+        for toast in root.toasts : Rectangle {
+            height: max(38px, toast-txt.preferred-height + 18px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.panel;
+            drop-shadow-blur: 10px;
+            drop-shadow-offset-y: 3px;
+            drop-shadow-color: Theme.light-mode ? #19233320 : #00000068;
+
+            TouchArea {}
+
+            Rectangle {
+                x: 0px;
+                y: 4px;
+                width: 3px;
+                height: parent.height - 8px;
+                border-radius: 2px;
+                background: toast.kind == "ok" ? Theme.green
+                    : toast.kind == "err" ? Theme.red
+                    : toast.kind == "warn" ? Theme.amber
+                    : Theme.accent2;
+            }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+
+                Image {
+                    width: 15px;
+                    height: 15px;
+                    y: (parent.height - self.height) / 2;
+                    source: toast.kind == "ok" ? @image-url("../assets/icons/check.svg")
+                        : (toast.kind == "err" || toast.kind == "warn") ? @image-url("../assets/icons/alert.svg")
+                        : @image-url("../assets/icons/info.svg");
+                    colorize: toast.kind == "ok" ? Theme.green
+                        : toast.kind == "err" ? Theme.red
+                        : toast.kind == "warn" ? Theme.amber
+                        : Theme.accent2;
+                }
+
+                toast-txt := Text {
+                    horizontal-stretch: 1;
+                    text: toast.message;
+                    color: Theme.text;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+
+                RemoxIconButton {
+                    width: 22px;
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    icon: @image-url("../assets/icons/close.svg");
+                    icon-size: 12px;
+                    clicked => { root.dismiss-toast(toast.id); }
+                }
+            }
+        }
+
+        if root.toast-overflow > 0 : Rectangle {
+            width: ov-txt.preferred-width + 16px;
+            height: 22px;
+            x: parent.width - self.width;
+            border-radius: 11px;
+            background: Theme.surface2;
+            border-width: 1px;
+            border-color: Theme.border;
+            ov-txt := Text {
+                text: "+" + root.toast-overflow + " more";
+                color: Theme.muted;
+                font-size: 10.5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // FLOATING TOOLTIP (beUI Tooltip)
+    Rectangle {
+        property <bool> shown: root.tip-open && !root.ctx-open && root.tip-text != "";
+        visible: self.shown || self.opacity > 0.01;
+        opacity: self.shown ? 1.0 : 0.0;
+        animate opacity { duration: Theme.motion-fast; easing: ease-out; }
+        width: min(tip-lbl.preferred-width + 16px, min(520px, parent.width - 16px));
+        height: 24px;
+        x: clamp(root.tip-x - self.width / 2, 8px, max(8px, parent.width - self.width - 8px));
+        y: clamp(root.tip-y, 8px, max(8px, parent.height - self.height - 8px));
+        border-radius: 6px;
+        background: Theme.surface2;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.light-mode ? #19233322 : #00000068;
+
+        tip-lbl := Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: root.tip-text;
+            color: Theme.text;
+            font-size: 11px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

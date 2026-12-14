@@ -1,0 +1,27 @@
+[package]
+name = "remox-vnc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = { workspace = true }
+cipher = { workspace = true }
+des = { workspace = true }
+flate2 = { workspace = true }
+md-5 = { workspace = true }
+num-bigint = { workspace = true }
+png = { workspace = true }
+rand = { workspace = true }
+remox-core = { path = "../remox-core" }
+remox-platform = { path = "../remox-platform" }
+rsa = { workspace = true }
+rustls = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+zeroize = { workspace = true }
+zune-jpeg = { workspace = true }

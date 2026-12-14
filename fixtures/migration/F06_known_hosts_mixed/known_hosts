@@ -1,0 +1,5 @@
+# Baris komentar contoh fixture
+host-a.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPOKhfMKYCHtaqdK7/pUUwFsDG89Lcw2DKeQzB2BiAXs
+
+[198.51.100.10]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF6V/NgNJbITZzikS9L+aqOnocGFo2+1ATOSm5Rv+z1E
+corrupt-incomplete-line-without-key

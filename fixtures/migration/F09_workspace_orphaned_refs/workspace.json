@@ -1,0 +1,13 @@
+{
+  "sessions": [
+    "sess-f09-1",
+    "sess-f09-deleted",
+    "sess-f09-2",
+    "sess-f09-3"
+  ],
+  "active": 3,
+  "splitIndex": 2,
+  "split": true,
+  "sidebarHidden": false,
+  "detailsHidden": true
+}

@@ -1,0 +1,511 @@
+// Token visual Graphite Dark & Light serta primitif gerak beUI untuk Remox.
+import "../assets/PlusJakartaSans.ttf";
+import "../assets/JetBrainsMono.ttf";
+
+export struct SidebarSessionRow {
+    id: string,
+    title: string,
+    subtitle: string,
+    conn_type: string,
+    folder: string,
+    is_favorite: bool,
+    is_header: bool,
+    collapsed: bool,
+    status_kind: int, // 0 = idle, 1 = connecting, 2 = connected, 3 = failed
+}
+
+export struct CredRow {
+    id: string,
+    name: string,
+    subtitle: string,
+}
+
+export struct SnippetRow {
+    name: string,
+    cmd: string,
+}
+
+export struct TabItemRow {
+    id: string,
+    title: string,
+    conn_type: string,
+    status_kind: int,
+    recording: bool,
+}
+
+export struct MfaPromptRow {
+    prompt: string,
+    echo: bool,
+    value: string,
+}
+
+export struct ToastRow {
+    id: int,
+    kind: string, // ok | err | warn | info
+    message: string,
+}
+
+export struct PaletteRow {
+    id: string,
+    title: string,
+    subtitle: string,
+    kind: string, // session | action
+}
+
+export struct CtxMenuItem {
+    id: string,
+    label: string,
+    icon_kind: string,
+    shortcut: string,
+    is_sep: bool,
+    is_header: bool,
+    danger: bool,
+    disabled: bool,
+}
+
+export struct SftpFileRow {
+    name: string,
+    path: string,
+    is_dir: bool,
+    is_drive: bool,
+    kind: string, // dir | drive | code | doc | archive | key | log | image | binary | file
+    size_text: string,
+    modified_text: string,
+    owner: string,
+    selected: bool,
+}
+
+export struct SftpCrumb {
+    label: string,
+    path: string,
+}
+
+export struct SftpTransferRow {
+    id: string,
+    name: string,
+    route_text: string, // e.g. C:\Users\ops\Documents -> /home/ops
+    is_upload: bool,
+    is_dir: bool,
+    progress: float, // 0.0..1.0
+    status: string, // queued | running | paused | done | failed | cancelled
+    detail_text: string, // e.g. Done · 1s  /  Folder · 14.0 KB · uploaded
+    meta_text: string,
+}
+
+export struct QuitSessionRow {
+    name: string,
+    host: string,
+    status-kind: int,
+    is-more: bool,
+}
+
+export global Theme {
+    in-out property <bool> light-mode: false;
+    in-out property <bool> reduced-motion: false;
+
+    out property <duration> motion-fast: reduced-motion ? 0ms : 110ms;
+    out property <duration> motion-normal: reduced-motion ? 0ms : 180ms;
+    out property <duration> motion-modal: reduced-motion ? 0ms : 160ms;
+
+    out property <string> ui-font: "Plus Jakarta Sans";
+    out property <string> mono-font: "JetBrains Mono";
+
+    out property <color> chrome-top: light-mode ? #f7f8fa : #1c1c1c;
+    out property <color> sidebar-top: light-mode ? #f7f8fa : #1c1c1c;
+    out property <color> sidebar-mid: light-mode ? #f4f6fa : #171717;
+    out property <color> sidebar-bottom: light-mode ? #eff2f8 : #121212;
+    out property <color> tree-line: light-mode ? #d6deec : #2f2f2f;
+
+    out property <color> bg: light-mode ? #f3f5f9 : #111215;
+    out property <color> panel: light-mode ? #ffffff : #17181b;
+    out property <color> surface: light-mode ? #edf0f7 : #1f2024;
+    out property <color> surface2: light-mode ? #e3e8f3 : #282a30;
+    out property <color> term: light-mode ? #ffffff : #0f1013;
+    out property <color> border: light-mode ? #cfd7e6 : #2c2e35;
+    out property <color> line-soft: light-mode ? #19233314 : #ffffff12;
+    out property <color> text: light-mode ? #192333 : #eceef2;
+    out property <color> muted: light-mode ? #4b5b70 : #a8acb6;
+    out property <color> faint: light-mode ? #657489 : #808592;
+
+    out property <color> accent: light-mode ? #2f55d4 : #4169e1;
+    out property <color> accent2: light-mode ? #2343b5 : #6b8fff;
+    out property <color> accent-tint: light-mode ? #4169e11f : #4169e129;
+    out property <color> accent-glow: light-mode ? #4169e140 : #4169e166;
+    out property <color> accent-glow-soft: light-mode ? #4169e11c : #4169e133;
+    out property <color> grad: light-mode ? #3b62de : #4169e1;
+    out property <color> grad-hover: light-mode ? #2e52cc : #5178ee;
+    out property <color> grad-edge: light-mode ? #2748ba : #6085f5;
+
+    out property <color> green: light-mode ? #187245 : #8cc9a2;
+    out property <color> green-tint: light-mode ? #1872451c : #8cc9a21f;
+    out property <color> amber: light-mode ? #86591b : #d3b784;
+    out property <color> amber-tint: light-mode ? #86591b1c : #d3b7841f;
+    out property <color> red: light-mode ? #ac3544 : #ed9696;
+    out property <color> red-tint: light-mode ? #ac35441c : #ed96961f;
+    out property <color> danger-bg: light-mode ? #a33845 : #a33d44;
+    out property <color> cyan: light-mode ? #176f79 : #90bec6;
+    out property <color> purple: light-mode ? #6b509e : #b3a1cc;
+    out property <color> backdrop: light-mode ? #19233352 : #00000084;
+}
+
+export component RemoxButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> ghost: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    in property <length> icon-size: 15px;
+    callback clicked();
+
+    preferred-width: max(60px, btn-row.preferred-width);
+    preferred-height: 34px;
+    min-height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: root.ghost ? 0px : 1px;
+    border-color: root.danger ? #b84b53
+        : root.primary ? Theme.grad-edge
+        : Theme.border;
+    background: root.danger
+        ? (ta.has-hover && !root.busy ? #b84b53 : Theme.danger-bg)
+        : root.primary
+            ? (ta.pressed ? (Theme.light-mode ? #2546b8 : #3358c8) : (ta.has-hover && !root.busy ? Theme.grad-hover : Theme.grad))
+            : root.ghost
+                ? (ta.has-hover && !root.busy ? Theme.surface2 : transparent)
+                : (ta.has-hover && !root.busy ? Theme.surface2 : Theme.surface);
+    drop-shadow-blur: (root.primary && root.enabled && !root.busy) ? 10px : 0px;
+    drop-shadow-offset-y: (root.primary && root.enabled && !root.busy) ? 2px : 0px;
+    drop-shadow-color: (root.primary && root.enabled && !root.busy)
+        ? Theme.accent-glow
+        : transparent;
+    opacity: (!root.enabled) ? 0.50 : (root.busy ? 0.72 : 1.0);
+    animate background, border-color, opacity { duration: Theme.motion-fast; easing: ease-out; }
+
+    btn-row := HorizontalLayout {
+        y: ta.pressed && root.enabled && !root.busy ? 1px : 0px;
+        animate y { duration: Theme.motion-fast; easing: ease-out; }
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 7px;
+        alignment: center;
+
+        if root.has-icon : Image {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: (root.primary || root.danger) ? #ffffff
+                : root.ghost ? (ta.has-hover ? Theme.text : Theme.muted)
+                : Theme.text;
+        }
+
+        if root.text != "" : Text {
+            text: root.text;
+            color: (root.primary || root.danger) ? #ffffff
+                : root.ghost ? (ta.has-hover ? Theme.text : Theme.muted)
+                : Theme.text;
+            font-size: 12.5px;
+            font-weight: (root.primary || root.danger) ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled && !root.busy;
+        mouse-cursor: (root.enabled && !root.busy) ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component RemoxIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> icon-size: 16px;
+    in property <bool> active: false;
+    in property <bool> danger-active: false;
+    in property <bool> bordered: false;
+    in property <bool> enabled: true;
+    in property <color> icon-color: Theme.muted;
+    in property <string> tooltip: "";
+    callback clicked();
+    callback hover-tip(bool, string, length, length);
+
+    width: 30px;
+    height: 30px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: (root.bordered || root.active) ? 1px : 0px;
+    border-color: ta.has-hover && root.bordered ? Theme.accent2
+        : root.active ? Theme.accent-glow-soft
+        : Theme.border;
+    background: root.danger-active ? #ff6b6b24
+        : root.active ? Theme.accent-tint
+        : (ta.has-hover ? Theme.surface2 : transparent);
+    opacity: root.enabled ? 1.0 : 0.45;
+    animate background, border-color, opacity { duration: Theme.motion-fast; easing: ease-out; }
+
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (ta.pressed && root.enabled ? 1px : 0px);
+        source: root.icon;
+        colorize: root.danger-active ? #ff6b6b
+            : root.active ? Theme.accent2
+            : (ta.has-hover ? Theme.text : root.icon-color);
+        animate y { duration: Theme.motion-fast; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if (root.tooltip != "") {
+                root.hover-tip(
+                    self.has-hover,
+                    root.tooltip,
+                    self.absolute-position.x + self.width / 2,
+                    self.absolute-position.y + self.height + 6px
+                );
+            }
+        }
+    }
+}
+
+export component RemoxInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <InputType> input-type: InputType.text;
+    in property <bool> use-bg: false;
+    in property <bool> has-error: false;
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    in property <string> font-family: "";
+    out property <bool> has-text-focus: inp.has-focus;
+    callback edited(string);
+    callback accepted();
+
+    public function focus-input() {
+        inp.focus();
+    }
+
+    height: 34px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: inp.has-focus ? 1.5px : 1px;
+    background: root.use-bg ? Theme.bg : Theme.surface;
+    border-color: root.has-error ? Theme.red : (inp.has-focus ? Theme.accent2 : Theme.border);
+    clip: true;
+    animate border-color, background { duration: Theme.motion-fast; easing: ease-out; }
+
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { inp.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        if root.has-icon : Image {
+            width: 15px;
+            height: 15px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: inp.has-focus ? Theme.accent2 : Theme.faint;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" : Text {
+                x: 0px;
+                width: 100%;
+                height: 100%;
+                text: root.placeholder-text;
+                color: Theme.faint;
+                font-size: 12.5px;
+                font-family: root.font-family;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                text <=> root.text;
+                color: Theme.text;
+                selection-background-color: Theme.accent-tint;
+                selection-foreground-color: Theme.text;
+                font-size: 12.5px;
+                font-family: root.font-family;
+                input-type: root.input-type;
+                single-line: true;
+                vertical-alignment: center;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(); }
+            }
+        }
+    }
+}
+
+export component RemoxTextArea inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <string> font-family: Theme.mono-font;
+    in property <length> area-height: 72px;
+    callback edited(string);
+
+    height: root.area-height;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: inp.has-focus ? 1.5px : 1px;
+    background: Theme.surface;
+    border-color: inp.has-focus ? Theme.accent2 : Theme.border;
+    clip: true;
+    animate border-color, background { duration: Theme.motion-fast; easing: ease-out; }
+
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { inp.focus(); }
+    }
+
+    if root.text == "" : Text {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: parent.height - 16px;
+        text: root.placeholder-text;
+        color: Theme.faint;
+        font-size: 11.5px;
+        font-family: root.font-family;
+        wrap: word-wrap;
+    }
+
+    inp := TextInput {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: parent.height - 16px;
+        text <=> root.text;
+        color: Theme.text;
+        selection-background-color: Theme.accent-tint;
+        selection-foreground-color: Theme.text;
+        font-size: 11.5px;
+        font-family: root.font-family;
+        single-line: false;
+        wrap: word-wrap;
+        edited => { root.edited(self.text); }
+    }
+}
+
+export component ThemeCheckBox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <string> text: "";
+
+    height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    preferred-width: box-row.preferred-width;
+    box-row := HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            background: root.checked ? Theme.accent : Theme.surface;
+            animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+            if root.checked : Image {
+                width: 11px;
+                height: 11px;
+                x: 2.5px;
+                y: 2.5px;
+                source: @image-url("../assets/icons/check.svg");
+                colorize: #ffffff;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; }
+    }
+}
+
+export component ThemeSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 36px;
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.checked ? Theme.grad-edge : Theme.border;
+    background: root.checked ? Theme.grad : Theme.surface;
+    opacity: root.enabled ? 1.0 : 0.5;
+    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        y: 3px;
+        x: root.checked ? 19px : 3px;
+        border-radius: 7px;
+        background: #ffffff;
+        animate x { duration: Theme.motion-fast; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component KbdChip inherits Rectangle {
+    in property <string> text: "";
+
+    height: 22px;
+    preferred-width: k-txt.preferred-width + 12px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.panel;
+
+    k-txt := Text {
+        text: root.text;
+        color: Theme.muted;
+        font-size: 11px;
+        font-family: Theme.mono-font;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
