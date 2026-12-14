@@ -1022,6 +1022,9 @@ fn guard_external_export_target(target: &Path, preview_dir: &Path) -> Result<(),
 fn path_is_inside_or_same(candidate: &Path, root: &Path) -> bool {
     let cand = normalize_dir_for_compare(candidate);
     let root_norm = normalize_dir_for_compare(root);
+    if root_norm == "\\" {
+        return cand.starts_with('\\');
+    }
     cand == root_norm || cand.starts_with(&format!("{root_norm}\\"))
 }
 
@@ -1037,10 +1040,15 @@ fn normalize_dir_for_compare(p: &Path) -> String {
         let s = canon.to_string_lossy().replace('/', "\\");
         let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
         let trimmed = trimmed.trim_end_matches('\\');
-        return if cfg!(windows) {
-            trimmed.to_ascii_lowercase()
+        let normalized = if trimmed.is_empty() && s.starts_with('\\') {
+            "\\".to_string()
         } else {
             trimmed.to_string()
+        };
+        return if cfg!(windows) {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
         };
     }
     let abs = if p.is_absolute() {
@@ -1051,6 +1059,7 @@ fn normalize_dir_for_compare(p: &Path) -> String {
         p.to_path_buf()
     };
     let mut parts: Vec<String> = Vec::new();
+    let mut has_root_without_prefix = false;
     for comp in abs.components() {
         use std::path::Component;
         match comp {
@@ -1058,16 +1067,37 @@ fn normalize_dir_for_compare(p: &Path) -> String {
             Component::ParentDir => {
                 parts.pop();
             }
-            Component::RootDir => {}
+            Component::RootDir => {
+                if parts.is_empty() {
+                    has_root_without_prefix = true;
+                }
+            }
             Component::Prefix(pre) => {
-                parts.push(pre.as_os_str().to_string_lossy().to_string());
+                has_root_without_prefix = false;
+                let s = pre.as_os_str().to_string_lossy();
+                let clean = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc}")
+                } else if let Some(disk) = s.strip_prefix(r"\\?\") {
+                    disk.to_string()
+                } else {
+                    s.into_owned()
+                };
+                parts.push(clean);
             }
             Component::Normal(seg) => {
                 parts.push(seg.to_string_lossy().to_string());
             }
         }
     }
-    let joined = parts.join("\\");
+    let joined = if has_root_without_prefix {
+        if parts.is_empty() {
+            "\\".to_string()
+        } else {
+            format!("\\{}", parts.join("\\"))
+        }
+    } else {
+        parts.join("\\")
+    };
     if cfg!(windows) {
         joined.to_ascii_lowercase()
     } else {
@@ -1348,5 +1378,14 @@ mod tests {
         assert!(!store.session_needs_vault_unlock(&cred_sess));
         assert!(!store.session_needs_vault_unlock(&enc_pw_sess));
         assert!(!store.session_needs_vault_unlock(&enc_su_sess));
+    }
+
+    #[test]
+    fn path_is_inside_or_same_handles_existing_and_nonexisting_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(path_is_inside_or_same(&root, &root));
+        assert!(path_is_inside_or_same(&root.join("child").join("nested"), &root));
+        assert!(!path_is_inside_or_same(&root.parent().unwrap(), &root));
     }
 }
