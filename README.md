@@ -56,6 +56,12 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 - Unknown or changed SSH host keys, RealVNC server keys, and RDP certificates pause for explicit user trust before credentials are sent.
 - To report a security issue, please follow [SECURITY.md](SECURITY.md).
 
+## System Requirements
+
+- **Windows (Tested):** Windows 10 (64-bit / x64) or Windows 11 (64-bit / x64), `x86_64` CPU; OpenGL GPU support optional (Remox automatically falls back to its built-in software renderer inside RDP sessions or if GPU initialization fails).
+- **macOS (Untested):** macOS 12 (Monterey) or later, Apple Silicon (`arm64`) for prebuilt `.dmg` releases (Intel `x86_64` can be built from source). Note that macOS builds have not been tested on physical macOS hardware yet.
+- **Building from Source:** Stable Rust toolchain (`rustup` / `cargo`, Rust 2021 edition), Visual Studio C++ Build Tools (MSVC) on Windows or Xcode Command Line Tools on macOS.
+
 ## Building & Testing
 
 Prerequisites: stable Rust toolchain (`rustup` / `cargo`) and native build tools for your OS.
@@ -73,13 +79,15 @@ cargo build --release -p remox-app
 
 ## Release Packaging
 
+Prebuilt **Windows x64** (`.exe` installer and portable `.zip`) and **macOS arm64** (`.dmg`) release artifacts are built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) whenever a `v*` tag is pushed (or manually via **Actions → Release → Run workflow**).
+
 - **Windows (NSIS Installer & Portable ZIP):** requires NSIS 3.12 placed under `build\tools\nsis-3.12\` alongside `build\tools\nsis-3.12.zip`:
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_release.ps1
   ```
 - **macOS (`.app` & `.dmg` — untested on real macOS hardware):** must be run on macOS (Darwin):
   ```bash
-  ./tools/package_macos.sh 0.1.0-rust.1
+  ./tools/package_macos.sh 0.1.0-beta.1
   ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) if you would like to test on macOS or contribute improvements.

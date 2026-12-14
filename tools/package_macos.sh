@@ -14,7 +14,9 @@ APP_BIN="$RUST_DIR/target/release/remox"
 OUT_DIR="$REPO_ROOT/build/remox-candidate/release"
 STAGING_DIR="$REPO_ROOT/build/remox-candidate/dist-macos"
 APP_BUNDLE="$STAGING_DIR/Remox.app"
-DMG_PATH="$OUT_DIR/Remox-${VERSION}-macOS.dmg"
+ARCH="$(uname -m)"
+DMG_PATH="$OUT_DIR/Remox-${VERSION}-macOS-${ARCH}.dmg"
+SUMS_PATH="$OUT_DIR/SHA256SUMS-macOS-${ARCH}.txt"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "package_macos.sh must be run on macOS (Darwin)." >&2
@@ -81,7 +83,7 @@ EOF
 
 rm -f "$DMG_PATH"
 hdiutil create -volname "Remox ${VERSION}" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH"
-shasum -a 256 "$DMG_PATH" > "$OUT_DIR/SHA256SUMS-macOS.txt"
+(cd "$OUT_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$SUMS_PATH")")
 
 echo "macOS DMG ready: $DMG_PATH"
-cat "$OUT_DIR/SHA256SUMS-macOS.txt"
+cat "$SUMS_PATH"
