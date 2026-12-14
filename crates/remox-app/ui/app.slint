@@ -353,6 +353,7 @@ export component AppWindow inherits Window {
     callback open-session-ctx(string, length, length);
     callback open-folder-ctx(string, length, length);
     callback open-tab-ctx(int, length, length);
+    callback open-term-ctx(length, length);
     callback ctx-action(string);
     callback close-ctx();
     callback apply-reduced-motion-changed(bool);
@@ -1874,17 +1875,26 @@ export component AppWindow inherits Window {
                                     height: 100%;
                                     pointer-event(ev) => {
                                         if (ev.kind == PointerEventKind.down) {
-                                            ssh-focus.focus();
-                                            root.ssh-pointer-down(
-                                                self.mouse-x / max(1px, self.width),
-                                                self.mouse-y / max(1px, self.height)
-                                            );
+                                            if (ev.button == PointerEventButton.right) {
+                                                ssh-focus.focus();
+                                                root.set-tip(false, "", 0px, 0px);
+                                                root.open-term-ctx(
+                                                    self.absolute-position.x + self.mouse-x,
+                                                    self.absolute-position.y + self.mouse-y
+                                                );
+                                            } else if (ev.button == PointerEventButton.left) {
+                                                ssh-focus.focus();
+                                                root.ssh-pointer-down(
+                                                    self.mouse-x / max(1px, self.width),
+                                                    self.mouse-y / max(1px, self.height)
+                                                );
+                                            }
                                         } else if (ev.kind == PointerEventKind.move && self.pressed) {
                                             root.ssh-pointer-move(
                                                 self.mouse-x / max(1px, self.width),
                                                 self.mouse-y / max(1px, self.height)
                                             );
-                                        } else if (ev.kind == PointerEventKind.up) {
+                                        } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
                                             root.ssh-pointer-up(
                                                 self.mouse-x / max(1px, self.width),
                                                 self.mouse-y / max(1px, self.height)

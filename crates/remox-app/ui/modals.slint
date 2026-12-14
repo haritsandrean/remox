@@ -2883,6 +2883,9 @@ export component ContextMenuOverlay inherits Rectangle {
                             : item.icon_kind == "sun" ? @image-url("../assets/icons/sun.svg")
                             : item.icon_kind == "plus" ? @image-url("../assets/icons/plus.svg")
                             : item.icon_kind == "settings" ? @image-url("../assets/icons/settings.svg")
+                            : item.icon_kind == "file" ? @image-url("../assets/icons/file.svg")
+                            : item.icon_kind == "list" ? @image-url("../assets/icons/list.svg")
+                            : item.icon_kind == "search" ? @image-url("../assets/icons/search.svg")
                             : @image-url("../assets/icons/info.svg");
                         colorize: item.danger ? Theme.red
                             : (item.icon_kind == "play" || item.icon_kind == "download") ? Theme.green

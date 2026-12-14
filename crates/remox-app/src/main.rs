@@ -435,6 +435,7 @@ enum CtxTarget {
     MoveFolder { id: String },
     Folder { name: String },
     Tab { idx: usize },
+    Terminal { tab_idx: usize },
     RdpKeysMenu,
     SftpOverflow,
     SftpPaneMenu { pane: i32 },
@@ -1358,6 +1359,33 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
     {
         let app_weak = app.as_weak();
         let st = Rc::clone(state);
+        app.on_open_term_ctx(move |x, y| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let Some(tab_idx) = s.active_tab_idx else { return; };
+            let Some(TabRuntime {
+                backend: TabBackend::Ssh(ssh),
+                ..
+            }) = s.tabs.get(tab_idx)
+            else {
+                return;
+            };
+            let snap = ssh.engine.snapshot();
+            let has_selection = ssh.selection.is_some_and(|(a, b)| {
+                a != b && !snap.extract_selection_text(a, b).trim().is_empty()
+            });
+            s.ctx_target = CtxTarget::Terminal { tab_idx };
+            let items = build_terminal_ctx_items(has_selection, cfg!(target_os = "macos"));
+            app.set_ctx_items(ModelRc::new(VecModel::from(items)));
+            app.set_ctx_x(x);
+            app.set_ctx_y(y);
+            app.set_ctx_open(true);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
         app.on_ctx_action(move |act| {
             let Some(app) = app_weak.upgrade() else { return; };
             let action = act.to_string();
@@ -1506,6 +1534,94 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 close_tab_internal(&app, &mut s, i);
                             }
                         }
+                    }
+                    _ => {}
+                },
+                CtxTarget::Terminal { tab_idx } => match action.as_str() {
+                    "term:copy" => {
+                        {
+                            let s = st.borrow();
+                            if let Some(TabRuntime {
+                                backend: TabBackend::Ssh(ssh),
+                                ..
+                            }) = s.tabs.get(tab_idx)
+                            {
+                                let snap = ssh.engine.snapshot();
+                                if let Some((a, b)) = ssh.selection {
+                                    let text = snap.extract_selection_text(a, b);
+                                    let trimmed = text.trim_end();
+                                    let msg = match s.clipboard.set_text(trimmed) {
+                                        Ok(()) => format!(
+                                            "Copied {} characters to clipboard.",
+                                            trimmed.chars().count()
+                                        ),
+                                        Err(e) => e.to_string(),
+                                    };
+                                    app.set_status_text(msg.into());
+                                }
+                            }
+                        }
+                        app.invoke_focus_active_stage();
+                    }
+                    "term:paste" => {
+                        {
+                            let mut s = st.borrow_mut();
+                            let is_terminal = matches!(
+                                s.tabs.get(tab_idx),
+                                Some(TabRuntime {
+                                    backend: TabBackend::Ssh(_),
+                                    ..
+                                })
+                            );
+                            if is_terminal {
+                                handle_ssh_app_shortcut(&app, &mut s, tab_idx, AppShortcut::Paste);
+                            }
+                        }
+                        if !app.get_show_paste_modal() {
+                            app.invoke_focus_active_stage();
+                        }
+                    }
+                    "term:select_all" => {
+                        {
+                            let mut s = st.borrow_mut();
+                            if let Some(TabRuntime {
+                                backend: TabBackend::Ssh(ssh),
+                                ..
+                            }) = s.tabs.get_mut(tab_idx)
+                            {
+                                let snap = ssh.engine.snapshot();
+                                if let Some(bounds) = terminal_select_all_bounds(snap.cols, snap.rows)
+                                {
+                                    ssh.selection = Some(bounds);
+                                    ssh.dragging = false;
+                                    s.force_ssh_redraw = true;
+                                    app.set_status_text("Selected terminal viewport.".into());
+                                }
+                            }
+                        }
+                        app.invoke_focus_active_stage();
+                    }
+                    "term:find" => {
+                        app.set_find_open(true);
+                    }
+                    "term:clear" => {
+                        {
+                            let mut s = st.borrow_mut();
+                            if let Some(TabRuntime {
+                                backend: TabBackend::Ssh(ssh),
+                                ..
+                            }) = s.tabs.get_mut(tab_idx)
+                            {
+                                ssh.engine.reset();
+                                ssh.selection = None;
+                                ssh.dragging = false;
+                            }
+                            s.find_matches_cache.clear();
+                            app.set_find_count_text("0 matches".into());
+                            s.force_ssh_redraw = true;
+                            app.set_status_text("Terminal screen cleared.".into());
+                        }
+                        app.invoke_focus_active_stage();
                     }
                     _ => {}
                 },
@@ -6600,6 +6716,36 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
     }
 }
 
+fn terminal_select_all_bounds(
+    cols: usize,
+    rows: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    if cols == 0 || rows == 0 {
+        None
+    } else {
+        Some(((0, 0), (cols - 1, rows - 1)))
+    }
+}
+
+fn build_terminal_ctx_items(has_selection: bool, is_macos: bool) -> Vec<CtxMenuItem> {
+    let prefix = if is_macos { "Cmd+Shift+" } else { "Ctrl+Shift+" };
+    vec![
+        ctx_item_kbd(
+            "term:copy",
+            "Copy",
+            "duplicate",
+            &format!("{prefix}C"),
+            false,
+            !has_selection,
+        ),
+        ctx_item_kbd("term:paste", "Paste", "file", &format!("{prefix}V"), false, false),
+        ctx_item("term:select_all", "Select all", "list", false, false),
+        ctx_item_kbd("term:find", "Find...", "search", &format!("{prefix}F"), false, false),
+        ctx_sep(),
+        ctx_item("term:clear", "Clear screen", "trash", false, false),
+    ]
+}
+
 fn ctx_item_kbd(
     id: &str,
     label: &str,
@@ -10496,5 +10642,35 @@ mod ui_tests {
         // Upscale 4x2 ke kotak 8x6 -> mempertahankan rasio aspek 2:1 -> 8x4
         let up = super::build_stage_rgba_image(&src, 4, 2, 8, 6, true);
         assert_eq!((up.width(), up.height()), (8, 4));
+    }
+
+    #[test]
+    fn terminal_context_menu_items_and_select_all_bounds_work() {
+        assert_eq!(super::terminal_select_all_bounds(0, 24), None);
+        assert_eq!(super::terminal_select_all_bounds(80, 0), None);
+        assert_eq!(
+            super::terminal_select_all_bounds(80, 24),
+            Some(((0, 0), (79, 23)))
+        );
+
+        let win_items = super::build_terminal_ctx_items(false, false);
+        assert_eq!(win_items.len(), 6);
+        assert_eq!(win_items[0].id.as_str(), "term:copy");
+        assert_eq!(win_items[0].shortcut.as_str(), "Ctrl+Shift+C");
+        assert!(win_items[0].disabled);
+        assert_eq!(win_items[1].id.as_str(), "term:paste");
+        assert_eq!(win_items[1].shortcut.as_str(), "Ctrl+Shift+V");
+        assert!(!win_items[1].disabled);
+        assert_eq!(win_items[2].id.as_str(), "term:select_all");
+        assert_eq!(win_items[3].id.as_str(), "term:find");
+        assert_eq!(win_items[3].shortcut.as_str(), "Ctrl+Shift+F");
+        assert!(win_items[4].is_sep);
+        assert_eq!(win_items[5].id.as_str(), "term:clear");
+
+        let mac_items = super::build_terminal_ctx_items(true, true);
+        assert_eq!(mac_items[0].shortcut.as_str(), "Cmd+Shift+C");
+        assert!(!mac_items[0].disabled);
+        assert_eq!(mac_items[1].shortcut.as_str(), "Cmd+Shift+V");
+        assert_eq!(mac_items[3].shortcut.as_str(), "Cmd+Shift+F");
     }
 }
