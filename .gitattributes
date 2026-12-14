@@ -7,3 +7,4 @@
 *.ico binary
 *.ttf binary
 fixtures/migration/** -text
+fixtures/** linguist-vendored
