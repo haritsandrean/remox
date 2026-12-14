@@ -8502,8 +8502,10 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             if pane == 0 {
                 let target = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(THIS_PC_ROOT) {
                     THIS_PC_ROOT.to_string()
-                } else {
+                } else if cfg!(windows) {
                     trimmed.replace('/', "\\")
+                } else {
+                    trimmed.to_string()
                 };
                 if target != THIS_PC_ROOT && !Path::new(&target).is_dir() {
                     push_toast(&app, &mut s, "err", format!("Local folder not found: {target}"));

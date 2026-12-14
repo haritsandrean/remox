@@ -181,6 +181,20 @@ pub fn local_parent_path(path: &str) -> String {
         return THIS_PC_ROOT.to_string();
     }
     let clean = trimmed.trim_end_matches(['\\', '/']);
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return match clean.rfind(['\\', '/']) {
+            Some(idx) if idx <= 2 => format!("{}\\", &clean[..2]),
+            Some(idx) => clean[..idx].to_string(),
+            None => THIS_PC_ROOT.to_string(),
+        };
+    }
+    if clean.starts_with('/') {
+        return match clean.rfind('/') {
+            Some(0) | None => "/".to_string(),
+            Some(idx) => clean[..idx].to_string(),
+        };
+    }
     let p = Path::new(clean);
     match p.parent() {
         Some(parent) => {
@@ -220,22 +234,30 @@ pub fn local_breadcrumbs(path: &str) -> Vec<CrumbItem> {
         return crumbs;
     }
 
-    let normalized = trimmed.replace('/', "\\");
-    let parts: Vec<&str> = normalized.split('\\').filter(|p| !p.is_empty()).collect();
+    let bytes = trimmed.as_bytes();
+    let is_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let sep = if is_win_drive { '\\' } else { '/' };
+    let parts: Vec<&str> = trimmed.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     if parts.is_empty() {
+        if trimmed.starts_with('/') {
+            crumbs.push(CrumbItem {
+                label: "/".to_string(),
+                path: "/".to_string(),
+            });
+        }
         return crumbs;
     }
 
     let mut acc = String::new();
     for (idx, part) in parts.iter().enumerate() {
-        if idx == 0 && part.ends_with(':') {
+        if idx == 0 && is_win_drive {
             acc = format!("{part}\\");
         } else if acc.is_empty() {
             acc = format!("/{part}");
         } else if acc.ends_with('\\') || acc.ends_with('/') {
             acc.push_str(part);
         } else {
-            acc.push('\\');
+            acc.push(sep);
             acc.push_str(part);
         }
         crumbs.push(CrumbItem {
@@ -509,8 +531,18 @@ mod tests {
             ]
         );
         assert_eq!(local_parent_path(r"C:\Users\ops"), r"C:\Users");
+        assert_eq!(local_parent_path(r"C:\Users"), r"C:\");
         assert_eq!(local_parent_path(r"C:\"), "This PC");
         assert_eq!(local_parent_path("This PC"), "This PC");
+
+        let posix_local = local_breadcrumbs("/Users/ops/Documents");
+        assert_eq!(
+            posix_local.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            vec!["This PC", "/Users", "/Users/ops", "/Users/ops/Documents"]
+        );
+        assert_eq!(local_parent_path("/Users/ops"), "/Users");
+        assert_eq!(local_parent_path("/Users"), "/");
+        assert_eq!(local_parent_path("/"), "This PC");
 
         let remote = remote_breadcrumbs("/home/ops/logs");
         assert_eq!(
