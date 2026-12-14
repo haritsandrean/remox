@@ -143,6 +143,7 @@ jobs:
           Developed through vibe coding using Claude Code, Codex (ChatGPT), and Antigravity (Gemini) as a free, open-source alternative to SecureCRT and MobaXterm.
           EOF
           gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "Remox $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             "${EXTRA_ARGS[@]}"
