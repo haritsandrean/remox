@@ -18,6 +18,7 @@ const DO: u8 = 253;
 const WONT: u8 = 252;
 const WILL: u8 = 251;
 const SB: u8 = 250;
+const NOP: u8 = 241;
 const SE: u8 = 240;
 
 const OPT_ECHO: u8 = 1;
@@ -41,6 +42,7 @@ pub struct TelnetConnectConfig {
     pub elevate_method: String,
     pub sudo_cmd: String,
     pub elevate_password: Option<Zeroizing<String>>,
+    pub keep_alive_secs: u64,
 }
 
 impl Default for TelnetConnectConfig {
@@ -60,6 +62,7 @@ impl Default for TelnetConnectConfig {
             elevate_method: "sudo".to_string(),
             sudo_cmd: String::new(),
             elevate_password: None,
+            keep_alive_secs: 30,
         }
     }
 }
@@ -476,6 +479,7 @@ async fn run_telnet_worker(
     };
 
     let _ = stream.set_nodelay(true);
+    let _ = remox_core::enable_tcp_keepalive(&stream);
     let _ = events.send(TelnetEvent::StateChanged(SshState::Connected));
 
     let mut logger = cfg
@@ -489,6 +493,12 @@ async fn run_telnet_worker(
     let (mut reader, mut writer) = stream.into_split();
     let mut buf = [0u8; 4096];
     let mut auto_login = TelnetAutoLoginRunner::new(&cfg);
+    let mut ka_interval = (cfg.keep_alive_secs > 0).then(|| {
+        let dur = Duration::from_secs(cfg.keep_alive_secs.max(5));
+        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
 
     loop {
         let runner_timer = async {
@@ -510,6 +520,18 @@ async fn run_telnet_worker(
                         let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
                         break;
                     }
+                }
+            }
+            _ = async {
+                if let Some(iv) = ka_interval.as_mut() {
+                    iv.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if ka_interval.is_some() => {
+                if writer.write_all(&[IAC, NOP]).await.is_err() {
+                    let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
+                    break;
                 }
             }
             read_res = reader.read(&mut buf) => {

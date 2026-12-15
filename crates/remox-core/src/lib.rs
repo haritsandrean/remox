@@ -11,3 +11,32 @@ pub use policy::{
     validate_session, vnc_blob_fingerprint, PolicyError, SshOptionEntry, SshOptionOp,
     SshOptionCategory,
 };
+
+#[cfg(unix)]
+pub fn enable_tcp_keepalive<S: std::os::fd::AsFd>(sock: &S) -> std::io::Result<()> {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    socket2::SockRef::from(sock).set_tcp_keepalive(&ka)
+}
+
+#[cfg(windows)]
+pub fn enable_tcp_keepalive<S: std::os::windows::io::AsSocket>(sock: &S) -> std::io::Result<()> {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    socket2::SockRef::from(sock).set_tcp_keepalive(&ka)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enable_tcp_keepalive_configures_loopback_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        enable_tcp_keepalive(&stream).expect("TCP keepalive should succeed on loopback socket");
+    }
+}

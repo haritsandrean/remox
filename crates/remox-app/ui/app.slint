@@ -25,6 +25,7 @@ export component AppWindow inherits Window {
     animate background { duration: Theme.motion-normal; easing: ease-out; }
 
     // State navigasi & tata letak
+    in-out property <bool> is-macos: false;
     in-out property <bool> sidebar-open: true;
     in-out property <bool> details-hidden: false;
     in-out property <bool> focus-mode: false;
@@ -138,6 +139,9 @@ export component AppWindow inherits Window {
 
     // Properti SFTP Dual-Pane
     in-out property <bool> sftp-open: false;
+    in-out property <int> sftp-active-pane: 0;
+    in-out property <bool> sftp-show-hidden: true;
+    in-out property <bool> sftp-os-drop-active: false;
     in-out property <string> sftp-mode-label: "login";
     in-out property <bool> sftp-follow-terminal: true;
     in-out property <bool> sftp-sync-browse: false;
@@ -411,6 +415,7 @@ export component AppWindow inherits Window {
     callback sftp-cancel-transfer(string);
     callback sftp-clear-done-transfers();
     callback sftp-toggle-running();
+    callback sftp-drag-drop-transfer(int, int);
     callback sftp-access-apply();
     callback sftp-prompt-confirm();
     callback paste-confirm();
@@ -432,6 +437,10 @@ export component AppWindow inherits Window {
 
     public function focus-sftp-path-edit(pane: int) {
         sftp-ws.start-path-edit(pane);
+    }
+
+    public function focus-sftp-search(pane: int) {
+        sftp-ws.focus-search(pane);
     }
 
     public function ensure-tab-visible(idx: int) {
@@ -476,6 +485,8 @@ export component AppWindow inherits Window {
         if (root.tabs.length > 0) {
             if (root.active-tab-is-desktop) {
                 rdp-focus.focus();
+            } else if (root.sftp-open) {
+                sftp-ws.focus-workspace();
             } else {
                 ssh-focus.focus();
             }
@@ -532,7 +543,7 @@ export component AppWindow inherits Window {
                     height: 28px;
                     icon: @image-url("../assets/icons/search.svg");
                     icon-size: 15px;
-                    tooltip: "Command palette (Ctrl+K)";
+                    tooltip: root.is-macos ? "Command palette (Cmd+K)" : "Command palette (Ctrl+K)";
                     hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                     clicked => { root.open-command-palette(); }
                 }
@@ -1560,7 +1571,7 @@ export component AppWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                     icon: @image-url("../assets/icons/search.svg");
                                     active: root.find-open;
-                                    tooltip: "Find in terminal (Ctrl+Shift+F)";
+                                    tooltip: root.is-macos ? "Find in terminal (Cmd+F)" : "Find in terminal (Ctrl+Shift+F)";
                                     hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                     clicked => { root.find-open = !root.find-open; }
                                 }
@@ -1913,6 +1924,10 @@ export component AppWindow inherits Window {
                                 visible: root.tabs.length > 0 && !root.active-tab-is-desktop && root.sftp-open;
                                 width: 100%;
                                 height: 100%;
+                                is-macos: root.is-macos;
+                                active-pane: root.sftp-active-pane;
+                                show-hidden: root.sftp-show-hidden;
+                                os-drop-active: root.sftp-os-drop-active;
                                 server-host: root.active-tab-host;
                                 mode-label: root.sftp-mode-label;
                                 follow-terminal: root.sftp-follow-terminal;
@@ -1981,6 +1996,7 @@ export component AppWindow inherits Window {
                                 cancel-transfer(id) => { root.sftp-cancel-transfer(id); }
                                 clear-done-transfers => { root.sftp-clear-done-transfers(); }
                                 toggle-sftp-running => { root.sftp-toggle-running(); }
+                                drag-drop-transfer(p, i) => { root.sftp-drag-drop-transfer(p, i); }
                                 hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                             }
 

@@ -36,7 +36,7 @@ fn new_blank_session(conn_type: &str) -> Session {
         auth_type: "password".to_string(),
         color: "#2f81f7".to_string(),
         folder: String::new(),
-        keep_alive: 0,
+        keep_alive: 30,
         compression: false,
         agent_forward: false,
         rdp_resolution: "auto".to_string(),

@@ -55,6 +55,10 @@ component SftpSortHeadCell inherits Rectangle {
 }
 
 export component SftpWorkspace inherits Rectangle {
+    in property <bool> is-macos: false;
+    in property <int> active-pane: 0;
+    in property <bool> show-hidden: true;
+    in property <bool> os-drop-active: false;
     in property <string> server-host: "";
     in property <string> mode-label: "";
     in property <bool> follow-terminal: true;
@@ -99,15 +103,46 @@ export component SftpWorkspace inherits Rectangle {
     out property <bool> text-input-focused:
         lpath-inp.has-focus || rpath-inp.has-focus || lsearch-inp.has-text-focus || rsearch-inp.has-text-focus;
 
+    private property <bool> drag-armed: false;
+    private property <bool> drag-active: false;
+    private property <bool> suppress-next-click: false;
+    private property <int> drag-src-pane: -1;
+    private property <int> drag-src-idx: -1;
+    private property <string> drag-label: "";
+    private property <length> drag-start-x: 0px;
+    private property <length> drag-start-y: 0px;
+    private property <length> drag-cur-x: 0px;
+    private property <length> drag-cur-y: 0px;
+    property <bool> drop-on-remote: root.drag-active && root.drag-src-pane == 0 && root.sftp-running
+        && root.drag-cur-x >= rpane-box.absolute-position.x && root.drag-cur-x <= rpane-box.absolute-position.x + rpane-box.width
+        && root.drag-cur-y >= rpane-box.absolute-position.y && root.drag-cur-y <= rpane-box.absolute-position.y + rpane-box.height;
+    property <bool> drop-on-local: root.drag-active && root.drag-src-pane == 1 && root.sftp-running
+        && root.drag-cur-x >= lpane-box.absolute-position.x && root.drag-cur-x <= lpane-box.absolute-position.x + lpane-box.width
+        && root.drag-cur-y >= lpane-box.absolute-position.y && root.drag-cur-y <= lpane-box.absolute-position.y + lpane-box.height;
+
+    public function focus-workspace() {
+        sftp-focus.focus();
+    }
+
+    public function focus-search(pane: int) {
+        if (pane == 0) {
+            lsearch-inp.focus-input();
+        } else {
+            rsearch-inp.focus-input();
+        }
+    }
+
     public function start-path-edit(pane: int) {
         if (pane == 0) {
             root.local-path-input = root.local-path-text;
             root.local-path-editing = true;
+            lpath-flick.content-x = 0px;
             lpath-inp.focus();
             lpath-inp.select-all();
         } else {
             root.remote-path-input = root.remote-path-text;
             root.remote-path-editing = true;
+            rpath-flick.content-x = 0px;
             rpath-inp.focus();
             rpath-inp.select-all();
         }
@@ -148,9 +183,15 @@ export component SftpWorkspace inherits Rectangle {
     callback cancel-transfer(string);
     callback clear-done-transfers();
     callback toggle-sftp-running();
+    callback drag-drop-transfer(int, int);
     callback hover-tip(bool, string, length, length);
 
     background: Theme.bg;
+
+    sftp-focus := FocusScope {
+        width: 0px;
+        height: 0px;
+    }
 
     VerticalLayout {
         padding: 0px;
@@ -348,14 +389,17 @@ export component SftpWorkspace inherits Rectangle {
             spacing: 0px;
 
             // LEFT PANE: THIS PC
-            Rectangle {
+            lpane-box := Rectangle {
                 min-width: 0px;
                 preferred-width: 0px;
                 horizontal-stretch: 1;
                 border-radius: 10px;
-                border-width: 0px;
+                border-width: 1px;
+                border-color: root.drop-on-local ? Theme.green
+                    : (root.active-pane == 0 ? Theme.accent : Theme.border);
                 background: Theme.panel;
                 clip: true;
+                animate border-color { duration: Theme.motion-fast; easing: ease-out; }
 
                 VerticalLayout {
                     padding: 0px;
@@ -524,7 +568,7 @@ export component SftpWorkspace inherits Rectangle {
                                         height: 22px;
                                         icon: @image-url("../assets/icons/edit.svg");
                                         icon-size: 11px;
-                                        tooltip: "Edit path (Ctrl+L)";
+                                        tooltip: root.is-macos ? "Edit path (Cmd+L)" : "Edit path (Ctrl+L)";
                                         hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
                                         clicked => { root.start-path-edit(0); }
                                     }
@@ -538,19 +582,43 @@ export component SftpWorkspace inherits Rectangle {
                                         padding-left: 8px;
                                         padding-right: 4px;
                                         spacing: 4px;
-                                        lpath-inp := TextInput {
+                                        lpath-flick := Flickable {
                                             horizontal-stretch: 1;
-                                            single-line: true;
-                                            text <=> root.local-path-input;
-                                            color: Theme.text;
-                                            font-size: 11.5px;
-                                            font-family: Theme.mono-font;
-                                            selection-background-color: Theme.accent-tint;
-                                            selection-foreground-color: Theme.text;
-                                            vertical-alignment: center;
-                                            accepted => {
-                                                root.nav-path-submit(0, self.text);
-                                                root.local-path-editing = false;
+                                            height: 100%;
+                                            content-width: max(self.width, lpath-inp.preferred-width + 14px);
+                                            content-height: self.height;
+                                            interactive: false;
+
+                                            lpath-inp := TextInput {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: max(parent.width, self.preferred-width + 14px);
+                                                height: parent.height;
+                                                single-line: true;
+                                                text <=> root.local-path-input;
+                                                color: Theme.text;
+                                                font-size: 11.5px;
+                                                font-family: Theme.mono-font;
+                                                selection-background-color: Theme.accent-tint;
+                                                selection-foreground-color: Theme.text;
+                                                vertical-alignment: center;
+                                                cursor-position-changed(pos) => {
+                                                    if (pos.x + lpath-flick.content-x > lpath-flick.width - 14px) {
+                                                        lpath-flick.content-x = -(pos.x - lpath-flick.width + 14px);
+                                                    } else if (pos.x + lpath-flick.content-x < 8px) {
+                                                        lpath-flick.content-x = -max(0px, pos.x - 8px);
+                                                    }
+                                                }
+                                                edited => {
+                                                    if (lpath-flick.content-x < -max(0px, lpath-flick.content-width - lpath-flick.width)) {
+                                                        lpath-flick.content-x = -max(0px, lpath-flick.content-width - lpath-flick.width);
+                                                    }
+                                                }
+                                                accepted => {
+                                                    root.nav-path-submit(0, self.text);
+                                                    root.local-path-editing = false;
+                                                    sftp-focus.focus();
+                                                }
                                             }
                                         }
                                         RemoxIconButton {
@@ -559,7 +627,10 @@ export component SftpWorkspace inherits Rectangle {
                                             height: 20px;
                                             icon: @image-url("../assets/icons/close.svg");
                                             icon-size: 10px;
-                                            clicked => { root.local-path-editing = false; }
+                                            clicked => {
+                                                root.local-path-editing = false;
+                                                sftp-focus.focus();
+                                            }
                                         }
                                     }
                                 }
@@ -606,8 +677,14 @@ export component SftpWorkspace inherits Rectangle {
                         l-empty-ta := TouchArea {
                             pointer-event(ev) => {
                                 if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    sftp-focus.focus();
+                                    root.local-path-editing = false;
+                                    root.remote-path-editing = false;
                                     root.open-empty-ctx(0, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    sftp-focus.focus();
+                                    root.local-path-editing = false;
+                                    root.remote-path-editing = false;
                                     root.clear-selection(0);
                                 }
                             }
@@ -645,11 +722,62 @@ export component SftpWorkspace inherits Rectangle {
                                     }
 
                                     lrow-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.row-clicked(0, idx); }
+                                        mouse-cursor: root.drag-active ? MouseCursor.grabbing : pointer;
+                                        clicked => {
+                                            if (root.suppress-next-click) {
+                                                root.suppress-next-click = false;
+                                            } else {
+                                                root.row-clicked(0, idx);
+                                            }
+                                        }
                                         double-clicked => { root.row-double-clicked(0, idx); }
                                         pointer-event(ev) => {
-                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                sftp-focus.focus();
+                                                root.local-path-editing = false;
+                                                root.remote-path-editing = false;
+                                                root.suppress-next-click = false;
+                                                if (!row.is_drive) {
+                                                    root.drag-armed = true;
+                                                    root.drag-active = false;
+                                                    root.drag-src-pane = 0;
+                                                    root.drag-src-idx = idx;
+                                                    root.drag-label = (root.local-selected-count > 1 && row.selected)
+                                                        ? (root.local-selected-count + " items")
+                                                        : row.name;
+                                                    root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                                    root.drag-start-y = self.absolute-position.y + self.mouse-y;
+                                                    root.drag-cur-x = root.drag-start-x;
+                                                    root.drag-cur-y = root.drag-start-y;
+                                                }
+                                            } else if (ev.kind == PointerEventKind.move && root.drag-armed && root.drag-src-pane == 0 && root.drag-src-idx == idx) {
+                                                root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                                if (!root.drag-active && (abs(root.drag-cur-x - root.drag-start-x) > 8px || abs(root.drag-cur-y - root.drag-start-y) > 8px)) {
+                                                    root.drag-active = true;
+                                                }
+                                            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.drag-armed && root.drag-src-pane == 0 && root.drag-src-idx == idx) {
+                                                root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                                if (root.drag-active) {
+                                                    root.suppress-next-click = true;
+                                                    if (root.drop-on-remote) {
+                                                        root.drag-drop-transfer(0, idx);
+                                                    }
+                                                }
+                                                root.drag-armed = false;
+                                                root.drag-active = false;
+                                                root.drag-src-pane = -1;
+                                                root.drag-src-idx = -1;
+                                            } else if (ev.kind == PointerEventKind.cancel && root.drag-src-pane == 0 && root.drag-src-idx == idx) {
+                                                root.drag-armed = false;
+                                                root.drag-active = false;
+                                                root.drag-src-pane = -1;
+                                                root.drag-src-idx = -1;
+                                            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                sftp-focus.focus();
+                                                root.local-path-editing = false;
+                                                root.remote-path-editing = false;
                                                 root.open-row-ctx(0, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                             }
                                         }
@@ -714,11 +842,62 @@ export component SftpWorkspace inherits Rectangle {
                                 animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
 
                                 lgrid-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.row-clicked(0, idx); }
+                                    mouse-cursor: root.drag-active ? MouseCursor.grabbing : pointer;
+                                    clicked => {
+                                        if (root.suppress-next-click) {
+                                            root.suppress-next-click = false;
+                                        } else {
+                                            root.row-clicked(0, idx);
+                                        }
+                                    }
                                     double-clicked => { root.row-double-clicked(0, idx); }
                                     pointer-event(ev) => {
-                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                            sftp-focus.focus();
+                                            root.local-path-editing = false;
+                                            root.remote-path-editing = false;
+                                            root.suppress-next-click = false;
+                                            if (!row.is_drive) {
+                                                root.drag-armed = true;
+                                                root.drag-active = false;
+                                                root.drag-src-pane = 0;
+                                                root.drag-src-idx = idx;
+                                                root.drag-label = (root.local-selected-count > 1 && row.selected)
+                                                    ? (root.local-selected-count + " items")
+                                                    : row.name;
+                                                root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-start-y = self.absolute-position.y + self.mouse-y;
+                                                root.drag-cur-x = root.drag-start-x;
+                                                root.drag-cur-y = root.drag-start-y;
+                                            }
+                                        } else if (ev.kind == PointerEventKind.move && root.drag-armed && root.drag-src-pane == 0 && root.drag-src-idx == idx) {
+                                            root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                            root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                            if (!root.drag-active && (abs(root.drag-cur-x - root.drag-start-x) > 8px || abs(root.drag-cur-y - root.drag-start-y) > 8px)) {
+                                                root.drag-active = true;
+                                            }
+                                        } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.drag-armed && root.drag-src-pane == 0 && root.drag-src-idx == idx) {
+                                            root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                            root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                            if (root.drag-active) {
+                                                root.suppress-next-click = true;
+                                                if (root.drop-on-remote) {
+                                                    root.drag-drop-transfer(0, idx);
+                                                }
+                                            }
+                                            root.drag-armed = false;
+                                            root.drag-active = false;
+                                            root.drag-src-pane = -1;
+                                            root.drag-src-idx = -1;
+                                        } else if (ev.kind == PointerEventKind.cancel && root.drag-src-pane == 0 && root.drag-src-idx == idx) {
+                                            root.drag-armed = false;
+                                            root.drag-active = false;
+                                            root.drag-src-pane = -1;
+                                            root.drag-src-idx = -1;
+                                        } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            sftp-focus.focus();
+                                            root.local-path-editing = false;
+                                            root.remote-path-editing = false;
                                             root.open-row-ctx(0, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                         }
                                     }
@@ -747,6 +926,44 @@ export component SftpWorkspace inherits Rectangle {
                                         font-size: 10px;
                                         font-family: Theme.mono-font;
                                         horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.drop-on-local : Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: Theme.light-mode ? #18724520 : #34d3991e;
+                            border-width: 2px;
+                            border-radius: 6px;
+                            border-color: Theme.green;
+                            Rectangle {
+                                width: min(parent.width - 32px, dl-hint.preferred-width + 28px);
+                                height: 40px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.green;
+                                background: Theme.panel;
+                                dl-hint := HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 8px;
+                                    Image {
+                                        width: 15px; height: 15px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("../assets/icons/download.svg");
+                                        colorize: Theme.green;
+                                    }
+                                    Text {
+                                        text: "Drop to download to " + root.local-path-text;
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                             }
@@ -941,14 +1158,17 @@ export component SftpWorkspace inherits Rectangle {
             }
 
             // RIGHT PANE: SERVER
-            Rectangle {
+            rpane-box := Rectangle {
                 min-width: 0px;
                 preferred-width: 0px;
                 horizontal-stretch: 1;
                 border-radius: 10px;
-                border-width: 0px;
+                border-width: 1px;
+                border-color: ((root.os-drop-active || root.drop-on-remote) && root.sftp-running) ? Theme.accent2
+                    : (root.active-pane == 1 ? Theme.accent : Theme.border);
                 background: Theme.panel;
                 clip: true;
+                animate border-color { duration: Theme.motion-fast; easing: ease-out; }
 
                 VerticalLayout {
                     padding: 0px;
@@ -1135,7 +1355,7 @@ export component SftpWorkspace inherits Rectangle {
                                         height: 22px;
                                         icon: @image-url("../assets/icons/edit.svg");
                                         icon-size: 11px;
-                                        tooltip: "Edit path (Ctrl+L)";
+                                        tooltip: root.is-macos ? "Edit path (Cmd+L)" : "Edit path (Ctrl+L)";
                                         hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
                                         clicked => { root.start-path-edit(1); }
                                     }
@@ -1149,19 +1369,43 @@ export component SftpWorkspace inherits Rectangle {
                                         padding-left: 8px;
                                         padding-right: 4px;
                                         spacing: 4px;
-                                        rpath-inp := TextInput {
+                                        rpath-flick := Flickable {
                                             horizontal-stretch: 1;
-                                            single-line: true;
-                                            text <=> root.remote-path-input;
-                                            color: Theme.text;
-                                            font-size: 11.5px;
-                                            font-family: Theme.mono-font;
-                                            selection-background-color: Theme.accent-tint;
-                                            selection-foreground-color: Theme.text;
-                                            vertical-alignment: center;
-                                            accepted => {
-                                                root.nav-path-submit(1, self.text);
-                                                root.remote-path-editing = false;
+                                            height: 100%;
+                                            content-width: max(self.width, rpath-inp.preferred-width + 14px);
+                                            content-height: self.height;
+                                            interactive: false;
+
+                                            rpath-inp := TextInput {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: max(parent.width, self.preferred-width + 14px);
+                                                height: parent.height;
+                                                single-line: true;
+                                                text <=> root.remote-path-input;
+                                                color: Theme.text;
+                                                font-size: 11.5px;
+                                                font-family: Theme.mono-font;
+                                                selection-background-color: Theme.accent-tint;
+                                                selection-foreground-color: Theme.text;
+                                                vertical-alignment: center;
+                                                cursor-position-changed(pos) => {
+                                                    if (pos.x + rpath-flick.content-x > rpath-flick.width - 14px) {
+                                                        rpath-flick.content-x = -(pos.x - rpath-flick.width + 14px);
+                                                    } else if (pos.x + rpath-flick.content-x < 8px) {
+                                                        rpath-flick.content-x = -max(0px, pos.x - 8px);
+                                                    }
+                                                }
+                                                edited => {
+                                                    if (rpath-flick.content-x < -max(0px, rpath-flick.content-width - rpath-flick.width)) {
+                                                        rpath-flick.content-x = -max(0px, rpath-flick.content-width - rpath-flick.width);
+                                                    }
+                                                }
+                                                accepted => {
+                                                    root.nav-path-submit(1, self.text);
+                                                    root.remote-path-editing = false;
+                                                    sftp-focus.focus();
+                                                }
                                             }
                                         }
                                         RemoxIconButton {
@@ -1170,7 +1414,10 @@ export component SftpWorkspace inherits Rectangle {
                                             height: 20px;
                                             icon: @image-url("../assets/icons/close.svg");
                                             icon-size: 10px;
-                                            clicked => { root.remote-path-editing = false; }
+                                            clicked => {
+                                                root.remote-path-editing = false;
+                                                sftp-focus.focus();
+                                            }
                                         }
                                     }
                                 }
@@ -1218,8 +1465,14 @@ export component SftpWorkspace inherits Rectangle {
                         r-empty-ta := TouchArea {
                             pointer-event(ev) => {
                                 if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                    sftp-focus.focus();
+                                    root.local-path-editing = false;
+                                    root.remote-path-editing = false;
                                     root.open-empty-ctx(1, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                 } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                    sftp-focus.focus();
+                                    root.local-path-editing = false;
+                                    root.remote-path-editing = false;
                                     root.clear-selection(1);
                                 }
                             }
@@ -1257,11 +1510,60 @@ export component SftpWorkspace inherits Rectangle {
                                     }
 
                                     rrow-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.row-clicked(1, idx); }
+                                        mouse-cursor: root.drag-active ? MouseCursor.grabbing : pointer;
+                                        clicked => {
+                                            if (root.suppress-next-click) {
+                                                root.suppress-next-click = false;
+                                            } else {
+                                                root.row-clicked(1, idx);
+                                            }
+                                        }
                                         double-clicked => { root.row-double-clicked(1, idx); }
                                         pointer-event(ev) => {
-                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                sftp-focus.focus();
+                                                root.local-path-editing = false;
+                                                root.remote-path-editing = false;
+                                                root.suppress-next-click = false;
+                                                root.drag-armed = true;
+                                                root.drag-active = false;
+                                                root.drag-src-pane = 1;
+                                                root.drag-src-idx = idx;
+                                                root.drag-label = (root.remote-selected-count > 1 && row.selected)
+                                                    ? (root.remote-selected-count + " items")
+                                                    : row.name;
+                                                root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-start-y = self.absolute-position.y + self.mouse-y;
+                                                root.drag-cur-x = root.drag-start-x;
+                                                root.drag-cur-y = root.drag-start-y;
+                                            } else if (ev.kind == PointerEventKind.move && root.drag-armed && root.drag-src-pane == 1 && root.drag-src-idx == idx) {
+                                                root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                                if (!root.drag-active && (abs(root.drag-cur-x - root.drag-start-x) > 8px || abs(root.drag-cur-y - root.drag-start-y) > 8px)) {
+                                                    root.drag-active = true;
+                                                }
+                                            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.drag-armed && root.drag-src-pane == 1 && root.drag-src-idx == idx) {
+                                                root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                                root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                                if (root.drag-active) {
+                                                    root.suppress-next-click = true;
+                                                    if (root.drop-on-local) {
+                                                        root.drag-drop-transfer(1, idx);
+                                                    }
+                                                }
+                                                root.drag-armed = false;
+                                                root.drag-active = false;
+                                                root.drag-src-pane = -1;
+                                                root.drag-src-idx = -1;
+                                            } else if (ev.kind == PointerEventKind.cancel && root.drag-src-pane == 1 && root.drag-src-idx == idx) {
+                                                root.drag-armed = false;
+                                                root.drag-active = false;
+                                                root.drag-src-pane = -1;
+                                                root.drag-src-idx = -1;
+                                            } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                                sftp-focus.focus();
+                                                root.local-path-editing = false;
+                                                root.remote-path-editing = false;
                                                 root.open-row-ctx(1, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                             }
                                         }
@@ -1335,11 +1637,60 @@ export component SftpWorkspace inherits Rectangle {
                                 animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
 
                                 rgrid-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.row-clicked(1, idx); }
+                                    mouse-cursor: root.drag-active ? MouseCursor.grabbing : pointer;
+                                    clicked => {
+                                        if (root.suppress-next-click) {
+                                            root.suppress-next-click = false;
+                                        } else {
+                                            root.row-clicked(1, idx);
+                                        }
+                                    }
                                     double-clicked => { root.row-double-clicked(1, idx); }
                                     pointer-event(ev) => {
-                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                            sftp-focus.focus();
+                                            root.local-path-editing = false;
+                                            root.remote-path-editing = false;
+                                            root.suppress-next-click = false;
+                                            root.drag-armed = true;
+                                            root.drag-active = false;
+                                            root.drag-src-pane = 1;
+                                            root.drag-src-idx = idx;
+                                            root.drag-label = (root.remote-selected-count > 1 && row.selected)
+                                                ? (root.remote-selected-count + " items")
+                                                : row.name;
+                                            root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                            root.drag-start-y = self.absolute-position.y + self.mouse-y;
+                                            root.drag-cur-x = root.drag-start-x;
+                                            root.drag-cur-y = root.drag-start-y;
+                                        } else if (ev.kind == PointerEventKind.move && root.drag-armed && root.drag-src-pane == 1 && root.drag-src-idx == idx) {
+                                            root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                            root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                            if (!root.drag-active && (abs(root.drag-cur-x - root.drag-start-x) > 8px || abs(root.drag-cur-y - root.drag-start-y) > 8px)) {
+                                                root.drag-active = true;
+                                            }
+                                        } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left && root.drag-armed && root.drag-src-pane == 1 && root.drag-src-idx == idx) {
+                                            root.drag-cur-x = self.absolute-position.x + self.mouse-x;
+                                            root.drag-cur-y = self.absolute-position.y + self.mouse-y;
+                                            if (root.drag-active) {
+                                                root.suppress-next-click = true;
+                                                if (root.drop-on-local) {
+                                                    root.drag-drop-transfer(1, idx);
+                                                }
+                                            }
+                                            root.drag-armed = false;
+                                            root.drag-active = false;
+                                            root.drag-src-pane = -1;
+                                            root.drag-src-idx = -1;
+                                        } else if (ev.kind == PointerEventKind.cancel && root.drag-src-pane == 1 && root.drag-src-idx == idx) {
+                                            root.drag-armed = false;
+                                            root.drag-active = false;
+                                            root.drag-src-pane = -1;
+                                            root.drag-src-idx = -1;
+                                        } else if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                                            sftp-focus.focus();
+                                            root.local-path-editing = false;
+                                            root.remote-path-editing = false;
                                             root.open-row-ctx(1, idx, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                         }
                                     }
@@ -1368,6 +1719,46 @@ export component SftpWorkspace inherits Rectangle {
                                         font-size: 10px;
                                         font-family: Theme.mono-font;
                                         horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (root.os-drop-active || root.drop-on-remote) && root.sftp-running : Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: Theme.accent-tint;
+                            border-width: 2px;
+                            border-radius: 6px;
+                            border-color: Theme.accent2;
+                            Rectangle {
+                                width: min(parent.width - 32px, up-hint.preferred-width + 28px);
+                                height: 40px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.accent2;
+                                background: Theme.panel;
+                                up-hint := HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 8px;
+                                    Image {
+                                        width: 15px; height: 15px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("../assets/icons/upload.svg");
+                                        colorize: Theme.accent2;
+                                    }
+                                    Text {
+                                        text: root.os-drop-active
+                                            ? ("Drop from " + (root.is-macos ? "Finder" : "Explorer") + " to upload to " + root.remote-path-text)
+                                            : ("Drop to upload to " + root.remote-path-text);
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                             }
@@ -1819,16 +2210,22 @@ export component SftpWorkspace inherits Rectangle {
                 // Shortcut hint chips
                 HorizontalLayout {
                     spacing: 5px;
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Tab"; }
+                    Text { text: "pane"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: root.is-macos ? "Cmd+A" : "Ctrl+A"; }
+                    Text { text: "select all"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: root.is-macos ? "Cmd+L" : "Ctrl+L"; }
+                    Text { text: "path"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: root.is-macos ? "Cmd+F" : "Ctrl+F"; }
+                    Text { text: "filter"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: root.is-macos ? "Cmd+U" : "Ctrl+U"; }
+                    Text { text: "transfer"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
                     KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F2"; }
                     Text { text: "rename"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
-                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Del"; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: root.is-macos ? "Cmd+⌫" : "Del"; }
                     Text { text: "delete"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
                     KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F5"; }
                     Text { text: "refresh"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
-                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Ctrl+A"; }
-                    Text { text: "select all"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
-                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "Esc"; }
-                    Text { text: "clear"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
                 }
 
                 Text {
@@ -1841,6 +2238,43 @@ export component SftpWorkspace inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
+            }
+        }
+    }
+
+    if root.drag-active : Rectangle {
+        x: clamp(root.drag-cur-x - root.absolute-position.x + 14px, 8px, max(8px, root.width - self.width - 8px));
+        y: clamp(root.drag-cur-y - root.absolute-position.y + 14px, 8px, max(8px, root.height - self.height - 8px));
+        width: drag-pill-row.preferred-width;
+        height: 28px;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: (root.drop-on-remote || root.drop-on-local) ? Theme.accent2 : Theme.border;
+        background: Theme.surface2;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000070;
+
+        drag-pill-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            Image {
+                width: 13px;
+                height: 13px;
+                y: (parent.height - self.height) / 2;
+                source: root.drag-src-pane == 0
+                    ? @image-url("../assets/icons/upload.svg")
+                    : @image-url("../assets/icons/download.svg");
+                colorize: root.drag-src-pane == 0 ? Theme.accent2 : Theme.green;
+            }
+            Text {
+                text: root.drop-on-remote
+                    ? ("Upload " + root.drag-label)
+                    : (root.drop-on-local ? ("Download " + root.drag-label) : root.drag-label);
+                color: Theme.text;
+                font-size: 11.5px;
+                font-weight: 600;
+                vertical-alignment: center;
             }
         }
     }

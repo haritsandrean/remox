@@ -1791,6 +1791,8 @@ async fn open_rdp_tcp_and_x224(
             res.map_err(|e| format!("RDP TCP connection failed: {e}"))?
         }
     };
+    let _ = tcp.set_nodelay(true);
+    let _ = remox_core::enable_tcp_keepalive(&tcp);
     let client_addr: SocketAddr = tcp
         .local_addr()
         .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());

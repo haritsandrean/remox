@@ -38,8 +38,8 @@ use sftp_mgr::{
     classify_file_kind, default_local_home, enumerate_local_dir, format_bytes,
     format_drive_free_summary, format_timestamp, join_local_path, local_breadcrumbs,
     local_delete_batch, local_mkdir, local_parent_path, local_rename, remote_breadcrumbs,
-    remote_parent_path, resolve_terminal_cwd, sort_and_filter_local, sort_and_filter_remote,
-    LocalSftpEntry, SortColumn, SortOrder, THIS_PC_ROOT,
+    remote_parent_path, resolve_terminal_cwd, sort_and_filter_local_ex,
+    sort_and_filter_remote_ex, LocalSftpEntry, SortColumn, SortOrder, THIS_PC_ROOT,
 };
 use slint::winit_030::winit::dpi::PhysicalPosition;
 use slint::winit_030::winit::event::{ElementState, WindowEvent};
@@ -118,6 +118,7 @@ struct SftpTabState {
     open_rx: Option<oneshot::Receiver<Result<SftpSessionHandle, String>>>,
     df_rx: Option<oneshot::Receiver<Option<String>>>,
     active_pane: u8,
+    show_hidden: bool,
     last_click: Option<(u8, String, Instant)>,
     transfers: Vec<TransferItemState>,
     queue_collapsed: bool,
@@ -173,6 +174,7 @@ impl SftpTabState {
             open_rx: None,
             df_rx: None,
             active_pane: 0,
+            show_hidden: true,
             last_click: None,
             transfers: Vec::new(),
             queue_collapsed: false,
@@ -583,6 +585,8 @@ struct AppState {
     folder_modal_assign_to_editor: bool,
     ctx_target: CtxTarget,
     sftp_prompt: SftpPromptKind,
+    pending_os_drops: Vec<PathBuf>,
+    os_drop_flush_at: Option<Instant>,
     window_center_attempts: u8,
     window_focused: bool,
     tick_is_idle: bool,
@@ -638,6 +642,7 @@ fn init_app_runtime(
     renderer_badge: &str,
     initial_scale: f32,
 ) -> Rc<RefCell<AppState>> {
+    app.set_is_macos(cfg!(target_os = "macos"));
     app.set_renderer_badge(renderer_badge.into());
     let saved_pref = match store.settings.renderer.as_deref() {
         Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "femtovg" | "metal") => "gpu",
@@ -752,6 +757,8 @@ fn init_app_runtime(
         folder_modal_assign_to_editor: false,
         ctx_target: CtxTarget::None,
         sftp_prompt: SftpPromptKind::None,
+        pending_os_drops: Vec::new(),
+        os_drop_flush_at: None,
         window_center_attempts: 0,
         window_focused: true,
         tick_is_idle: false,
@@ -877,7 +884,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && s.hostkey_queue.is_empty()
                 && s.active_mfa.is_none()
                 && s.mfa_queue.is_empty()
-                && s.pending_resize_deadline.is_none();
+                && s.pending_resize_deadline.is_none()
+                && s.os_drop_flush_at.is_none();
             s.tick_is_idle = idle_now;
             !idle_now
         };
@@ -3654,6 +3662,29 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(120));
                 EventResult::Propagate
             }
+            WindowEvent::HoveredFile(_) => {
+                let can_drop = s.active_tab_idx.and_then(|i| s.tabs.get(i)).is_some_and(|t| {
+                    matches!(&t.backend, TabBackend::Ssh(ssh) if ssh.sftp.open && ssh.sftp.running)
+                });
+                app.set_sftp_os_drop_active(can_drop);
+                EventResult::Propagate
+            }
+            WindowEvent::HoveredFileCancelled => {
+                app.set_sftp_os_drop_active(false);
+                EventResult::Propagate
+            }
+            WindowEvent::DroppedFile(path) => {
+                app.set_sftp_os_drop_active(false);
+                let sftp_open = s.active_tab_idx.and_then(|i| s.tabs.get(i)).is_some_and(|t| {
+                    matches!(&t.backend, TabBackend::Ssh(ssh) if ssh.sftp.open)
+                });
+                if sftp_open {
+                    s.pending_os_drops.push(path.clone());
+                    s.os_drop_flush_at = Some(Instant::now() + Duration::from_millis(60));
+                    return EventResult::PreventDefault;
+                }
+                EventResult::Propagate
+            }
             WindowEvent::KeyboardInput {
                 event: key_ev,
                 is_synthetic,
@@ -3663,6 +3694,8 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 let shift = s.modifiers.shift_key();
                 let alt = s.modifiers.alt_key();
                 let super_key = s.modifiers.super_key();
+                let is_macos = cfg!(target_os = "macos");
+                let primary = is_primary_mod(ctrl, super_key, is_macos);
                 let pressed = key_ev.state == ElementState::Pressed;
                 if *is_synthetic && pressed {
                     return EventResult::Propagate;
@@ -3706,22 +3739,32 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     return EventResult::Propagate;
                 }
 
-                // Shortcut global Ctrl+Shift+P / Ctrl+K (UI focus) -> Palette, Ctrl+Shift+Q -> Quick Connect, Ctrl(+Shift)+Tab -> Tab.
-                if pressed && ((ctrl && shift && matches!(mapped, Some(PhysicalKey::Char('p' | 'P'))))
-                    || (ctrl && !shift && !alt && !app.get_ssh_stage_focused() && !app.get_rdp_stage_focused()
+                // Shortcut global Ctrl/Cmd+Shift+P atau Ctrl/Cmd+K (UI focus) -> Palette, Ctrl/Cmd+Shift+Q -> Quick Connect, Tab switch.
+                if pressed && ((primary && shift && !alt && matches!(mapped, Some(PhysicalKey::Char('p' | 'P'))))
+                    || (primary && !shift && !alt && !app.get_ssh_stage_focused() && !app.get_rdp_stage_focused()
                         && matches!(mapped, Some(PhysicalKey::Char('k' | 'K')))))
                 {
                     drop(s);
                     app.invoke_open_command_palette();
                     return EventResult::PreventDefault;
                 }
-                if pressed && ctrl && shift && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q'))) {
+                if pressed && primary && shift && !alt && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q'))) {
                     app.set_show_quick_connect(true);
                     return EventResult::PreventDefault;
                 }
-                if pressed && ctrl && matches!(mapped, Some(PhysicalKey::Tab)) && s.tabs.len() > 1 {
+                if pressed
+                    && s.tabs.len() > 1
+                    && ((ctrl && !alt && matches!(mapped, Some(PhysicalKey::Tab)))
+                        || (is_macos && super_key && shift && !ctrl && !alt
+                            && matches!(mapped, Some(PhysicalKey::BracketRight | PhysicalKey::BracketLeft))))
+                {
                     let cur = s.active_tab_idx.unwrap_or(0);
-                    let next = if shift {
+                    let prev_dir = if ctrl {
+                        shift
+                    } else {
+                        matches!(mapped, Some(PhysicalKey::BracketLeft))
+                    };
+                    let next = if prev_dir {
                         (cur + s.tabs.len() - 1) % s.tabs.len()
                     } else {
                         (cur + 1) % s.tabs.len()
@@ -3749,6 +3792,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         if pressed && matches!(mapped, Some(PhysicalKey::Escape)) {
                             app.set_sftp_local_path_editing(false);
                             app.set_sftp_remote_path_editing(false);
+                            drop(s);
                             app.invoke_focus_active_stage();
                             return EventResult::PreventDefault;
                         }
@@ -3757,7 +3801,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     if let Some(pk) = mapped {
                         if pressed {
                             match pk {
-                                PhysicalKey::Char('l' | 'L') if ctrl && !shift && !alt => {
+                                PhysicalKey::Char('l' | 'L') if primary && !shift && !alt => {
                                     let active_pane = match s.tabs.get(active_idx) {
                                         Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) => {
                                             ssh.sftp.active_pane as i32
@@ -3768,36 +3812,193 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                     app.invoke_focus_sftp_path_edit(active_pane);
                                     return EventResult::PreventDefault;
                                 }
+                                PhysicalKey::Char('f' | 'F') if primary && !shift && !alt => {
+                                    let active_pane = match s.tabs.get(active_idx) {
+                                        Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) => {
+                                            ssh.sftp.active_pane as i32
+                                        }
+                                        _ => 0,
+                                    };
+                                    drop(s);
+                                    app.invoke_focus_sftp_search(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Char('n' | 'N') if primary && shift && !alt => {
+                                    let active_pane = match s.tabs.get(active_idx) {
+                                        Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) => {
+                                            ssh.sftp.active_pane as i32
+                                        }
+                                        _ => 0,
+                                    };
+                                    drop(s);
+                                    app.invoke_sftp_request_new_folder(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Char('c' | 'C') if primary && !shift && !alt => {
+                                    sftp_copy_selected_paths(&app, &mut s, active_idx);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Char('h' | 'H') if primary && !shift && !alt => {
+                                    sftp_toggle_hidden_files(&app, &mut s, active_idx);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Period
+                                    if (is_macos && primary && shift && !alt)
+                                        || (!is_macos && primary && !shift && !alt) =>
+                                {
+                                    sftp_toggle_hidden_files(&app, &mut s, active_idx);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Char('r' | 'R') if primary && !shift && !alt => {
+                                    sftp_refresh_both(&app, &mut s, active_idx);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Char('u' | 'U') if primary && !shift && !alt => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane,
+                                        _ => 0,
+                                    });
+                                    if active_pane == 0 {
+                                        sftp_enqueue_upload_selected(&app, &mut s);
+                                    } else {
+                                        sftp_enqueue_download_selected(&app, &mut s);
+                                    }
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Tab if !ctrl && !shift && !alt && !super_key => {
+                                    if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(active_idx) {
+                                        ssh.sftp.active_pane = if ssh.sftp.active_pane == 0 { 1 } else { 0 };
+                                    }
+                                    sync_sftp_ui(&app, &s);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::BracketLeft if is_macos && primary && !shift && !alt => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane as i32,
+                                        _ => 0,
+                                    });
+                                    drop(s);
+                                    app.invoke_sftp_nav_back(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::BracketRight if is_macos && primary && !shift && !alt => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane as i32,
+                                        _ => 0,
+                                    });
+                                    drop(s);
+                                    app.invoke_sftp_nav_forward(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::ArrowLeft if alt && !ctrl && !super_key => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane as i32,
+                                        _ => 0,
+                                    });
+                                    drop(s);
+                                    app.invoke_sftp_nav_back(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::ArrowRight if alt && !ctrl && !super_key => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane as i32,
+                                        _ => 0,
+                                    });
+                                    drop(s);
+                                    app.invoke_sftp_nav_forward(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::ArrowUp if alt && !ctrl && !super_key => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane as i32,
+                                        _ => 0,
+                                    });
+                                    drop(s);
+                                    app.invoke_sftp_nav_up(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Backspace if !ctrl && !shift && !alt && !super_key => {
+                                    let active_pane = s.tabs.get(active_idx).map_or(0, |t| match &t.backend {
+                                        TabBackend::Ssh(ssh) => ssh.sftp.active_pane as i32,
+                                        _ => 0,
+                                    });
+                                    drop(s);
+                                    app.invoke_sftp_nav_up(active_pane);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::Backspace if is_macos && primary && !alt => {
+                                    let has_sel = matches!(
+                                        s.tabs.get(active_idx),
+                                        Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. })
+                                            if !ssh.sftp.local_selected.is_empty() || !ssh.sftp.remote_selected.is_empty()
+                                    );
+                                    if has_sel {
+                                        sftp_open_delete_for_active(&app, &mut s, active_idx);
+                                        return EventResult::PreventDefault;
+                                    }
+                                }
+                                PhysicalKey::Char('r' | 'R') if is_macos && primary && shift && !alt => {
+                                    sftp_open_rename_for_active(&app, &mut s, active_idx);
+                                    return EventResult::PreventDefault;
+                                }
+                                PhysicalKey::ArrowDown | PhysicalKey::ArrowUp if !ctrl && !alt && !super_key => {
+                                    let delta = if matches!(pk, PhysicalKey::ArrowDown) { 1isize } else { -1isize };
+                                    sftp_step_selection(&app, &mut s, active_idx, delta, shift);
+                                    return EventResult::PreventDefault;
+                                }
                                 PhysicalKey::Enter | PhysicalKey::NumpadEnter => {
+                                    enum SftpEnterAct { None, NavDir, Upload, Download }
+                                    let mut act = SftpEnterAct::None;
                                     if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(active_idx) {
                                         let pane = ssh.sftp.active_pane;
                                         if pane == 0 && ssh.sftp.local_selected.len() == 1 {
                                             if let Some(sel_path) = ssh.sftp.local_selected.iter().next().cloned() {
-                                                if let Some(e) = ssh.sftp.local_entries.iter().find(|e| e.path == sel_path && e.is_dir).cloned() {
-                                                    navigate_local(&mut ssh.sftp, e.path, true);
-                                                    if ssh.sftp.sync_browse {
-                                                        if let Some(p) = ssh.sftp.remote_entries.iter().find(|r| r.is_dir && r.name == e.name).cloned() {
-                                                            navigate_remote(&mut ssh.sftp, p.path, true);
+                                                if let Some(e) = ssh.sftp.local_entries.iter().find(|e| e.path == sel_path).cloned() {
+                                                    if e.is_dir {
+                                                        navigate_local(&mut ssh.sftp, e.path, true);
+                                                        if ssh.sftp.sync_browse {
+                                                            if let Some(p) = ssh.sftp.remote_entries.iter().find(|r| r.is_dir && r.name == e.name).cloned() {
+                                                                navigate_remote(&mut ssh.sftp, p.path, true);
+                                                            }
                                                         }
+                                                        act = SftpEnterAct::NavDir;
+                                                    } else if !e.is_drive {
+                                                        act = SftpEnterAct::Upload;
                                                     }
-                                                    sync_sftp_ui(&app, &s);
-                                                    return EventResult::PreventDefault;
                                                 }
                                             }
                                         } else if pane == 1 && ssh.sftp.remote_selected.len() == 1 {
                                             if let Some(sel_path) = ssh.sftp.remote_selected.iter().next().cloned() {
-                                                if let Some(e) = ssh.sftp.remote_entries.iter().find(|e| e.path == sel_path && e.is_dir).cloned() {
-                                                    navigate_remote(&mut ssh.sftp, e.path, true);
-                                                    if ssh.sftp.sync_browse {
-                                                        if let Some(p) = ssh.sftp.local_entries.iter().find(|l| l.is_dir && l.name == e.name).cloned() {
-                                                            navigate_local(&mut ssh.sftp, p.path, true);
+                                                if let Some(e) = ssh.sftp.remote_entries.iter().find(|e| e.path == sel_path).cloned() {
+                                                    if e.is_dir {
+                                                        navigate_remote(&mut ssh.sftp, e.path, true);
+                                                        if ssh.sftp.sync_browse {
+                                                            if let Some(p) = ssh.sftp.local_entries.iter().find(|l| l.is_dir && l.name == e.name).cloned() {
+                                                                navigate_local(&mut ssh.sftp, p.path, true);
+                                                            }
                                                         }
+                                                        act = SftpEnterAct::NavDir;
+                                                    } else {
+                                                        act = SftpEnterAct::Download;
                                                     }
-                                                    sync_sftp_ui(&app, &s);
-                                                    return EventResult::PreventDefault;
                                                 }
                                             }
                                         }
+                                    }
+                                    match act {
+                                        SftpEnterAct::NavDir => {
+                                            sync_sftp_ui(&app, &s);
+                                            return EventResult::PreventDefault;
+                                        }
+                                        SftpEnterAct::Upload => {
+                                            sftp_enqueue_upload_selected(&app, &mut s);
+                                            return EventResult::PreventDefault;
+                                        }
+                                        SftpEnterAct::Download => {
+                                            sftp_enqueue_download_selected(&app, &mut s);
+                                            return EventResult::PreventDefault;
+                                        }
+                                        SftpEnterAct::None => {}
                                     }
                                 }
                                 PhysicalKey::F(5) => {
@@ -3821,6 +4022,19 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 }
                                 PhysicalKey::Escape => {
                                     if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(active_idx) {
+                                        let cleared_filter = if ssh.sftp.active_pane == 0 && !ssh.sftp.local_search.is_empty() {
+                                            ssh.sftp.local_search.clear();
+                                            true
+                                        } else if ssh.sftp.active_pane == 1 && !ssh.sftp.remote_search.is_empty() {
+                                            ssh.sftp.remote_search.clear();
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        if cleared_filter {
+                                            sync_sftp_ui(&app, &s);
+                                            return EventResult::PreventDefault;
+                                        }
                                         if !ssh.sftp.local_selected.is_empty() || !ssh.sftp.remote_selected.is_empty() {
                                             if ssh.sftp.active_pane == 0 && !ssh.sftp.local_selected.is_empty() {
                                                 ssh.sftp.local_selected.clear();
@@ -3835,7 +4049,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                         }
                                     }
                                 }
-                                PhysicalKey::Char('a' | 'A') if ctrl && !shift && !alt => {
+                                PhysicalKey::Char('a' | 'A') if primary && !shift && !alt => {
                                     sftp_select_all_active_pane(&app, &mut s, active_idx);
                                     return EventResult::PreventDefault;
                                 }
@@ -3874,7 +4088,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 
                 if is_rdp && app.get_rdp_stage_focused() {
                     if let Some(pk) = mapped {
-                        if pressed && ctrl && !alt && matches!(pk, PhysicalKey::Char('v' | 'V')) {
+                        if pressed && (ctrl || super_key) && !alt && matches!(pk, PhysicalKey::Char('v' | 'V')) {
                             sync_clipboard_to_active_rdp(&mut s, false);
                         }
                         let kb_remote = s
@@ -3905,7 +4119,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     }
                 } else if is_vnc && app.get_rdp_stage_focused() {
                     if let Some(pk) = mapped {
-                        if pressed && ctrl && !alt && matches!(pk, PhysicalKey::Char('v' | 'V')) {
+                        if pressed && (ctrl || super_key) && !alt && matches!(pk, PhysicalKey::Char('v' | 'V')) {
                             sync_clipboard_to_active_rdp(&mut s, false);
                         }
                         let txt = key_ev.text.as_deref().or_else(|| match &key_ev.logical_key {
@@ -4830,6 +5044,15 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         app.set_status_text(msg.into());
     }
 
+    // Proses berkas yang di-drop dari Explorer/Finder setelah jeda batch singkat.
+    if s.os_drop_flush_at.is_some_and(|dl| now >= dl) {
+        s.os_drop_flush_at = None;
+        let dropped = std::mem::take(&mut s.pending_os_drops);
+        if !dropped.is_empty() {
+            sftp_enqueue_upload_paths(app, s, dropped);
+        }
+    }
+
     // Debounce resize PTY/RDP agar sidebar/focus slide tidak memicu badai resize.
     if let Some(deadline) = s.pending_resize_deadline {
         let suppressed = s.suppress_resize_until.is_some_and(|u| now < u);
@@ -5555,6 +5778,7 @@ fn build_telnet_connect_config(
         elevate_method: sess.elevate_method.clone(),
         sudo_cmd: sess.sudo_cmd.clone(),
         elevate_password,
+        keep_alive_secs: if sess.keep_alive > 0 { sess.keep_alive as u64 } else { 0 },
     }
 }
 
@@ -6716,6 +6940,215 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
     }
 }
 
+fn is_primary_mod(ctrl: bool, super_key: bool, is_macos: bool) -> bool {
+    if is_macos {
+        super_key && !ctrl
+    } else {
+        ctrl && !super_key
+    }
+}
+
+fn collect_drop_upload_entries(paths: Vec<PathBuf>) -> Vec<(String, String, bool)> {
+    let mut entries = Vec::new();
+    for p in paths {
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            continue;
+        };
+        entries.push((p.to_string_lossy().into_owned(), name, is_dir));
+    }
+    entries
+}
+
+fn reveal_local_in_file_manager(path: &str, is_dir: bool) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(THIS_PC_ROOT) {
+        return Err("Open a local folder first before revealing in file manager.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        if is_dir {
+            std::process::Command::new("explorer")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        } else {
+            use std::os::windows::process::CommandExt;
+            let escaped = trimmed.replace('"', "");
+            std::process::Command::new("explorer")
+                .raw_arg(format!("/select,\"{escaped}\""))
+                .spawn()
+                .map_err(|e| format!("Failed to reveal in Explorer: {e}"))?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if !is_dir {
+            cmd.arg("-R");
+        }
+        cmd.arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal in Finder: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if is_dir {
+            trimmed.to_string()
+        } else {
+            Path::new(trimmed)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| trimmed.to_string())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+        return Ok(());
+    }
+}
+
+fn sftp_copy_selected_paths(app: &AppWindow, s: &mut AppState, tab_idx: usize) {
+    let text = {
+        let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get(tab_idx) else {
+            return;
+        };
+        if ssh.sftp.active_pane == 0 {
+            let rows = sort_and_filter_local_ex(
+                &ssh.sftp.local_entries,
+                &ssh.sftp.local_search,
+                &ssh.sftp.local_sort,
+                ssh.sftp.show_hidden,
+            );
+            let sel: Vec<String> = rows
+                .into_iter()
+                .filter(|e| ssh.sftp.local_selected.contains(&e.path))
+                .map(|e| e.path)
+                .collect();
+            if sel.is_empty() {
+                ssh.sftp.local_path.clone()
+            } else {
+                sel.join("\n")
+            }
+        } else {
+            let rows = sort_and_filter_remote_ex(
+                &ssh.sftp.remote_entries,
+                &ssh.sftp.remote_search,
+                &ssh.sftp.remote_sort,
+                ssh.sftp.show_hidden,
+            );
+            let sel: Vec<String> = rows
+                .into_iter()
+                .filter(|e| ssh.sftp.remote_selected.contains(&e.path))
+                .map(|e| e.path)
+                .collect();
+            if sel.is_empty() {
+                ssh.sftp.remote_path.clone()
+            } else {
+                sel.join("\n")
+            }
+        }
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    match s.clipboard.set_text(&text) {
+        Ok(()) => {
+            let lines = text.lines().count();
+            let msg = if lines == 1 {
+                format!("Copied path '{text}' to clipboard.")
+            } else {
+                format!("Copied {lines} paths to clipboard.")
+            };
+            app.set_status_text(msg.as_str().into());
+            push_toast(app, s, "ok", msg);
+        }
+        Err(e) => push_toast(app, s, "err", e.to_string()),
+    }
+}
+
+fn sftp_toggle_hidden_files(app: &AppWindow, s: &mut AppState, tab_idx: usize) {
+    let shown = {
+        let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        ssh.sftp.show_hidden = !ssh.sftp.show_hidden;
+        ssh.sftp.show_hidden
+    };
+    let msg = if shown {
+        "Hidden dotfiles are now visible."
+    } else {
+        "Hidden dotfiles are now hidden."
+    };
+    push_toast(app, s, "info", msg);
+    if s.active_tab_idx == Some(tab_idx) {
+        sync_sftp_ui(app, s);
+    }
+}
+
+fn sftp_step_selection(
+    app: &AppWindow,
+    s: &mut AppState,
+    tab_idx: usize,
+    delta: isize,
+    extend: bool,
+) {
+    if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(tab_idx) {
+        if ssh.sftp.active_pane == 0 {
+            let rows = sort_and_filter_local_ex(
+                &ssh.sftp.local_entries,
+                &ssh.sftp.local_search,
+                &ssh.sftp.local_sort,
+                ssh.sftp.show_hidden,
+            );
+            if rows.is_empty() {
+                return;
+            }
+            let cur = ssh.sftp.local_last_clicked.unwrap_or(0).min(rows.len() - 1);
+            let next = if ssh.sftp.local_selected.is_empty() {
+                if delta >= 0 { 0 } else { rows.len() - 1 }
+            } else {
+                cur.saturating_add_signed(delta).min(rows.len() - 1)
+            };
+            if !extend {
+                ssh.sftp.local_selected.clear();
+            }
+            ssh.sftp.local_selected.insert(rows[next].path.clone());
+            ssh.sftp.local_last_clicked = Some(next);
+        } else {
+            let rows = sort_and_filter_remote_ex(
+                &ssh.sftp.remote_entries,
+                &ssh.sftp.remote_search,
+                &ssh.sftp.remote_sort,
+                ssh.sftp.show_hidden,
+            );
+            if rows.is_empty() {
+                return;
+            }
+            let cur = ssh.sftp.remote_last_clicked.unwrap_or(0).min(rows.len() - 1);
+            let next = if ssh.sftp.remote_selected.is_empty() {
+                if delta >= 0 { 0 } else { rows.len() - 1 }
+            } else {
+                cur.saturating_add_signed(delta).min(rows.len() - 1)
+            };
+            if !extend {
+                ssh.sftp.remote_selected.clear();
+            }
+            ssh.sftp.remote_selected.insert(rows[next].path.clone());
+            ssh.sftp.remote_last_clicked = Some(next);
+        }
+    }
+    if s.active_tab_idx == Some(tab_idx) {
+        sync_sftp_ui(app, s);
+    }
+}
+
 fn terminal_select_all_bounds(
     cols: usize,
     rows: usize,
@@ -7242,6 +7675,8 @@ fn sync_sftp_ui(app: &AppWindow, s: &AppState) {
         return;
     }
 
+    app.set_sftp_active_pane(sf.active_pane as i32);
+    app.set_sftp_show_hidden(sf.show_hidden);
     app.set_sftp_mode_label(sf.mode_label.as_str().into());
     app.set_sftp_follow_terminal(sf.follow_terminal);
     app.set_sftp_sync_browse(sf.sync_browse);
@@ -7281,7 +7716,12 @@ fn sync_sftp_ui(app: &AppWindow, s: &AppState) {
         .collect();
     app.set_sftp_remote_crumbs(ModelRc::new(VecModel::from(rcrumbs)));
 
-    let lfiltered = sort_and_filter_local(&sf.local_entries, &sf.local_search, &sf.local_sort);
+    let lfiltered = sort_and_filter_local_ex(
+        &sf.local_entries,
+        &sf.local_search,
+        &sf.local_sort,
+        sf.show_hidden,
+    );
     let mut l_total_bytes: u64 = 0;
     let mut l_sel_count: i32 = 0;
     let mut l_sel_bytes: u64 = 0;
@@ -7335,7 +7775,12 @@ fn sync_sftp_ui(app: &AppWindow, s: &AppState) {
     app.set_sftp_local_selected_size(format_bytes(l_sel_bytes).into());
     app.set_sftp_local_selected_label(l_sel_label.into());
 
-    let rfiltered = sort_and_filter_remote(&sf.remote_entries, &sf.remote_search, &sf.remote_sort);
+    let rfiltered = sort_and_filter_remote_ex(
+        &sf.remote_entries,
+        &sf.remote_search,
+        &sf.remote_sort,
+        sf.show_hidden,
+    );
     let mut r_total_bytes: u64 = 0;
     let mut r_sel_count: i32 = 0;
     let mut r_sel_bytes: u64 = 0;
@@ -7643,17 +8088,23 @@ fn sftp_select_all_active_pane(app: &AppWindow, s: &mut AppState, tab_idx: usize
     if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(tab_idx) {
         let pane = ssh.sftp.active_pane;
         if pane == 0 {
-            let rows = sort_and_filter_local(
+            let rows = sort_and_filter_local_ex(
                 &ssh.sftp.local_entries,
                 &ssh.sftp.local_search,
                 &ssh.sftp.local_sort,
+                ssh.sftp.show_hidden,
             );
-            ssh.sftp.local_selected = rows.into_iter().map(|e| e.path).collect();
+            ssh.sftp.local_selected = rows
+                .into_iter()
+                .filter(|e| !e.is_drive)
+                .map(|e| e.path)
+                .collect();
         } else {
-            let rows = sort_and_filter_remote(
+            let rows = sort_and_filter_remote_ex(
                 &ssh.sftp.remote_entries,
                 &ssh.sftp.remote_search,
                 &ssh.sftp.remote_sort,
+                ssh.sftp.show_hidden,
             );
             ssh.sftp.remote_selected = rows.into_iter().map(|e| e.path).collect();
         }
@@ -7823,25 +8274,52 @@ fn format_selection_label(
     }
 }
 
+fn sftp_enqueue_upload_paths(app: &AppWindow, s: &mut AppState, paths: Vec<PathBuf>) {
+    let entries = collect_drop_upload_entries(paths);
+    if entries.is_empty() {
+        push_toast(app, s, "err", "No readable files or folders found in drop.");
+        return;
+    }
+    sftp_enqueue_upload_entries(app, s, entries);
+}
+
 fn sftp_enqueue_upload_selected(app: &AppWindow, s: &mut AppState) {
     let Some(idx) = s.active_tab_idx else { return; };
-    let (running, remote_dir, selected_entries, existing_remote_names) = {
+    let entries = {
         let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get(idx) else {
             return;
         };
-        let mut entries = Vec::new();
-        for e in &ssh.sftp.local_entries {
-            if !e.is_drive && ssh.sftp.local_selected.contains(&e.path) {
-                entries.push((e.path.clone(), e.name.clone(), e.is_dir));
-            }
-        }
+        ssh.sftp
+            .local_entries
+            .iter()
+            .filter(|e| !e.is_drive && ssh.sftp.local_selected.contains(&e.path))
+            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
+            .collect::<Vec<_>>()
+    };
+    if entries.is_empty() {
+        push_toast(app, s, "info", "Select a file or folder to upload.");
+        return;
+    }
+    sftp_enqueue_upload_entries(app, s, entries);
+}
+
+fn sftp_enqueue_upload_entries(
+    app: &AppWindow,
+    s: &mut AppState,
+    selected_entries: Vec<(String, String, bool)>,
+) {
+    let Some(idx) = s.active_tab_idx else { return; };
+    let (running, remote_dir, existing_remote_names) = {
+        let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get(idx) else {
+            return;
+        };
         let existing: HashSet<String> = ssh
             .sftp
             .remote_entries
             .iter()
             .map(|e| e.name.clone())
             .collect();
-        (ssh.sftp.running, ssh.sftp.remote_path.clone(), entries, existing)
+        (ssh.sftp.running, ssh.sftp.remote_path.clone(), existing)
     };
     if !running {
         push_toast(app, s, "err", "Start SFTP first before uploading.");
@@ -8042,6 +8520,12 @@ fn sftp_handle_ctx_action(
         "sftp:access_as" => app.invoke_sftp_open_access_modal(),
         "sftp:follow_terminal" => app.invoke_sftp_toggle_follow_terminal(),
         "sftp:sync_browse" => app.invoke_sftp_toggle_sync_browse(),
+        "sftp:toggle_hidden" => {
+            let mut s = st.borrow_mut();
+            if let Some(idx) = s.active_tab_idx {
+                sftp_toggle_hidden_files(app, &mut s, idx);
+            }
+        }
         "sftp:refresh_both" => {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
@@ -8101,6 +8585,49 @@ fn sftp_handle_ctx_action(
             }
         }
         "sftp:row_delete" => app.invoke_sftp_delete_selected(pane),
+        "sftp:copy_path" => {
+            let mut s = st.borrow_mut();
+            if let Some(idx) = s.active_tab_idx {
+                if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
+                }
+                sftp_copy_selected_paths(app, &mut s, idx);
+            }
+        }
+        "sftp:copy_dir_path" => {
+            let mut s = st.borrow_mut();
+            let dir_path = s.active_tab_idx.and_then(|i| s.tabs.get(i)).map(|t| match &t.backend {
+                TabBackend::Ssh(ssh) => {
+                    if pane == 0 {
+                        ssh.sftp.local_path.clone()
+                    } else {
+                        ssh.sftp.remote_path.clone()
+                    }
+                }
+                _ => String::new(),
+            }).unwrap_or_default();
+            if !dir_path.is_empty() {
+                match s.clipboard.set_text(&dir_path) {
+                    Ok(()) => push_toast(app, &mut s, "ok", format!("Copied '{dir_path}'")),
+                    Err(e) => push_toast(app, &mut s, "err", e.to_string()),
+                }
+            }
+        }
+        "sftp:reveal_local" => {
+            let mut s = st.borrow_mut();
+            let target = if !path.is_empty() {
+                (path, is_dir)
+            } else {
+                let p = s.active_tab_idx.and_then(|i| s.tabs.get(i)).map(|t| match &t.backend {
+                    TabBackend::Ssh(ssh) => ssh.sftp.local_path.clone(),
+                    _ => String::new(),
+                }).unwrap_or_default();
+                (p, true)
+            };
+            if let Err(e) = reveal_local_in_file_manager(&target.0, target.1) {
+                push_toast(app, &mut s, "err", e);
+            }
+        }
         _ => {}
     }
 }
@@ -8139,9 +8666,8 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 start_sftp_channel(&mut s, idx);
             }
             sync_sftp_ui(&app, &s);
-            if !app.get_sftp_open() {
-                app.invoke_focus_active_stage();
-            }
+            drop(s);
+            app.invoke_focus_active_stage();
         });
     }
 
@@ -8330,6 +8856,10 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let sync_on = s.active_tab_idx.and_then(|i| s.tabs.get(i)).is_some_and(|t| {
                 matches!(&t.backend, TabBackend::Ssh(ssh) if ssh.sftp.sync_browse)
             });
+            let hidden_on = s.active_tab_idx.and_then(|i| s.tabs.get(i)).is_some_and(|t| {
+                matches!(&t.backend, TabBackend::Ssh(ssh) if ssh.sftp.show_hidden)
+            });
+            let hidden_kbd = if cfg!(target_os = "macos") { "Cmd+Shift+." } else { "Ctrl+H" };
             s.ctx_target = CtxTarget::SftpOverflow;
             let items = vec![
                 ctx_hdr("SFTP ACTIONS"),
@@ -8346,6 +8876,14 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     "sftp:sync_browse",
                     if sync_on { "Disable sync browse" } else { "Enable sync browse" },
                     "check",
+                    false,
+                    false,
+                ),
+                ctx_item_kbd(
+                    "sftp:toggle_hidden",
+                    if hidden_on { "Hide hidden dotfiles" } else { "Show hidden dotfiles" },
+                    "list",
+                    hidden_kbd,
                     false,
                     false,
                 ),
@@ -8372,23 +8910,56 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_sftp_open_pane_menu(move |pane, x, y| {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
+            let hidden_on = s.active_tab_idx.and_then(|i| s.tabs.get(i)).is_some_and(|t| {
+                matches!(&t.backend, TabBackend::Ssh(ssh) if ssh.sftp.show_hidden)
+            });
+            if let Some(idx) = s.active_tab_idx {
+                if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
+                }
+            }
+            let pmod = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+            let hidden_kbd = if cfg!(target_os = "macos") { "Cmd+Shift+." } else { "Ctrl+H" };
+            let mkdir_kbd = format!("{pmod}+Shift+N");
             s.ctx_target = CtxTarget::SftpPaneMenu { pane };
-            let items = vec![
+            let mut items = vec![
                 ctx_hdr(if pane == 0 { "THIS PC PANE" } else { "SERVER PANE" }),
-                ctx_item("sftp:pane_up", "Go to parent folder", "arrow-up", false, false),
+                ctx_item_kbd("sftp:pane_up", "Go to parent folder", "arrow-up", "Backspace", false, false),
                 ctx_item_kbd("sftp:pane_refresh", "Refresh", "refresh", "F5", false, false),
                 ctx_item("sftp:pane_home", "Go to home", "folder", false, false),
+                ctx_item("sftp:copy_dir_path", "Copy folder path", "duplicate", false, false),
+            ];
+            if pane == 0 {
+                let reveal_lbl = if cfg!(target_os = "macos") {
+                    "Reveal in Finder"
+                } else if cfg!(windows) {
+                    "Reveal in Explorer"
+                } else {
+                    "Open in File Manager"
+                };
+                items.push(ctx_item("sftp:reveal_local", reveal_lbl, "folder", false, false));
+            }
+            items.extend([
                 ctx_sep(),
-                ctx_item("sftp:pane_mkdir", "New folder", "folder-plus", false, false),
-                ctx_item_kbd("sftp:pane_select_all", "Select all", "check", "Ctrl+A", false, false),
+                ctx_item_kbd("sftp:pane_mkdir", "New folder", "folder-plus", &mkdir_kbd, false, false),
+                ctx_item_kbd("sftp:pane_select_all", "Select all", "check", &format!("{pmod}+A"), false, false),
                 ctx_sep(),
+                ctx_item_kbd(
+                    "sftp:toggle_hidden",
+                    if hidden_on { "Hide hidden dotfiles" } else { "Show hidden dotfiles" },
+                    "list",
+                    hidden_kbd,
+                    false,
+                    false,
+                ),
                 ctx_item("sftp:pane_list", "List view", "settings", false, false),
                 ctx_item("sftp:pane_grid", "Grid view", "settings", false, false),
-            ];
+            ]);
             app.set_ctx_items(ModelRc::new(VecModel::from(items)));
             app.set_ctx_x(x);
             app.set_ctx_y(y);
             app.set_ctx_open(true);
+            sync_sftp_ui(&app, &s);
         });
     }
 
@@ -8406,10 +8977,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 ssh.sftp.active_pane = pane as u8;
                 let u_idx = usize::try_from(row_idx).ok();
                 if pane == 0 {
-                    let filtered = sort_and_filter_local(
+                    let filtered = sort_and_filter_local_ex(
                         &ssh.sftp.local_entries,
                         &ssh.sftp.local_search,
                         &ssh.sftp.local_sort,
+                        ssh.sftp.show_hidden,
                     );
                     u_idx.and_then(|i| filtered.get(i)).map(|e| {
                         if !ssh.sftp.local_selected.contains(&e.path) {
@@ -8429,10 +9001,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         (e.path.clone(), e.is_dir, e.is_drive, e.name.clone(), e.size, sel_cnt, dir_cnt, file_cnt, ssh.sftp.running)
                     })
                 } else {
-                    let filtered = sort_and_filter_remote(
+                    let filtered = sort_and_filter_remote_ex(
                         &ssh.sftp.remote_entries,
                         &ssh.sftp.remote_search,
                         &ssh.sftp.remote_sort,
+                        ssh.sftp.show_hidden,
                     );
                     u_idx.and_then(|i| filtered.get(i)).map(|e| {
                         if !ssh.sftp.remote_selected.contains(&e.path) {
@@ -8487,26 +9060,55 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             } else {
                 "Delete file".to_string()
             };
+            let pmod = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+            let del_kbd = if cfg!(target_os = "macos") { "Cmd+⌫" } else { "Del" };
+            let rename_kbd = if cfg!(target_os = "macos") { "Cmd+Shift+R" } else { "F2" };
             let mut items = vec![ctx_hdr(&hdr)];
             if sel_cnt <= 1 && is_dir {
                 items.push(ctx_item("sftp:row_enter", "Enter folder", "folder", false, false));
             }
             if !is_drive {
-                items.push(ctx_item(
+                items.push(ctx_item_kbd(
                     "sftp:row_transfer",
                     &transfer_label,
                     if pane == 0 { "upload" } else { "download" },
+                    &format!("{pmod}+U"),
                     false,
                     !running,
                 ));
             }
+            items.push(ctx_item_kbd(
+                "sftp:copy_path",
+                "Copy full path",
+                "duplicate",
+                &format!("{pmod}+C"),
+                false,
+                false,
+            ));
+            if pane == 0 && !is_drive {
+                let reveal_lbl = if cfg!(target_os = "macos") {
+                    "Reveal in Finder"
+                } else if cfg!(windows) {
+                    "Reveal in Explorer"
+                } else {
+                    "Open in File Manager"
+                };
+                items.push(ctx_item("sftp:reveal_local", reveal_lbl, "folder", false, false));
+            }
             items.push(ctx_sep());
-            items.push(ctx_item("sftp:pane_mkdir", "New folder", "folder-plus", false, is_drive));
-            items.push(ctx_item_kbd("sftp:row_rename", "Rename", "edit", "F2", false, is_drive || sel_cnt > 1));
-            items.push(ctx_item_kbd("sftp:row_delete", &delete_label, "trash", "Del", true, is_drive));
+            items.push(ctx_item_kbd(
+                "sftp:pane_mkdir",
+                "New folder",
+                "folder-plus",
+                &format!("{pmod}+Shift+N"),
+                false,
+                is_drive,
+            ));
+            items.push(ctx_item_kbd("sftp:row_rename", "Rename", "edit", rename_kbd, false, is_drive || sel_cnt > 1));
+            items.push(ctx_item_kbd("sftp:row_delete", &delete_label, "trash", del_kbd, true, is_drive));
             items.push(ctx_sep());
             items.push(ctx_item_kbd("sftp:pane_refresh", "Refresh", "refresh", "F5", false, false));
-            items.push(ctx_item_kbd("sftp:pane_select_all", "Select all", "check", "Ctrl+A", false, false));
+            items.push(ctx_item_kbd("sftp:pane_select_all", "Select all", "check", &format!("{pmod}+A"), false, false));
             app.set_ctx_items(ModelRc::new(VecModel::from(items)));
             app.set_ctx_x(x);
             app.set_ctx_y(y);
@@ -8526,19 +9128,35 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     ssh.sftp.active_pane = pane as u8;
                 }
             }
+            let pmod = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+            let del_kbd = if cfg!(target_os = "macos") { "Cmd+⌫" } else { "Del" };
             s.ctx_target = CtxTarget::SftpEmpty { pane };
-            let items = vec![
-                ctx_item("sftp:pane_mkdir", "New folder", "folder-plus", false, false),
+            let mut items = vec![
+                ctx_item_kbd("sftp:pane_mkdir", "New folder", "folder-plus", &format!("{pmod}+Shift+N"), false, false),
                 ctx_item_kbd("sftp:row_rename", "Rename", "edit", "F2", false, true),
-                ctx_item_kbd("sftp:row_delete", "Delete", "trash", "Del", true, true),
+                ctx_item_kbd("sftp:row_delete", "Delete", "trash", del_kbd, true, true),
+                ctx_item("sftp:copy_dir_path", "Copy folder path", "duplicate", false, false),
+            ];
+            if pane == 0 {
+                let reveal_lbl = if cfg!(target_os = "macos") {
+                    "Reveal in Finder"
+                } else if cfg!(windows) {
+                    "Reveal in Explorer"
+                } else {
+                    "Open in File Manager"
+                };
+                items.push(ctx_item("sftp:reveal_local", reveal_lbl, "folder", false, false));
+            }
+            items.extend([
                 ctx_sep(),
                 ctx_item_kbd("sftp:pane_refresh", "Refresh", "refresh", "F5", false, false),
-                ctx_item_kbd("sftp:pane_select_all", "Select all", "check", "Ctrl+A", false, false),
-            ];
+                ctx_item_kbd("sftp:pane_select_all", "Select all", "check", &format!("{pmod}+A"), false, false),
+            ]);
             app.set_ctx_items(ModelRc::new(VecModel::from(items)));
             app.set_ctx_x(x);
             app.set_ctx_y(y);
             app.set_ctx_open(true);
+            sync_sftp_ui(&app, &s);
         });
     }
 
@@ -8550,6 +9168,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         ssh.sftp.local_grid = grid;
                     } else {
@@ -8569,6 +9188,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         if let Some(prev) = ssh.sftp.local_back.pop() {
                             let cur = ssh.sftp.local_path.clone();
@@ -8594,6 +9214,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         if let Some(next) = ssh.sftp.local_fwd.pop() {
                             let cur = ssh.sftp.local_path.clone();
@@ -8619,6 +9240,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         let p = local_parent_path(&ssh.sftp.local_path);
                         navigate_local(&mut ssh.sftp, p, true);
@@ -8648,6 +9270,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         refresh_local_pane(&mut ssh.sftp);
                     } else {
@@ -8672,6 +9295,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         navigate_local(&mut ssh.sftp, default_local_home(), true);
                     } else if !ssh.sftp.remote_home.is_empty() {
@@ -8692,6 +9316,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         navigate_local(&mut ssh.sftp, path.into(), true);
                     } else {
@@ -8778,6 +9403,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let c = SortColumn::from_str(col.as_str());
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         ssh.sftp.local_sort.toggle(c);
                     } else {
@@ -8795,7 +9421,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_sftp_row_clicked(move |pane, row_idx| {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
-            let ctrl = s.modifiers.control_key();
+            let ctrl = is_primary_mod(
+                s.modifiers.control_key(),
+                s.modifiers.super_key(),
+                cfg!(target_os = "macos"),
+            );
             let shift = s.modifiers.shift_key();
             let Some(idx) = s.active_tab_idx else { return; };
             let Some(u_idx) = usize::try_from(row_idx).ok() else { return; };
@@ -8804,10 +9434,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
                 ssh.sftp.active_pane = pane as u8;
                 if pane == 0 {
-                    let rows = sort_and_filter_local(
+                    let rows = sort_and_filter_local_ex(
                         &ssh.sftp.local_entries,
                         &ssh.sftp.local_search,
                         &ssh.sftp.local_sort,
+                        ssh.sftp.show_hidden,
                     );
                     if let Some(entry) = rows.get(u_idx).cloned() {
                         if shift {
@@ -8854,10 +9485,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         }
                     }
                 } else {
-                    let rows = sort_and_filter_remote(
+                    let rows = sort_and_filter_remote_ex(
                         &ssh.sftp.remote_entries,
                         &ssh.sftp.remote_search,
                         &ssh.sftp.remote_sort,
+                        ssh.sftp.show_hidden,
                     );
                     if let Some(entry) = rows.get(u_idx).cloned() {
                         if shift {
@@ -8927,10 +9559,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 ssh.sftp.active_pane = pane as u8;
                 ssh.sftp.last_click = None;
                 if pane == 0 {
-                    let rows = sort_and_filter_local(
+                    let rows = sort_and_filter_local_ex(
                         &ssh.sftp.local_entries,
                         &ssh.sftp.local_search,
                         &ssh.sftp.local_sort,
+                        ssh.sftp.show_hidden,
                     );
                     if let Some(e) = rows.get(u_idx).cloned() {
                         if e.is_dir {
@@ -8948,10 +9581,11 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         }
                     }
                 } else {
-                    let rows = sort_and_filter_remote(
+                    let rows = sort_and_filter_remote_ex(
                         &ssh.sftp.remote_entries,
                         &ssh.sftp.remote_search,
                         &ssh.sftp.remote_sort,
+                        ssh.sftp.show_hidden,
                     );
                     if let Some(e) = rows.get(u_idx).cloned() {
                         if e.is_dir {
@@ -8987,6 +9621,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
                 if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                    ssh.sftp.active_pane = pane as u8;
                     if pane == 0 {
                         ssh.sftp.local_selected.clear();
                     } else {
@@ -8994,6 +9629,63 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     }
                 }
                 sync_sftp_ui(&app, &s);
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_drag_drop_transfer(move |src_pane, src_idx| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let Some(idx) = s.active_tab_idx else { return; };
+            let Some(u_idx) = usize::try_from(src_idx).ok() else { return; };
+            let valid = if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
+                ssh.sftp.active_pane = src_pane as u8;
+                if src_pane == 0 {
+                    let rows = sort_and_filter_local_ex(
+                        &ssh.sftp.local_entries,
+                        &ssh.sftp.local_search,
+                        &ssh.sftp.local_sort,
+                        ssh.sftp.show_hidden,
+                    );
+                    if let Some(entry) = rows.get(u_idx) {
+                        if !entry.is_drive && !ssh.sftp.local_selected.contains(&entry.path) {
+                            ssh.sftp.local_selected.clear();
+                            ssh.sftp.local_selected.insert(entry.path.clone());
+                        }
+                        !entry.is_drive
+                    } else {
+                        false
+                    }
+                } else {
+                    let rows = sort_and_filter_remote_ex(
+                        &ssh.sftp.remote_entries,
+                        &ssh.sftp.remote_search,
+                        &ssh.sftp.remote_sort,
+                        ssh.sftp.show_hidden,
+                    );
+                    if let Some(entry) = rows.get(u_idx) {
+                        if !ssh.sftp.remote_selected.contains(&entry.path) {
+                            ssh.sftp.remote_selected.clear();
+                            ssh.sftp.remote_selected.insert(entry.path.clone());
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if !valid {
+                return;
+            }
+            if src_pane == 0 {
+                sftp_enqueue_upload_selected(&app, &mut s);
+            } else {
+                sftp_enqueue_download_selected(&app, &mut s);
             }
         });
     }
@@ -10672,5 +11364,36 @@ mod ui_tests {
         assert!(!mac_items[0].disabled);
         assert_eq!(mac_items[1].shortcut.as_str(), "Cmd+Shift+V");
         assert_eq!(mac_items[3].shortcut.as_str(), "Cmd+Shift+F");
+    }
+
+    #[test]
+    fn primary_mod_distinguishes_macos_and_windows_and_os_drop_validation() {
+        // Windows: Ctrl tanpa Super
+        assert!(super::is_primary_mod(true, false, false));
+        assert!(!super::is_primary_mod(false, true, false));
+        assert!(!super::is_primary_mod(true, true, false));
+
+        // macOS: Cmd (Super) tanpa Ctrl
+        assert!(super::is_primary_mod(false, true, true));
+        assert!(!super::is_primary_mod(true, false, true));
+        assert!(!super::is_primary_mod(true, true, true));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("sample.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let dir_path = tmp.path().join("subdir");
+        std::fs::create_dir(&dir_path).unwrap();
+        let missing_path = tmp.path().join("missing.bin");
+
+        let entries = super::collect_drop_upload_entries(vec![
+            file_path.clone(),
+            dir_path.clone(),
+            missing_path,
+        ]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].1, "sample.txt");
+        assert!(!entries[0].2);
+        assert_eq!(entries[1].1, "subdir");
+        assert!(entries[1].2);
     }
 }

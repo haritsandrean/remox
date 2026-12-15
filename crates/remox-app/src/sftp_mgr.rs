@@ -442,15 +442,19 @@ pub fn format_drive_free_summary() -> String {
         .join(" · ")
 }
 
-pub fn sort_and_filter_local(
+pub fn sort_and_filter_local_ex(
     entries: &[LocalSftpEntry],
     filter: &str,
     sort: &SortOrder,
+    show_hidden: bool,
 ) -> Vec<LocalSftpEntry> {
     let needle = filter.trim().to_ascii_lowercase();
     let mut out: Vec<LocalSftpEntry> = entries
         .iter()
-        .filter(|e| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle))
+        .filter(|e| {
+            (show_hidden || e.is_drive || !e.name.starts_with('.'))
+                && (needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle))
+        })
         .cloned()
         .collect();
     out.sort_by(|a, b| {
@@ -478,15 +482,19 @@ pub fn sort_and_filter_local(
     out
 }
 
-pub fn sort_and_filter_remote(
+pub fn sort_and_filter_remote_ex(
     entries: &[SftpEntry],
     filter: &str,
     sort: &SortOrder,
+    show_hidden: bool,
 ) -> Vec<SftpEntry> {
     let needle = filter.trim().to_ascii_lowercase();
     let mut out: Vec<SftpEntry> = entries
         .iter()
-        .filter(|e| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle))
+        .filter(|e| {
+            (show_hidden || !e.name.starts_with('.'))
+                && (needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle))
+        })
         .cloned()
         .collect();
     out.sort_by(|a, b| {
@@ -605,14 +613,14 @@ mod tests {
             column: SortColumn::Size,
             asc: false,
         };
-        let sorted = sort_and_filter_remote(&rows, "", &order);
+        let sorted = sort_and_filter_remote_ex(&rows, "", &order, true);
         assert_eq!(sorted[0].name, "logs");
         assert_eq!(sorted[1].name, "zeta.log");
         assert_eq!(sorted[2].name, "alpha.rs");
 
         order.column = SortColumn::Name;
         order.asc = true;
-        let filtered = sort_and_filter_remote(&rows, "LOG", &order);
+        let filtered = sort_and_filter_remote_ex(&rows, "LOG", &order, true);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].name, "logs");
         assert_eq!(filtered[1].name, "zeta.log");
@@ -655,5 +663,59 @@ mod tests {
         );
         assert_eq!(resolve_terminal_cwd("~/apps", None, "."), None);
         assert_eq!(resolve_terminal_cwd("relative/dir", None, "/home/ops"), None);
+    }
+
+    #[test]
+    fn hidden_files_toggle_filters_dotfiles_in_local_and_remote() {
+        let local_entries = vec![
+            LocalSftpEntry {
+                name: ".env".into(),
+                path: r"C:\work\.env".into(),
+                is_dir: false,
+                is_drive: false,
+                size: 12,
+                modified: 0,
+                kind: "key".into(),
+            },
+            LocalSftpEntry {
+                name: "app.conf".into(),
+                path: r"C:\work\app.conf".into(),
+                is_dir: false,
+                is_drive: false,
+                size: 24,
+                modified: 0,
+                kind: "key".into(),
+            },
+        ];
+        let remote_entries = vec![
+            SftpEntry {
+                name: ".ssh".into(),
+                path: "/home/ops/.ssh".into(),
+                is_dir: true,
+                size: 0,
+                modified: 0,
+                owner: "ops".into(),
+                permissions: 0,
+            },
+            SftpEntry {
+                name: "logs".into(),
+                path: "/home/ops/logs".into(),
+                is_dir: true,
+                size: 0,
+                modified: 0,
+                owner: "ops".into(),
+                permissions: 0,
+            },
+        ];
+        let sort = SortOrder::default();
+        assert_eq!(sort_and_filter_local_ex(&local_entries, "", &sort, true).len(), 2);
+        let hidden_local = sort_and_filter_local_ex(&local_entries, "", &sort, false);
+        assert_eq!(hidden_local.len(), 1);
+        assert_eq!(hidden_local[0].name, "app.conf");
+
+        assert_eq!(sort_and_filter_remote_ex(&remote_entries, "", &sort, true).len(), 2);
+        let hidden_remote = sort_and_filter_remote_ex(&remote_entries, "", &sort, false);
+        assert_eq!(hidden_remote.len(), 1);
+        assert_eq!(hidden_remote[0].name, "logs");
     }
 }

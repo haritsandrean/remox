@@ -193,6 +193,7 @@ async fn run_vnc_session(
         }
     };
     let _ = tcp.set_nodelay(true);
+    let _ = remox_core::enable_tcp_keepalive(&tcp);
 
     let negotiated = negotiate_security(tcp, &config, event_tx, &cancel).await?;
     let mut tr = negotiated.transport;

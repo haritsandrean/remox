@@ -339,22 +339,44 @@ export component RemoxInput inherits Rectangle {
                 overflow: elide;
             }
 
-            inp := TextInput {
+            inp-flick := Flickable {
                 x: 0px;
                 y: 0px;
                 width: 100%;
                 height: 100%;
-                text <=> root.text;
-                color: Theme.text;
-                selection-background-color: Theme.accent-tint;
-                selection-foreground-color: Theme.text;
-                font-size: 12.5px;
-                font-family: root.font-family;
-                input-type: root.input-type;
-                single-line: true;
-                vertical-alignment: center;
-                edited => { root.edited(self.text); }
-                accepted => { root.accepted(); }
+                content-width: max(self.width, inp.preferred-width + 12px);
+                content-height: self.height;
+                interactive: false;
+
+                inp := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: max(parent.width, self.preferred-width + 12px);
+                    height: parent.height;
+                    text <=> root.text;
+                    color: Theme.text;
+                    selection-background-color: Theme.accent-tint;
+                    selection-foreground-color: Theme.text;
+                    font-size: 12.5px;
+                    font-family: root.font-family;
+                    input-type: root.input-type;
+                    single-line: true;
+                    vertical-alignment: center;
+                    cursor-position-changed(pos) => {
+                        if (pos.x + inp-flick.content-x > inp-flick.width - 14px) {
+                            inp-flick.content-x = -(pos.x - inp-flick.width + 14px);
+                        } else if (pos.x + inp-flick.content-x < 8px) {
+                            inp-flick.content-x = -max(0px, pos.x - 8px);
+                        }
+                    }
+                    edited => {
+                        if (inp-flick.content-x < -max(0px, inp-flick.content-width - inp-flick.width)) {
+                            inp-flick.content-x = -max(0px, inp-flick.content-width - inp-flick.width);
+                        }
+                        root.edited(self.text);
+                    }
+                    accepted => { root.accepted(); }
+                }
             }
         }
     }

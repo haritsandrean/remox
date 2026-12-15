@@ -1154,8 +1154,9 @@ async fn run_ssh_session(
         &config.ssh_options,
     )?;
     let client_cfg = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(300)),
+        inactivity_timeout: None,
         keepalive_interval: keepalive,
+        keepalive_max: 6,
         preferred,
         ..Default::default()
     });
@@ -1173,9 +1174,18 @@ async fn run_ssh_session(
     };
 
     let addr = (config.host.as_str(), config.port);
+    let tcp = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        res = tokio::net::TcpStream::connect(addr) => {
+            res.map_err(|e| format!("SSH connection failed: {e}"))?
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let _ = remox_core::enable_tcp_keepalive(&tcp);
+
     let mut handle = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        res = client::connect(client_cfg, addr, handler) => {
+        res = client::connect_stream(client_cfg, tcp, handler) => {
             res.map_err(|e| format!("SSH connection failed: {e}"))?
         }
     };
