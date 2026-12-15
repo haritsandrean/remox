@@ -242,6 +242,8 @@ struct SshTabState {
     log_path: Option<PathBuf>,
     recording: bool,
     selection: Option<((usize, usize), (usize, usize))>,
+    selection_anchor: Option<(usize, usize)>,
+    last_term_click: Option<((usize, usize), Instant, u8)>,
     dragging: bool,
     saved_password: Zeroizing<String>,
     reconnect_attempts: u32,
@@ -1088,6 +1090,9 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 app.set_show_about_modal(true);
             } else if id == "action:toggle_sidebar" {
                 app.invoke_toggle_sidebar();
+            } else if id == "action:open_logs" {
+                let mut s = st.borrow_mut();
+                open_session_logs_for_app(&app, &mut s, false);
             } else if id == "action:new_tab_find" {
                 let mut s = st.borrow_mut();
                 if let Some(idx) = s.active_tab_idx {
@@ -1240,6 +1245,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     false,
                 ),
                 ctx_item("app:palette", "Command palette", "settings", false, false),
+                ctx_item("app:open_logs", "Open session logs folder", "folder", false, false),
                 ctx_item(
                     "app:theme",
                     if app.global::<Theme>().get_light_mode() { "Switch to Dark mode" } else { "Switch to Light mode" },
@@ -1414,6 +1420,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     "app:quick_connect" => app.set_show_quick_connect(true),
                     "app:vault" => app.invoke_open_vault_or_creds(),
                     "app:palette" => app.invoke_open_command_palette(),
+                    "app:open_logs" => open_session_logs_for_app(&app, &mut st.borrow_mut(), false),
                     "app:theme" => app.invoke_toggle_ui_theme(),
                     "app:about" => app.set_show_about_modal(true),
                     _ => {}
@@ -1622,6 +1629,8 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                             {
                                 ssh.engine.reset();
                                 ssh.selection = None;
+                                ssh.selection_anchor = None;
+                                ssh.last_term_click = None;
                                 ssh.dragging = false;
                             }
                             s.find_matches_cache.clear();
@@ -2192,6 +2201,16 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
     {
         let app_weak = app.as_weak();
         let st = Rc::clone(state);
+        app.on_open_session_logs(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            open_session_logs_for_app(&app, &mut s, true);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
         app.on_update_find_query(move |q| {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
@@ -2336,6 +2355,7 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
         let st = Rc::clone(state);
         app.on_ssh_pointer_down(move |nx, ny| {
             let mut s = st.borrow_mut();
+            let shift = s.modifiers.shift_key();
             let (pw, ph) = s.last_ssh_phys;
             let scale = s.scale_factor;
             let Some(idx) = s.active_tab_idx else { return; };
@@ -2353,8 +2373,44 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
                 ..
             }) = s.tabs.get_mut(idx)
             {
-                ssh_mut.dragging = true;
-                ssh_mut.selection = Some((cell, cell));
+                if shift {
+                    let anchor = ssh_mut
+                        .selection
+                        .map(|(a, _)| a)
+                        .or(ssh_mut.selection_anchor)
+                        .unwrap_or(cell);
+                    ssh_mut.selection_anchor = Some(anchor);
+                    ssh_mut.selection = Some((anchor, cell));
+                    ssh_mut.dragging = true;
+                    ssh_mut.last_term_click = None;
+                } else {
+                    let click_count = match ssh_mut.last_term_click {
+                        Some((prev, ts, cnt))
+                            if ts.elapsed() <= Duration::from_millis(450)
+                                && prev.1 == cell.1
+                                && prev.0.abs_diff(cell.0) <= 1 =>
+                        {
+                            if cnt >= 3 { 1 } else { cnt + 1 }
+                        }
+                        _ => 1,
+                    };
+                    ssh_mut.last_term_click = Some((cell, Instant::now(), click_count));
+                    if click_count == 2 {
+                        let bounds = terminal_word_bounds(&snap, cell.0, cell.1);
+                        ssh_mut.selection = bounds;
+                        ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
+                        ssh_mut.dragging = false;
+                    } else if click_count == 3 {
+                        let bounds = terminal_line_bounds(&snap, cell.1);
+                        ssh_mut.selection = bounds;
+                        ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
+                        ssh_mut.dragging = false;
+                    } else {
+                        ssh_mut.selection_anchor = Some(cell);
+                        ssh_mut.selection = Some((cell, cell));
+                        ssh_mut.dragging = true;
+                    }
+                }
             }
             s.force_ssh_redraw = true;
         });
@@ -2414,12 +2470,15 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
                 ..
             }) = s.tabs.get_mut(idx)
             {
+                let was_dragging = ssh_mut.dragging;
                 ssh_mut.dragging = false;
-                if let Some((start, _)) = ssh_mut.selection {
-                    if start == cell {
-                        ssh_mut.selection = None;
-                    } else {
-                        ssh_mut.selection = Some((start, cell));
+                if was_dragging {
+                    if let Some((start, _)) = ssh_mut.selection {
+                        if start == cell {
+                            ssh_mut.selection = None;
+                        } else {
+                            ssh_mut.selection = Some((start, cell));
+                        }
                     }
                 }
                 ssh_mut.selection
@@ -3739,7 +3798,12 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     return EventResult::Propagate;
                 }
 
-                // Shortcut global Ctrl/Cmd+Shift+P atau Ctrl/Cmd+K (UI focus) -> Palette, Ctrl/Cmd+Shift+Q -> Quick Connect, Tab switch.
+                // Shortcut global Cmd+Q (macOS), Ctrl/Cmd+Shift+P atau Ctrl/Cmd+K (UI focus) -> Palette, Ctrl/Cmd+Shift+Q -> Quick Connect, Close/Switch Tab.
+                if pressed && is_macos && super_key && !ctrl && !alt && !shift && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q'))) {
+                    drop(s);
+                    app.invoke_window_close();
+                    return EventResult::PreventDefault;
+                }
                 if pressed && ((primary && shift && !alt && matches!(mapped, Some(PhysicalKey::Char('p' | 'P'))))
                     || (primary && !shift && !alt && !app.get_ssh_stage_focused() && !app.get_rdp_stage_focused()
                         && matches!(mapped, Some(PhysicalKey::Char('k' | 'K')))))
@@ -3751,6 +3815,16 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 if pressed && primary && shift && !alt && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q'))) {
                     app.set_show_quick_connect(true);
                     return EventResult::PreventDefault;
+                }
+                if pressed
+                    && ((is_macos && super_key && !ctrl && !alt && !shift)
+                        || (!is_macos && ctrl && shift && !alt && !super_key))
+                    && matches!(mapped, Some(PhysicalKey::Char('w' | 'W')))
+                {
+                    if let Some(idx) = s.active_tab_idx {
+                        close_tab_internal(&app, &mut s, idx);
+                        return EventResult::PreventDefault;
+                    }
                 }
                 if pressed
                     && s.tabs.len() > 1
@@ -4065,6 +4139,35 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         return EventResult::Propagate;
                     };
                     if !pressed {
+                        return EventResult::PreventDefault;
+                    }
+                    if shift && !ctrl && !alt && !super_key
+                        && matches!(
+                            pk,
+                            PhysicalKey::PageUp
+                                | PhysicalKey::PageDown
+                                | PhysicalKey::Home
+                                | PhysicalKey::End
+                        )
+                    {
+                        if let Some(TabRuntime {
+                            backend: TabBackend::Ssh(ssh),
+                            ..
+                        }) = s.tabs.get(active_idx)
+                        {
+                            let snap = ssh.engine.snapshot();
+                            let page = (snap.rows.saturating_sub(2).max(1)) as i32;
+                            match pk {
+                                PhysicalKey::PageUp => ssh.engine.scroll_lines(page),
+                                PhysicalKey::PageDown => ssh.engine.scroll_lines(-page),
+                                PhysicalKey::Home => {
+                                    let top = (snap.history_size.max(snap.rows)) as i32;
+                                    ssh.engine.scroll_lines(top);
+                                }
+                                PhysicalKey::End => ssh.engine.scroll_to_bottom(),
+                                _ => {}
+                            }
+                        }
                         return EventResult::PreventDefault;
                     }
                     match classify_terminal_shortcut_with_super(ctrl, shift, alt, super_key, pk) {
@@ -5496,6 +5599,8 @@ fn open_session_in_new_tab(
                 recording: log_file.is_some(),
                 log_path: log_file,
                 selection: None,
+                selection_anchor: None,
+                last_term_click: None,
                 dragging: false,
                 saved_password: Zeroizing::new(String::new()),
                 reconnect_attempts: 0,
@@ -5537,6 +5642,8 @@ fn open_session_in_new_tab(
                 recording: log_file.is_some(),
                 log_path: log_file,
                 selection: None,
+                selection_anchor: None,
+                last_term_click: None,
                 dragging: false,
                 saved_password: pw,
                 reconnect_attempts: 0,
@@ -5650,6 +5757,8 @@ fn open_session_in_new_tab(
                 recording: log_file.is_some(),
                 log_path: log_file,
                 selection: None,
+                selection_anchor: None,
+                last_term_click: None,
                 dragging: false,
                 saved_password: pw,
                 reconnect_attempts: 0,
@@ -6325,6 +6434,9 @@ fn handle_ssh_app_shortcut(
         AppShortcut::NewTab => {
             app.invoke_open_new_session_editor();
         }
+        AppShortcut::CloseTab => {
+            close_tab_internal(app, s, active_idx);
+        }
         AppShortcut::NextTab if s.tabs.len() > 1 => {
             let next = (active_idx + 1) % s.tabs.len();
             select_tab_internal(app, s, next);
@@ -6896,6 +7008,7 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:renderer_gpu", "Renderer: GPU (FemtoVG)", "Restart to apply", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
+        ("action:open_logs", "Open session logs folder", "Session logs", "action"),
         ("action:import", "Import .netshell", "Migration", "action"),
         ("action:about", "About Remox", "Info", "action"),
     ];
@@ -7149,6 +7262,101 @@ fn sftp_step_selection(
     }
 }
 
+fn open_session_logs_for_app(
+    app: &AppWindow,
+    s: &mut AppState,
+    prefer_active_file: bool,
+) {
+    if prefer_active_file {
+        if let Some(TabRuntime {
+            backend: TabBackend::Ssh(ssh),
+            ..
+        }) = s.active_tab_idx.and_then(|i| s.tabs.get(i))
+        {
+            if let Some(p) = &ssh.log_path {
+                if p.exists() {
+                    match reveal_local_in_file_manager(&p.to_string_lossy(), false) {
+                        Ok(()) => {
+                            app.set_status_text(format!("Opened log file {}", p.display()).into());
+                            return;
+                        }
+                        Err(e) => {
+                            push_toast(app, s, "err", e);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dir = s.store.default_log_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        push_toast(app, s, "err", format!("Failed to prepare logs folder: {e}"));
+        return;
+    }
+    match reveal_local_in_file_manager(&dir.to_string_lossy(), true) {
+        Ok(()) => {
+            let msg = format!("Opened logs folder {}", dir.display());
+            app.set_status_text(msg.as_str().into());
+            push_toast(app, s, "ok", msg);
+        }
+        Err(e) => push_toast(app, s, "err", e),
+    }
+}
+
+fn is_term_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, '_' | '-' | '.' | '/' | ':' | '@' | '~' | '+')
+}
+
+fn terminal_word_bounds(
+    snap: &remox_ssh::TerminalSnapshot,
+    col: usize,
+    row: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    if snap.cols == 0 || snap.rows == 0 || row >= snap.rows {
+        return None;
+    }
+    let c = col.min(snap.cols - 1);
+    let base = row * snap.cols;
+    let ch = snap.cells[base + c].ch;
+    let is_word = is_term_word_char(ch);
+    let is_ws = ch.is_whitespace();
+    let same_class = |other: char| -> bool {
+        if is_word {
+            is_term_word_char(other)
+        } else if is_ws {
+            other.is_whitespace()
+        } else {
+            !is_term_word_char(other) && !other.is_whitespace()
+        }
+    };
+    let mut start = c;
+    while start > 0 && same_class(snap.cells[base + start - 1].ch) {
+        start -= 1;
+    }
+    let mut end = c;
+    while end + 1 < snap.cols && same_class(snap.cells[base + end + 1].ch) {
+        end += 1;
+    }
+    Some(((start, row), (end, row)))
+}
+
+fn terminal_line_bounds(
+    snap: &remox_ssh::TerminalSnapshot,
+    row: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    if snap.cols == 0 || snap.rows == 0 || row >= snap.rows {
+        return None;
+    }
+    let base = row * snap.cols;
+    let last_non_ws = (0..snap.cols)
+        .rev()
+        .find(|&c| !snap.cells[base + c].ch.is_whitespace())
+        .unwrap_or(0);
+    Some(((0, row), (last_non_ws, row)))
+}
+
 fn terminal_select_all_bounds(
     cols: usize,
     rows: usize,
@@ -7161,7 +7369,7 @@ fn terminal_select_all_bounds(
 }
 
 fn build_terminal_ctx_items(has_selection: bool, is_macos: bool) -> Vec<CtxMenuItem> {
-    let prefix = if is_macos { "Cmd+Shift+" } else { "Ctrl+Shift+" };
+    let prefix = if is_macos { "Cmd+" } else { "Ctrl+Shift+" };
     vec![
         ctx_item_kbd(
             "term:copy",
@@ -10518,6 +10726,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 log_path: None,
                 recording: false,
                 selection: None,
+                selection_anchor: None,
+                last_term_click: None,
                 dragging: false,
                 saved_password: Zeroizing::new(String::new()),
                 reconnect_attempts: 0,
@@ -10914,6 +11124,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     log_path: None,
                     recording: false,
                     selection: None,
+                    selection_anchor: None,
+                    last_term_click: None,
                     dragging: false,
                     saved_password: Zeroizing::new(String::new()),
                     reconnect_attempts: 0,
@@ -11026,6 +11238,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         log_path: None,
                         recording: false,
                         selection: None,
+                        selection_anchor: None,
+                        last_term_click: None,
                         dragging: false,
                         saved_password: Zeroizing::new(String::new()),
                         reconnect_attempts: 0,
@@ -11124,6 +11338,8 @@ mod ui_tests {
                 log_path: None,
                 recording: false,
                 selection: None,
+                selection_anchor: None,
+                last_term_click: None,
                 dragging: false,
                 saved_password: Zeroizing::new(String::new()),
                 reconnect_attempts: 0,
@@ -11265,6 +11481,8 @@ mod ui_tests {
                     log_path: None,
                     recording: false,
                     selection: None,
+                    selection_anchor: None,
+                    last_term_click: None,
                     dragging: false,
                     saved_password: Zeroizing::new(String::new()),
                     reconnect_attempts: 0,
@@ -11360,10 +11578,38 @@ mod ui_tests {
         assert_eq!(win_items[5].id.as_str(), "term:clear");
 
         let mac_items = super::build_terminal_ctx_items(true, true);
-        assert_eq!(mac_items[0].shortcut.as_str(), "Cmd+Shift+C");
+        assert_eq!(mac_items[0].shortcut.as_str(), "Cmd+C");
         assert!(!mac_items[0].disabled);
-        assert_eq!(mac_items[1].shortcut.as_str(), "Cmd+Shift+V");
-        assert_eq!(mac_items[3].shortcut.as_str(), "Cmd+Shift+F");
+        assert_eq!(mac_items[1].shortcut.as_str(), "Cmd+V");
+        assert_eq!(mac_items[3].shortcut.as_str(), "Cmd+F");
+    }
+
+    #[test]
+    fn terminal_word_and_line_selection_bounds_work() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = TerminalEngine::new(rt.handle(), 60, 4);
+        rt.block_on(async {
+            engine
+                .feed_bytes_async(b"ops@10.10.2.180:/var/log/app.log ok\r\n")
+                .await;
+            engine.flush().await;
+        });
+        let snap = engine.snapshot();
+        // Double-click inside the host/path token (col 8 -> '10.10.2.180')
+        let (ws, we) = super::terminal_word_bounds(&snap, 8, 0).unwrap();
+        assert_eq!(
+            snap.extract_selection_text(ws, we),
+            "ops@10.10.2.180:/var/log/app.log"
+        );
+        // Triple-click selects the entire trimmed row
+        let (ls, le) = super::terminal_line_bounds(&snap, 0).unwrap();
+        assert_eq!(
+            snap.extract_selection_text(ls, le),
+            "ops@10.10.2.180:/var/log/app.log ok"
+        );
     }
 
     #[test]

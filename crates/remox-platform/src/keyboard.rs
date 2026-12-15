@@ -62,6 +62,7 @@ pub enum AppShortcut {
     Paste,
     Palette,
     NewTab,
+    CloseTab,
     QuickConnect,
     Find,
     NextTab,
@@ -123,6 +124,7 @@ fn classify_terminal_shortcut_platform(
                 'V' => KeyDecision::App(AppShortcut::Paste),
                 'F' => KeyDecision::App(AppShortcut::Find),
                 'T' => KeyDecision::App(AppShortcut::NewTab),
+                'W' => KeyDecision::App(AppShortcut::CloseTab),
                 _ => KeyDecision::PassToRemote,
             },
             (true, PhysicalKey::Char(c)) => match c.to_ascii_uppercase() {
@@ -155,6 +157,7 @@ fn classify_terminal_shortcut_platform(
             'V' => KeyDecision::App(AppShortcut::Paste),
             'P' => KeyDecision::App(AppShortcut::Palette),
             'T' => KeyDecision::App(AppShortcut::NewTab),
+            'W' => KeyDecision::App(AppShortcut::CloseTab),
             'Q' => KeyDecision::App(AppShortcut::QuickConnect),
             'F' => KeyDecision::App(AppShortcut::Find),
             _ => KeyDecision::PassToRemote,
@@ -396,6 +399,10 @@ mod tests {
             KeyDecision::App(AppShortcut::ZoomReset)
         );
         assert_eq!(
+            classify_terminal_shortcut(true, true, false, PhysicalKey::Char('w')),
+            KeyDecision::App(AppShortcut::CloseTab)
+        );
+        assert_eq!(
             classify_terminal_shortcut(true, false, false, PhysicalKey::Numpad(0)),
             KeyDecision::App(AppShortcut::ZoomReset)
         );
@@ -455,9 +462,17 @@ mod tests {
             classify_terminal_shortcut_platform(false, false, false, true, PhysicalKey::Equal, true),
             KeyDecision::App(AppShortcut::ZoomIn)
         );
-        // Ctrl+C pada macOS tetap diteruskan ke shell SSH (bukan Copy).
+        assert_eq!(
+            classify_terminal_shortcut_platform(false, false, false, true, PhysicalKey::Char('w'), true),
+            KeyDecision::App(AppShortcut::CloseTab)
+        );
+        // Ctrl+C dan Ctrl+W pada macOS tetap diteruskan ke shell SSH.
         assert_eq!(
             classify_terminal_shortcut_platform(true, false, false, false, PhysicalKey::Char('c'), true),
+            KeyDecision::PassToRemote
+        );
+        assert_eq!(
+            classify_terminal_shortcut_platform(true, false, false, false, PhysicalKey::Char('w'), true),
             KeyDecision::PassToRemote
         );
     }

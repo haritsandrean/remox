@@ -8,7 +8,7 @@
 
 > **Platform Status (Important):**
 > - **Windows x64:** Actively tested on real hosts, packaged as a per-user NSIS installer (`Setup.exe`) and portable ZIP.
-> - **macOS:** Build and packaging scripts (`tools/package_macos.sh`) and platform bindings are included, **but a macOS release has not been tested on an actual macOS machine yet**. Community testing, bug reports, and pull requests for macOS are welcome.
+> - **macOS (`arm64`):** Packaged as `.dmg` releases (`tools/package_macos.sh`) and tested on Apple Silicon hardware. Prebuilt releases are **ad-hoc signed without an Apple Developer ID certificate or notarization**, so macOS Gatekeeper requires removing `com.apple.quarantine` once after copying `Remox.app` to `/Applications`. See [Installation](#installation) below.
 
 Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -59,8 +59,51 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 ## System Requirements
 
 - **Windows (Tested):** Windows 10 (64-bit / x64) or Windows 11 (64-bit / x64), `x86_64` CPU; OpenGL GPU support optional (Remox automatically falls back to its built-in software renderer inside RDP sessions or if GPU initialization fails).
-- **macOS (Untested):** macOS 12 (Monterey) or later, Apple Silicon (`arm64`) for prebuilt `.dmg` releases (Intel `x86_64` can be built from source). Note that macOS builds have not been tested on physical macOS hardware yet.
+- **macOS (Tested on Apple Silicon, Unsigned):** macOS 12 (Monterey) or later, Apple Silicon (`arm64`) for prebuilt `.dmg` releases (Intel `x86_64` can be built from source). Prebuilt releases are ad-hoc signed without Apple notarization and require one-time `xattr` quarantine removal after installation.
 - **Building from Source:** Stable Rust toolchain (`rustup` / `cargo`, Rust 2021 edition), Visual Studio C++ Build Tools (MSVC) on Windows or Xcode Command Line Tools on macOS.
+
+## Installation
+
+### Windows (x64)
+
+- **Installer (`Remox-<version>-x64-Setup.exe`):** Per-user NSIS installer that installs Remox cleanly without administrator rights.
+- **Portable (`Remox-<version>-x64-portable.zip`):** Extract anywhere and run `remox.exe` directly.
+
+### macOS (Apple Silicon `arm64`, Unsigned `.dmg`)
+
+Prebuilt `.dmg` releases use **ad-hoc signing** (`codesign -dv` reports no Apple Developer certificate or Team ID, and `spctl` blocks execution by default). Because the app is not notarized with an Apple Developer ID, macOS assigns `com.apple.quarantine` to downloaded bundles and Gatekeeper will block launch until that attribute is cleared.
+
+**Option A: Drag-and-drop in Finder + 1 Terminal command**
+
+1. Open `Remox-<version>-macOS-arm64.dmg` and drag `Remox.app` into `/Applications`.
+2. Clear the quarantine attribute once:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Remox.app
+   ```
+3. Launch Remox from `/Applications` or run `open -a Remox`.
+
+**Option B: Full Terminal installation (mount, clean copy, detach, and unquarantine)**
+
+```bash
+# 1. Attach the downloaded DMG read-only at a temporary mountpoint
+MOUNT_DIR="$(mktemp -d)"
+hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" ~/Downloads/Remox-<version>-macOS-arm64.dmg
+
+# 2. Copy Remox.app cleanly into /Applications
+ditto "$MOUNT_DIR/Remox.app" /Applications/Remox.app
+
+# 3. Detach the DMG and remove the temporary mountpoint
+hdiutil detach "$MOUNT_DIR"
+rmdir "$MOUNT_DIR"
+
+# 4. Remove the Gatekeeper quarantine attribute (required for ad-hoc signed builds)
+xattr -dr com.apple.quarantine /Applications/Remox.app
+
+# 5. Launch Remox
+open -a Remox
+```
+
+> **Optional `.sha256` files:** The `.sha256` checksum files published on the Releases page are only for verifying archive integrity (`shasum -a 256 -c Remox-<version>-macOS-arm64.dmg.sha256`) and are not required to run the app.
 
 ## Building & Testing
 
@@ -85,7 +128,7 @@ Prebuilt **Windows x64** (`.exe` installer and portable `.zip`) and **macOS arm6
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_release.ps1
   ```
-- **macOS (`.app` & `.dmg` — untested on real macOS hardware):** must be run on macOS (Darwin):
+- **macOS (`.app` & `.dmg`):** must be run on macOS (Darwin):
   ```bash
   ./tools/package_macos.sh 0.1.0-beta.1
   ```
