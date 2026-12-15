@@ -137,7 +137,10 @@ jobs:
 
           ### Downloads
           - **Windows (x64, tested):** Per-user NSIS installer (`*-Setup.exe`) and portable ZIP (`*-portable.zip`), verified with `SHA256SUMS.txt`.
-          - **macOS (arm64, untested on real hardware):** Disk image (`*-macOS-arm64.dmg`), verified with `SHA256SUMS-macOS-arm64.txt`. Note: macOS builds are compiled and smoke-tested in CI, but have **not** been tested on physical macOS hardware yet.
+          - **macOS (arm64, Apple Silicon, ad-hoc signed):** Disk image (`*-macOS-arm64.dmg`), verified with `SHA256SUMS-macOS-arm64.txt`. Install in one command:
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash
+            ```
 
           ### Built With
           Developed through vibe coding using Claude Code, Codex (ChatGPT), and Antigravity (Gemini) as a free, open-source alternative to SecureCRT and MobaXterm.

@@ -48,7 +48,7 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 | `crates/remox-rdp` | IronRDP client (TLS/Schannel fallback, clipboard, display control, RDPDR) |
 | `crates/remox-vnc` | Native RFB client, framebuffer decoders, and RealVNC `RA2`/`RA2_256` security |
 | `fixtures/migration` | Anonymous synthetic migration test fixtures (`F01`–`F10`) |
-| `installer` & `tools` | Windows NSIS installer scripts and macOS `.app`/`.dmg` packaging script |
+| `installer` & `tools` | Windows NSIS installer scripts, macOS one-line installer (`installer/install_macos.sh`), and macOS `.app`/`.dmg` packaging script |
 
 ## Security & Data Storage
 
@@ -73,7 +73,27 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 
 Prebuilt `.dmg` releases use **ad-hoc signing** (`codesign -dv` reports no Apple Developer certificate or Team ID, and `spctl` blocks execution by default). Because the app is not notarized with an Apple Developer ID, macOS assigns `com.apple.quarantine` to downloaded bundles and Gatekeeper will block launch until that attribute is cleared.
 
-**Option A: Drag-and-drop in Finder + 1 Terminal command**
+**Option A: One-line installer (recommended)**
+
+Downloads the latest Apple Silicon `.dmg`, verifies `SHA256SUMS-macOS-arm64.txt`, mounts read-only, installs to `/Applications/Remox.app`, clears `com.apple.quarantine`, detaches the DMG, and launches Remox:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash
+```
+
+Pin a specific release version:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.1.4
+```
+
+Install from an already-downloaded local DMG (or export `GITHUB_TOKEN` when pulling from a private repository):
+
+```bash
+./installer/install_macos.sh --dmg ~/Downloads/Remox-<version>-macOS-arm64.dmg
+```
+
+**Option B: Drag-and-drop in Finder + 1 Terminal command**
 
 1. Open `Remox-<version>-macOS-arm64.dmg` and drag `Remox.app` into `/Applications`.
 2. Clear the quarantine attribute once:
@@ -82,7 +102,7 @@ Prebuilt `.dmg` releases use **ad-hoc signing** (`codesign -dv` reports no Apple
    ```
 3. Launch Remox from `/Applications` or run `open -a Remox`.
 
-**Option B: Full Terminal installation (mount, clean copy, detach, and unquarantine)**
+**Option C: Full Terminal installation (mount, clean copy, detach, and unquarantine)**
 
 ```bash
 # 1. Attach the downloaded DMG read-only at a temporary mountpoint
@@ -103,7 +123,7 @@ xattr -dr com.apple.quarantine /Applications/Remox.app
 open -a Remox
 ```
 
-> **Optional `.sha256` files:** The `.sha256` checksum files published on the Releases page are only for verifying archive integrity (`shasum -a 256 -c Remox-<version>-macOS-arm64.dmg.sha256`) and are not required to run the app.
+> **Optional checksum verification:** The `SHA256SUMS-macOS-arm64.txt` file published on the Releases page can be used to verify archive integrity (`shasum -a 256 -c SHA256SUMS-macOS-arm64.txt`) and is checked automatically by `installer/install_macos.sh`.
 
 ## Building & Testing
 
