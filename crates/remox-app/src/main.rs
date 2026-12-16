@@ -628,7 +628,7 @@ enum PendingAfterUnlock {
 }
 
 struct AppState {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     store: AppDataStore,
     tabs: Vec<TabRuntime>,
     active_tab_idx: Option<usize>,
@@ -679,6 +679,34 @@ struct AppState {
     broadcast: BroadcastState,
     sftp_editor: SftpEditorState,
     se_tunnels: Vec<PortForwardRule>,
+}
+
+fn shutdown_tokio_runtime_bounded(rt: tokio::runtime::Runtime, timeout: Duration) {
+    rt.shutdown_timeout(timeout);
+}
+
+impl AppState {
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("Tokio runtime already shut down")
+    }
+
+    fn shutdown_cleanly(&mut self) {
+        for tab in &mut self.tabs {
+            tab.close_non_blocking();
+        }
+        self.tabs.clear();
+        self.active_tab_idx = None;
+        self.vault_rx = None;
+        self.active_hostkey = None;
+        self.hostkey_queue.clear();
+        self.active_mfa = None;
+        self.mfa_queue.clear();
+        self.pending_paste = None;
+        self.sftp_editor = SftpEditorState::default();
+        if let Some(rt) = self.rt.take() {
+            shutdown_tokio_runtime_bounded(rt, Duration::from_millis(250));
+        }
+    }
 }
 
 struct CliArgs {
@@ -810,7 +838,7 @@ fn init_app_runtime(
     }
 
     let state = Rc::new(RefCell::new(AppState {
-        rt,
+        rt: Some(rt),
         store,
         tabs: Vec::new(),
         active_tab_idx: None,
@@ -964,7 +992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire_winit_input_hook(&app, &state);
 
     let timer = Rc::new(Timer::default());
-    let timer_cb = Rc::clone(&timer);
+    let timer_weak = Rc::downgrade(&timer);
     let app_weak = app.as_weak();
     let state_tick = Rc::clone(&state);
     timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
@@ -988,17 +1016,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             !idle_now
         };
         if prev_idle == want_fast {
-            timer_cb.set_interval(Duration::from_millis(if want_fast { 16 } else { 150 }));
+            if let Some(timer_cb) = timer_weak.upgrade() {
+                timer_cb.set_interval(Duration::from_millis(if want_fast { 16 } else { 150 }));
+            }
         }
     });
 
     app.run()?;
 
-    // Tutup seluruh tab aktif tanpa blocking saat keluar aplikasi.
-    let mut st = state.borrow_mut();
-    for tab in &mut st.tabs {
-        tab.close_non_blocking();
+    // Hentikan timer, tutup seluruh tab & worker thread Tokio secara teratur,
+    // lalu lepaskan window dan kunci single-instance sebelum ExitProcess.
+    timer.stop();
+    {
+        let mut st = state.borrow_mut();
+        st.shutdown_cleanly();
     }
+    drop(timer);
+    drop(app);
+    drop(state);
+    drop(_instance_guard);
     Ok(())
 }
 
@@ -1387,6 +1423,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let resp = request_app_close(&app, &mut st.borrow_mut());
             if matches!(resp, slint::CloseRequestResponse::HideWindow) {
                 let _ = app.hide();
+                let _ = slint::quit_event_loop();
             }
         });
     }
@@ -1396,9 +1433,14 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         app.window().on_close_requested(move || {
             let Some(app) = app_weak.upgrade() else {
+                let _ = slint::quit_event_loop();
                 return slint::CloseRequestResponse::HideWindow;
             };
-            request_app_close(&app, &mut st.borrow_mut())
+            let resp = request_app_close(&app, &mut st.borrow_mut());
+            if matches!(resp, slint::CloseRequestResponse::HideWindow) {
+                let _ = slint::quit_event_loop();
+            }
+            resp
         });
     }
 
@@ -1424,6 +1466,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 sync_workspace_tabs(&mut s.store, &s.tabs, active);
             }
             let _ = app.hide();
+            let _ = slint::quit_event_loop();
         });
     }
 
@@ -3162,7 +3205,7 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             st.borrow_mut().vault_rx = Some(rx);
             app.set_vault_busy(true);
             app.set_vault_status_msg("Deriving PBKDF2 key in background thread...".into());
-            st.borrow().rt.spawn_blocking(move || {
+            st.borrow().rt().spawn_blocking(move || {
                 let res = if vault_exists {
                     match CredentialVault::open_from_path(&vault_path) {
                         Ok(mut v) => match v.unlock(&master) {
@@ -3224,7 +3267,7 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             st.borrow_mut().vault_rx = Some(rx);
             app.set_vault_busy(true);
             app.set_vault_status_msg("Backing up old vault and creating a new Vault...".into());
-            st.borrow().rt.spawn_blocking(move || {
+            st.borrow().rt().spawn_blocking(move || {
                 if vault_path.exists() {
                     let bak_reset = vault_path.with_file_name("vault.dat.bak-reset");
                     let _ = std::fs::copy(&vault_path, bak_reset);
@@ -4053,6 +4096,21 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     return EventResult::PreventDefault;
                 }
 
+                // Tangani Cmd+Q di macOS bahkan saat modal non-quit terbuka agar konfirmasi tutup selalu konsisten.
+                if pressed
+                    && is_macos
+                    && super_key
+                    && !ctrl
+                    && !alt
+                    && !shift
+                    && !app.get_show_quit_modal()
+                    && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q')))
+                {
+                    drop(s);
+                    app.invoke_window_close();
+                    return EventResult::PreventDefault;
+                }
+
                 let any_modal = any_modal_open(&app);
 
                 // Jika ada modal terbuka, tangani navigasi Command Palette serta tombol Escape.
@@ -4090,12 +4148,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     return EventResult::Propagate;
                 }
 
-                // Shortcut global Cmd+Q (macOS), Ctrl/Cmd+Shift+P atau Ctrl/Cmd+K (UI focus) -> Palette, Ctrl/Cmd+Shift+Q -> Quick Connect, Close/Switch Tab.
-                if pressed && is_macos && super_key && !ctrl && !alt && !shift && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q'))) {
-                    drop(s);
-                    app.invoke_window_close();
-                    return EventResult::PreventDefault;
-                }
+                // Shortcut global Ctrl/Cmd+Shift+P atau Ctrl/Cmd+K (UI focus) -> Palette, Ctrl/Cmd+Shift+Q -> Quick Connect, Close/Switch Tab.
                 if pressed && ((primary && shift && !alt && matches!(mapped, Some(PhysicalKey::Char('p' | 'P'))))
                     || (primary && !shift && !alt && !app.get_ssh_stage_focused() && !app.get_rdp_stage_focused()
                         && matches!(mapped, Some(PhysicalKey::Char('k' | 'K')))))
@@ -5931,7 +5984,7 @@ fn open_session_in_new_tab(
             None
         };
         let handle = VncSessionHandle::start(
-            s.rt.handle(),
+            s.rt().handle(),
             VncConnectConfig {
                 host: sess.host.clone(),
                 port: u16::try_from(sess.port).unwrap_or(5900),
@@ -5998,7 +6051,7 @@ fn open_session_in_new_tab(
         s.last_ssh_phys = (sw, sh);
         let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(sw, sh, scale);
         s.last_ssh_grid = (cols, rows);
-        let engine = TerminalEngine::new(s.rt.handle(), cols, rows);
+        let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
 
         let log_file = if s.store.auto_log_enabled(&sess) {
             Some(s.store.allocate_log_path(&sess))
@@ -6041,7 +6094,7 @@ fn open_session_in_new_tab(
         s.last_ssh_phys = (sw, sh);
         let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(sw, sh, scale);
         s.last_ssh_grid = (cols, rows);
-        let engine = TerminalEngine::new(s.rt.handle(), cols, rows);
+        let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
 
         let log_file = if s.store.auto_log_enabled(&sess) {
             Some(s.store.allocate_log_path(&sess))
@@ -6052,7 +6105,7 @@ fn open_session_in_new_tab(
         let telnet_cfg = build_telnet_connect_config(&s.store, &sess, &pw, log_file.clone(), cols, rows);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let handle =
-            TelnetSessionHandle::start(s.rt.handle(), telnet_cfg, Arc::clone(&engine), ev_tx);
+            TelnetSessionHandle::start(s.rt().handle(), telnet_cfg, Arc::clone(&engine), ev_tx);
         let sftp = SftpTabState::new(&sess, &username);
         s.tabs.push(TabRuntime {
             tab_id,
@@ -6101,7 +6154,7 @@ fn open_session_in_new_tab(
         let username = s.store.resolve_username(&sess);
         let clip_enabled = sess.rdp_clipboard;
         let handle = RdpSessionHandle::start(
-            s.rt.handle(),
+            s.rt().handle(),
             RdpConnectConfig {
                 host: sess.host.clone(),
                 port: u16::try_from(sess.port).unwrap_or(3389),
@@ -6153,7 +6206,7 @@ fn open_session_in_new_tab(
         s.last_ssh_phys = (sw, sh);
         let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(sw, sh, scale);
         s.last_ssh_grid = (cols, rows);
-        let engine = TerminalEngine::new(s.rt.handle(), cols, rows);
+        let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
 
         let log_file = if s.store.auto_log_enabled(&sess) {
             Some(s.store.allocate_log_path(&sess))
@@ -6164,7 +6217,7 @@ fn open_session_in_new_tab(
         let ssh_cfg = build_ssh_connect_config(&s.store, &sess, &pw, log_file.clone(), cols, rows);
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let handle = SshSessionHandle::start(
-            s.rt.handle(),
+            s.rt().handle(),
             ssh_cfg,
             Arc::clone(&engine),
             ev_tx,
@@ -6503,6 +6556,7 @@ fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
         None
     };
 
+    let rt_handle = s.rt().handle().clone();
     let Some(tab_mut) = s.tabs.get_mut(idx) else { return; };
     if let TabBackend::Ssh(ssh) = &mut tab_mut.backend {
         if let Some(old_h) = ssh.handle.take() {
@@ -6515,7 +6569,7 @@ fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
             ssh.events = Some(TerminalEventRx::Serial(ev_rx));
         } else if let Some(cfg) = telnet_cfg {
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-            let new_h = TelnetSessionHandle::start(s.rt.handle(), cfg, Arc::clone(&ssh.engine), ev_tx);
+            let new_h = TelnetSessionHandle::start(&rt_handle, cfg, Arc::clone(&ssh.engine), ev_tx);
             ssh.handle = Some(TerminalTransport::Telnet(new_h));
             ssh.events = Some(TerminalEventRx::Telnet(ev_rx));
             ssh.saved_password = pw;
@@ -6528,7 +6582,7 @@ fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
             }
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             let new_h = SshSessionHandle::start(
-                s.rt.handle(),
+                &rt_handle,
                 cfg,
                 Arc::clone(&ssh.engine),
                 ev_tx,
@@ -6563,6 +6617,7 @@ fn restart_rdp_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
     let known_certs = s.store.rdp_known_certs.clone();
     let server_names = s.store.rdp_server_names.clone();
 
+    let rt_handle = s.rt().handle().clone();
     let Some(tab_mut) = s.tabs.get_mut(idx) else { return; };
     if let TabBackend::Rdp(rdp) = &mut tab_mut.backend {
         if let Some(old_h) = rdp.handle.take() {
@@ -6570,7 +6625,7 @@ fn restart_rdp_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
         }
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let new_h = RdpSessionHandle::start(
-            s.rt.handle(),
+            &rt_handle,
             RdpConnectConfig {
                 host: sess.host.clone(),
                 port: u16::try_from(sess.port).unwrap_or(3389),
@@ -6632,6 +6687,7 @@ fn restart_vnc_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
         None
     };
     let known_hosts = s.store.vnc_known_hosts.clone();
+    let rt_handle = s.rt().handle().clone();
     let Some(tab_mut) = s.tabs.get_mut(idx) else { return; };
     if let TabBackend::Vnc(vnc) = &mut tab_mut.backend {
         if let Some(old_h) = vnc.handle.take() {
@@ -6639,7 +6695,7 @@ fn restart_vnc_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
         }
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let new_h = VncSessionHandle::start(
-            s.rt.handle(),
+            &rt_handle,
             VncConnectConfig {
                 host: sess.host.clone(),
                 port: u16::try_from(sess.port).unwrap_or(5900),
@@ -8598,7 +8654,7 @@ fn save_session_editor_internal(app: &AppWindow, s: &mut AppState, connect_after
                 && is_rdp_dot_username(&s.store.resolve_username(&saved))
             {
                 spawn_rdp_server_name_prefetch(
-                    s.rt.handle(),
+                    s.rt().handle(),
                     s.rdp_prefetch_tx.clone(),
                     vec![saved.host.trim().to_string()],
                 );
@@ -12480,8 +12536,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         s.last_ssh_phys = (sw, sh);
         let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(sw, sh, 1.25);
         s.last_ssh_grid = (cols, rows);
-        let engine = TerminalEngine::new(s.rt.handle(), cols, rows);
-        s.rt.block_on(async {
+        let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
+        s.rt().block_on(async {
             engine
                 .feed_bytes_async(
                     b"\x1b[1;37mWelcome to Ubuntu 26.04 LTS (GNU/Linux 7.0.0-27-generic x86_64)\x1b[0m\r\n\r\n  System load:  0.14               Processes:             246\r\n  Usage of /:   24.4% of 27.45GB   Users logged in:       1\r\n  Memory usage: 42%                IPv4 address for ens160: 192.0.2.10\r\n\r\n\x1b[1;32mops@app-server-01\x1b[0m:\x1b[1;34m~\x1b[0m$ ls -lh /etc/remox-demo/\r\n-rw-r--r-- 1 root root   975 Jul  7 11:57 agent.hcl\r\ndrwxr-xr-x 2 root root  4.0K Dec  3 10:06 \x1b[1;34mtemplates\x1b[0m\r\n\x1b[1;32mops@app-server-01\x1b[0m:\x1b[1;34m~\x1b[0m$ ",
@@ -12524,7 +12580,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let mut s = state.borrow_mut();
         on_ui_frame_tick(&app, &mut s);
         if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.first() {
-            s.rt.block_on(ssh.engine.flush());
+            s.rt().block_on(ssh.engine.flush());
         }
     }
     snap("12b_active_ssh_tab_zoom_out.bmp")?;
@@ -12533,7 +12589,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let mut s = state.borrow_mut();
         on_ui_frame_tick(&app, &mut s);
         if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.first() {
-            s.rt.block_on(ssh.engine.flush());
+            s.rt().block_on(ssh.engine.flush());
         }
         on_ui_frame_tick(&app, &mut s);
     }
@@ -12659,7 +12715,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         tel_sess.name = "Core-SW01".to_string();
         let port = {
             let s = state.borrow();
-            s.rt.block_on(async {
+            s.rt().block_on(async {
                 let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = l.local_addr().unwrap();
                 tokio::spawn(async move {
@@ -12684,7 +12740,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.first() {
-                s.rt.block_on(ssh.engine.flush());
+                s.rt().block_on(ssh.engine.flush());
             }
         }
         assert_eq!(app.get_active_tab_proto().as_str(), "TELNET");
@@ -12857,7 +12913,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     // 8d-scroll & 8d-err. Strip Tab overflow (tanpa batang scrollbar) & pesan Authentication Failed di terminal
     {
-        let rt_handle = state.borrow().rt.handle().clone();
+        let rt_handle = state.borrow().rt().handle().clone();
         let mut s = state.borrow_mut();
         s.toasts.clear();
         sync_toast_model(&app, &s);
@@ -12881,9 +12937,9 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     "SSH authentication failed for user ops@192.0.2.72:22",
                     "Verify credentials or host key, then click Reconnect.",
                 );
-                s.rt.block_on(eng.flush());
+                s.rt().block_on(eng.flush());
             } else if i == 1 {
-                s.rt.block_on(async {
+                s.rt().block_on(async {
                     eng.feed_bytes_async(b"ops@webserver:~$ systemctl status nginx\r\nactive (running)\r\nops@webserver:~$ ").await;
                     eng.flush().await;
                 });
@@ -12988,7 +13044,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     // 8f. Uji konfirmasi tutup aplikasi (QuitConfirmModal) dengan 2 tab terbuka & Cancel mempertahankan tab
     {
-        let rt_handle = state.borrow().rt.handle().clone();
+        let rt_handle = state.borrow().rt().handle().clone();
         let saved_two: Vec<remox_core::Session> = state
             .borrow()
             .store
@@ -13082,6 +13138,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "vault_creds": app.get_cred_rows().row_count(),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
+    state.borrow_mut().shutdown_cleanly();
     Ok(())
 }
 
@@ -13574,5 +13631,26 @@ mod ui_tests {
         assert_eq!(super::count_cred_usage(&list, "cred-a"), 2);
         assert_eq!(super::count_cred_usage(&list, "cred-b"), 1);
         assert_eq!(super::count_cred_usage(&list, "cred-missing"), 0);
+    }
+
+    #[test]
+    fn bounded_runtime_shutdown_does_not_hang_on_slow_blocking_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        started_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        super::shutdown_tokio_runtime_bounded(rt, std::time::Duration::from_millis(120));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "runtime shutdown harus selesai sesuai batas timeout"
+        );
     }
 }
