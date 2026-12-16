@@ -4,12 +4,13 @@ pub mod models;
 pub mod policy;
 
 pub use models::{
-    AppSettings, Credential, Session, Snippet, WorkspaceSnapshot,
+    AppSettings, Credential, PortForwardKind, PortForwardRule, Session, Snippet,
+    WorkspaceSnapshot,
 };
 pub use policy::{
-    known_host_entry, parse_ssh_options, realvnc_signature, sanitize_rdp_label,
-    validate_session, vnc_blob_fingerprint, PolicyError, SshOptionEntry, SshOptionOp,
-    SshOptionCategory,
+    format_port_forward_spec, known_host_entry, parse_jump_spec, parse_ssh_options,
+    realvnc_signature, sanitize_rdp_label, validate_port_forward, validate_session,
+    vnc_blob_fingerprint, PolicyError, SshOptionCategory, SshOptionEntry, SshOptionOp,
 };
 
 #[cfg(unix)]

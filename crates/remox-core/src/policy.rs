@@ -1,5 +1,6 @@
 //! Kebijakan validasi batas tulis, parser opsi SSH `-o`, sanitasi label RDP, dan sidik jari VNC.
 
+use crate::models::{PortForwardKind, PortForwardRule};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use regex::Regex;
@@ -282,7 +283,7 @@ pub fn validate_session(raw: &Value) -> Result<(), PolicyError> {
         ));
     }
 
-    for key in ["root_password", "ssh_options", "sudo_cmd"] {
+    for key in ["root_password", "ssh_options", "sudo_cmd", "jump_session_id", "jump_host"] {
         get_str_checked(obj, key)?;
     }
 
@@ -296,7 +297,151 @@ pub fn validate_session(raw: &Value) -> Result<(), PolicyError> {
 
     let ssh_opts = obj.get("ssh_options").and_then(Value::as_str).unwrap_or("");
     parse_ssh_options(ssh_opts)?;
+
+    if ct == "ssh" {
+        if let Some(jh) = obj.get("jump_host").and_then(Value::as_str) {
+            if !jh.trim().is_empty() {
+                parse_jump_spec(jh).map_err(PolicyError::Validation)?;
+            }
+        }
+        if let Some(pfs) = obj.get("port_forwards") {
+            let arr = pfs.as_array().ok_or_else(|| {
+                PolicyError::Validation("Invalid port_forwards list.".to_string())
+            })?;
+            for item in arr {
+                let rule: PortForwardRule = serde_json::from_value(item.clone())
+                    .map_err(|e| PolicyError::Validation(format!("Invalid tunnel rule: {e}")))?;
+                validate_port_forward(&rule).map_err(PolicyError::Validation)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// Mengurai spesifikasi Jump Host (`bastion`, `user@bastion`, `bastion:2222`, `user@[::1]:2222`).
+pub fn parse_jump_spec(spec: &str) -> Result<(Option<String>, String, u16), String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Jump host cannot be empty.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || (c as u32) <= 0x1f)
+    {
+        return Err("Jump host cannot contain spaces, slashes, or control characters.".to_string());
+    }
+    let (user, host_port) = if let Some((u, rest)) = trimmed.split_once('@') {
+        if u.is_empty() {
+            return Err("Jump host username before '@' cannot be empty.".to_string());
+        }
+        (Some(u.to_string()), rest)
+    } else {
+        (None, trimmed)
+    };
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err("Invalid IPv6 jump host brackets.".to_string());
+        };
+        if ipv6.is_empty() {
+            return Err("Jump host IPv6 address cannot be empty.".to_string());
+        }
+        if after.is_empty() {
+            (ipv6.to_string(), 22u16)
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let p: u16 = port_str
+                .parse()
+                .map_err(|_| "Jump host port must be between 1 and 65535.".to_string())?;
+            if p == 0 {
+                return Err("Jump host port must be between 1 and 65535.".to_string());
+            }
+            (ipv6.to_string(), p)
+        } else {
+            return Err("Invalid jump host port format.".to_string());
+        }
+    } else if let Some((h, port_str)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            (host_port.to_string(), 22u16)
+        } else {
+            if h.is_empty() {
+                return Err("Jump host address cannot be empty.".to_string());
+            }
+            let p: u16 = port_str
+                .parse()
+                .map_err(|_| "Jump host port must be between 1 and 65535.".to_string())?;
+            if p == 0 {
+                return Err("Jump host port must be between 1 and 65535.".to_string());
+            }
+            (h.to_string(), p)
+        }
+    } else {
+        (host_port.to_string(), 22u16)
+    };
+    if host.is_empty() {
+        return Err("Jump host address cannot be empty.".to_string());
+    }
+    Ok((user, host, port))
+}
+
+fn has_unsafe_host_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || (c as u32) <= 0x1f)
+}
+
+/// Validasi satu aturan port forwarding (`-L`, `-R`, `-D`).
+pub fn validate_port_forward(rule: &PortForwardRule) -> Result<(), String> {
+    let bind_host = rule.bind_host.trim();
+    if has_unsafe_host_chars(bind_host) {
+        return Err("Bind address cannot contain spaces, slashes, or control characters.".to_string());
+    }
+    match rule.kind {
+        PortForwardKind::Local => {
+            if rule.bind_port == 0 {
+                return Err("Local forward bind port must be between 1 and 65535.".to_string());
+            }
+            let target_host = rule.target_host.trim();
+            if target_host.is_empty() || has_unsafe_host_chars(target_host) {
+                return Err("Target host is required and cannot contain spaces or slashes.".to_string());
+            }
+            if rule.target_port == 0 {
+                return Err("Target port must be between 1 and 65535.".to_string());
+            }
+        }
+        PortForwardKind::Remote => {
+            let target_host = rule.target_host.trim();
+            if target_host.is_empty() || has_unsafe_host_chars(target_host) {
+                return Err("Local target host is required and cannot contain spaces or slashes.".to_string());
+            }
+            if rule.target_port == 0 {
+                return Err("Local target port must be between 1 and 65535.".to_string());
+            }
+        }
+        PortForwardKind::Dynamic => {
+            if rule.bind_port == 0 {
+                return Err("SOCKS5 bind port must be between 1 and 65535.".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format satu baris spesifikasi ringkas tunnel (`-L`, `-R`, `-D`).
+pub fn format_port_forward_spec(rule: &PortForwardRule) -> String {
+    let bind = if rule.bind_host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        rule.bind_host.trim()
+    };
+    match rule.kind {
+        PortForwardKind::Local => {
+            format!("-L {}:{} -> {}:{}", bind, rule.bind_port, rule.target_host.trim(), rule.target_port)
+        }
+        PortForwardKind::Remote => {
+            format!("-R {}:{} -> {}:{}", bind, rule.bind_port, rule.target_host.trim(), rule.target_port)
+        }
+        PortForwardKind::Dynamic => {
+            format!("-D {}:{} (SOCKS5)", bind, rule.bind_port)
+        }
+    }
 }
 
 fn check_allowed_str(
@@ -520,5 +665,52 @@ mod tests {
             "port": "abc"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn parse_jump_spec_and_port_forward_validation_work() {
+        assert_eq!(
+            parse_jump_spec("bastion.example.test").unwrap(),
+            (None, "bastion.example.test".to_string(), 22)
+        );
+        assert_eq!(
+            parse_jump_spec("ops@192.0.2.5:2222").unwrap(),
+            (Some("ops".to_string()), "192.0.2.5".to_string(), 2222)
+        );
+        assert_eq!(
+            parse_jump_spec("ops@[2001:db8::1]:2200").unwrap(),
+            (Some("ops".to_string()), "2001:db8::1".to_string(), 2200)
+        );
+        assert!(parse_jump_spec("ops@host:0").is_err());
+        assert!(parse_jump_spec("bad host").is_err());
+
+        let local = PortForwardRule {
+            id: "t1".into(),
+            name: "Web".into(),
+            kind: PortForwardKind::Local,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 8443,
+            target_host: "192.0.2.50".into(),
+            target_port: 443,
+            auto_start: true,
+        };
+        assert!(validate_port_forward(&local).is_ok());
+        assert_eq!(format_port_forward_spec(&local), "-L 127.0.0.1:8443 -> 192.0.2.50:443");
+
+        let socks = PortForwardRule {
+            id: "t2".into(),
+            name: "Proxy".into(),
+            kind: PortForwardKind::Dynamic,
+            bind_host: "127.0.0.1".into(),
+            bind_port: 1080,
+            target_host: String::new(),
+            target_port: 0,
+            auto_start: true,
+        };
+        assert!(validate_port_forward(&socks).is_ok());
+        assert_eq!(format_port_forward_spec(&socks), "-D 127.0.0.1:1080 (SOCKS5)");
+
+        let bad_local = PortForwardRule { target_host: String::new(), ..local };
+        assert!(validate_port_forward(&bad_local).is_err());
     }
 }

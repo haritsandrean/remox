@@ -1,7 +1,8 @@
 import { ListView, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
     Theme, RemoxButton, RemoxIconButton, RemoxInput, RemoxTextArea, ThemeCheckBox,
-    CredRow, MfaPromptRow, PaletteRow, CtxMenuItem, KbdChip, QuitSessionRow
+    CredRow, MfaPromptRow, PaletteRow, CtxMenuItem, KbdChip, QuitSessionRow,
+    JumpHostOption, TunnelRuleRow
 } from "theme.slint";
 
 component ModalShell inherits Rectangle {
@@ -778,12 +779,31 @@ export component SessionEditorModal inherits Rectangle {
     in-out property <string> flow-control: "none";
     in property <[string]> serial-port-options: [];
 
+    in-out property <string> jump-session-id: "";
+    in-out property <string> jump-host: "";
+    in property <[JumpHostOption]> jump-host-options: [];
+    in property <[TunnelRuleRow]> tunnels: [];
+    in-out property <string> new-tun-kind: "local";
+    in-out property <string> new-tun-name: "";
+    in-out property <string> new-tun-bind-host: "127.0.0.1";
+    in-out property <string> new-tun-bind-port: "";
+    in-out property <string> new-tun-target-host: "127.0.0.1";
+    in-out property <string> new-tun-target-port: "";
+    in-out property <bool> new-tun-auto-start: true;
+    in property <string> tun-error-msg: "";
+    in-out property <string> active-cred-label: "";
+
     in property <string> error-msg: "";
     in property <bool> vault-unlocked: false;
     in property <[CredRow]> credentials: [];
 
     callback close-requested();
     callback save();
+    callback save-and-connect();
+    callback browse-key-file();
+    callback add-tunnel();
+    callback remove-tunnel(string);
+    callback toggle-tunnel-auto(string);
     callback duplicate-profile();
     callback delete-profile();
     callback open-vault();
@@ -801,10 +821,11 @@ export component SessionEditorModal inherits Rectangle {
         : #2f81f7;
 
     property <int> nav-slot:
-        root.proto == "serial" ? 0
+        root.proto == "serial" ? (root.active-tab == 6 ? 1 : 0)
         : root.active-tab == 0 ? 0
         : root.active-tab == 1 ? 1
-        : (root.proto == "ssh" || root.proto == "rdp" || root.proto == "vnc") ? 2
+        : root.active-tab == 5 ? 3
+        : (root.proto == "ssh" || root.proto == "telnet" || root.proto == "rdp" || root.proto == "vnc") ? 2
         : 0;
 
     width: 100%;
@@ -914,7 +935,7 @@ export component SessionEditorModal inherits Rectangle {
                         spacing: 4px;
                         alignment: start;
 
-                        // Slot 0: Connection
+                        // Slot 0: General / Connection
                         Rectangle {
                             height: 36px;
                             border-radius: 8px;
@@ -923,7 +944,7 @@ export component SessionEditorModal inherits Rectangle {
                                 x: 12px;
                                 width: parent.width - 20px;
                                 height: parent.height;
-                                text: "Connection";
+                                text: root.proto == "serial" ? "Connection" : "General";
                                 color: root.active-tab == 0 ? Theme.text : (nav0-ta.has-hover ? Theme.text : Theme.muted);
                                 font-size: 12.5px;
                                 font-weight: root.active-tab == 0 ? 600 : 500;
@@ -932,6 +953,27 @@ export component SessionEditorModal inherits Rectangle {
                             nav0-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => { root.active-tab = 0; }
+                            }
+                        }
+
+                        // Slot 1 (Serial): Logging & Notes
+                        if root.proto == "serial" : Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: (root.active-tab != 6 && nav6-ta.has-hover) ? Theme.surface2 : transparent;
+                            Text {
+                                x: 12px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: "Logging & Notes";
+                                color: root.active-tab == 6 ? Theme.text : (nav6-ta.has-hover ? Theme.text : Theme.muted);
+                                font-size: 12.5px;
+                                font-weight: root.active-tab == 6 ? 600 : 500;
+                                vertical-alignment: center;
+                            }
+                            nav6-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.active-tab = 6; }
                             }
                         }
 
@@ -956,7 +998,7 @@ export component SessionEditorModal inherits Rectangle {
                             }
                         }
 
-                        // Slot 2: SSH / Telnet options / Remote desktop / Display
+                        // Slot 2: SSH & Automation / Automation / Display & Devices / Display & Input
                         if root.proto == "ssh" || root.proto == "telnet" : Rectangle {
                             height: 36px;
                             border-radius: 8px;
@@ -965,7 +1007,7 @@ export component SessionEditorModal inherits Rectangle {
                                 x: 12px;
                                 width: parent.width - 20px;
                                 height: parent.height;
-                                text: root.proto == "telnet" ? "Telnet options" : "SSH options";
+                                text: root.proto == "telnet" ? "Automation" : "SSH & Automation";
                                 color: root.active-tab == 2 ? Theme.text : (nav2-ta.has-hover ? Theme.text : Theme.muted);
                                 font-size: 12.5px;
                                 font-weight: root.active-tab == 2 ? 600 : 500;
@@ -977,6 +1019,27 @@ export component SessionEditorModal inherits Rectangle {
                             }
                         }
 
+                        // Slot 3 (SSH): Jump & Tunnels
+                        if root.proto == "ssh" : Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: (root.active-tab != 5 && nav5-ta.has-hover) ? Theme.surface2 : transparent;
+                            Text {
+                                x: 12px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: "Jump & Tunnels";
+                                color: root.active-tab == 5 ? Theme.text : (nav5-ta.has-hover ? Theme.text : Theme.muted);
+                                font-size: 12.5px;
+                                font-weight: root.active-tab == 5 ? 600 : 500;
+                                vertical-alignment: center;
+                            }
+                            nav5-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.active-tab = 5; }
+                            }
+                        }
+
                         if root.proto == "rdp" : Rectangle {
                             height: 36px;
                             border-radius: 8px;
@@ -985,7 +1048,7 @@ export component SessionEditorModal inherits Rectangle {
                                 x: 12px;
                                 width: parent.width - 20px;
                                 height: parent.height;
-                                text: "Remote desktop";
+                                text: "Display & Devices";
                                 color: root.active-tab == 3 ? Theme.text : (nav3-ta.has-hover ? Theme.text : Theme.muted);
                                 font-size: 12.5px;
                                 font-weight: root.active-tab == 3 ? 600 : 500;
@@ -1005,7 +1068,7 @@ export component SessionEditorModal inherits Rectangle {
                                 x: 12px;
                                 width: parent.width - 20px;
                                 height: parent.height;
-                                text: "Display";
+                                text: "Display & Input";
                                 color: root.active-tab == 4 ? Theme.text : (nav4-ta.has-hover ? Theme.text : Theme.muted);
                                 font-size: 12.5px;
                                 font-weight: root.active-tab == 4 ? 600 : 500;
@@ -1066,13 +1129,13 @@ export component SessionEditorModal inherits Rectangle {
                             }
                         }
 
-                        // PAGE 0: CONNECTION
+                        // PAGE 0: GENERAL / CONNECTION
                         if root.active-tab == 0 : VerticalLayout {
                             spacing: 10px;
 
-                            SectionHeading { text: "CONNECTION DETAILS"; }
+                            SectionHeading { text: root.proto == "serial" ? "SERIAL PORT CONNECTION" : "GENERAL & TARGET"; }
                             Text {
-                                text: "Choose a protocol and identify the server. Saving a profile does not start a connection.";
+                                text: "Configure profile identity, destination endpoint, and organization folder.";
                                 color: Theme.muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -1122,24 +1185,25 @@ export component SessionEditorModal inherits Rectangle {
                                 }
                             }
 
-                            FieldLabel { text: "Type"; }
+                            FieldLabel { text: "Protocol"; }
                             ProtoSegBar {
                                 value <=> root.proto;
                                 changed(p) => {
                                     if (p == "ssh") {
                                         if (root.port == "23" || root.port == "3389" || root.port == "5900" || root.port == "") { root.port = "22"; }
+                                        if (root.active-tab == 3 || root.active-tab == 4 || root.active-tab == 6) { root.active-tab = 0; }
                                     } else if (p == "telnet") {
                                         if (root.port == "22" || root.port == "3389" || root.port == "5900" || root.port == "") { root.port = "23"; }
                                         if (root.active-tab >= 3) { root.active-tab = 0; }
                                     } else if (p == "serial") {
-                                        root.active-tab = 0;
+                                        if (root.active-tab != 0 && root.active-tab != 6) { root.active-tab = 0; }
                                         root.scan-serial-ports();
                                     } else if (p == "rdp") {
                                         if (root.port == "22" || root.port == "23" || root.port == "5900" || root.port == "") { root.port = "3389"; }
-                                        if (root.active-tab == 2 || root.active-tab == 4) { root.active-tab = 3; }
+                                        if (root.active-tab == 2 || root.active-tab == 4 || root.active-tab == 5 || root.active-tab == 6) { root.active-tab = 3; }
                                     } else if (p == "vnc") {
                                         if (root.port == "22" || root.port == "23" || root.port == "3389" || root.port == "") { root.port = "5900"; }
-                                        if (root.active-tab == 2 || root.active-tab == 3) { root.active-tab = 4; }
+                                        if (root.active-tab == 2 || root.active-tab == 3 || root.active-tab == 5 || root.active-tab == 6) { root.active-tab = 4; }
                                     }
                                 }
                             }
@@ -1184,17 +1248,17 @@ export component SessionEditorModal inherits Rectangle {
                                     }
                                 }
 
-                                FieldLabel { text: "Username"; }
-                                RemoxInput {
-                                    text <=> root.username;
-                                    placeholder-text: root.proto == "rdp" ? ".\\administrator or CORP\\user" : "root";
+                                if root.proto == "ssh" || root.proto == "telnet" : ThemeCheckBox {
+                                    text: "Exclude from auto-logging";
+                                    checked <=> root.no-auto-log;
                                 }
 
-                                if root.proto == "rdp" : Text {
-                                    text: "Local account on a server outside your domain: enter .\\user so Remox resolves SERVER\\user cleanly.";
-                                    color: Theme.muted;
-                                    font-size: 11.5px;
-                                    wrap: word-wrap;
+                                FieldLabel { text: "Operational notes"; }
+                                RemoxTextArea {
+                                    text <=> root.notes;
+                                    placeholder-text: "Runbook, ticket reference, or environment notes...";
+                                    font-family: Theme.ui-font;
+                                    area-height: 54px;
                                 }
                             }
 
@@ -1225,7 +1289,7 @@ export component SessionEditorModal inherits Rectangle {
                                     VerticalLayout {
                                         width: 116px;
                                         spacing: 5px;
-                                        FieldLabel { text: "Baud"; }
+                                        FieldLabel { text: "Baud rate"; }
                                         RemoxInput {
                                             text <=> root.baud;
                                             placeholder-text: "9600";
@@ -1233,8 +1297,18 @@ export component SessionEditorModal inherits Rectangle {
                                         }
                                     }
                                 }
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Baud preset:"; vertical-alignment: center; }
+                                    for br in ["9600", "19200", "38400", "57600", "115200"] : ChoiceChip {
+                                        label: br;
+                                        selected: root.baud == br;
+                                        clicked => { root.baud = br; }
+                                    }
+                                }
                                 if root.serial-port-options.length > 0 : HorizontalLayout {
-                                    height: 28px;
+                                    height: 30px;
                                     spacing: 6px;
                                     FieldLabel { text: "Detected:"; vertical-alignment: center; }
                                     for sp[idx] in root.serial-port-options : ChoiceChip {
@@ -1281,20 +1355,15 @@ export component SessionEditorModal inherits Rectangle {
                                     }
                                 }
                             }
-
-                            ThemeCheckBox {
-                                text: "Exclude from auto-logging";
-                                checked <=> root.no-auto-log;
-                            }
                         }
 
                         // PAGE 1: AUTHENTICATION
                         if root.active-tab == 1 : VerticalLayout {
                             spacing: 10px;
 
-                            SectionHeading { text: "AUTHENTICATION"; }
+                            SectionHeading { text: "IDENTITY & CREDENTIALS"; }
                             Text {
-                                text: "Use a credential from the encrypted vault or define credentials for this profile. OTP codes are requested on connection and never saved here.";
+                                text: "Attach a reusable Vault Credential or define inline credentials for this profile. OTP prompts are never saved.";
                                 color: Theme.muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -1305,8 +1374,8 @@ export component SessionEditorModal inherits Rectangle {
                                 spacing: 8px;
                                 Text {
                                     text: root.credential-id == ""
-                                        ? "Vault Credential: (None - inline)"
-                                        : "Vault Credential active: " + root.credential-id;
+                                        ? "Vault Credential: (None - using inline identity)"
+                                        : "Vault Credential attached";
                                     color: Theme.text;
                                     font-size: 12px;
                                     vertical-alignment: center;
@@ -1323,7 +1392,48 @@ export component SessionEditorModal inherits Rectangle {
                                 if root.credential-id != "" : RemoxButton {
                                     text: "Detach";
                                     height: 28px;
-                                    clicked => { root.credential-id = ""; }
+                                    clicked => {
+                                        root.credential-id = "";
+                                        root.active-cred-label = "";
+                                    }
+                                }
+                            }
+
+                            if root.credential-id != "" : Rectangle {
+                                height: 48px;
+                                border-radius: 9px;
+                                background: Theme.accent-tint;
+                                border-width: 1px;
+                                border-color: Theme.accent;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+                                    Image {
+                                        width: 16px;
+                                        height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("../assets/icons/key.svg");
+                                        colorize: Theme.accent2;
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text {
+                                            text: root.active-cred-label != "" ? root.active-cred-label : root.credential-id;
+                                            color: Theme.text;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "Username & secret are supplied automatically from the encrypted Vault.";
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
                                 }
                             }
 
@@ -1357,59 +1467,95 @@ export component SessionEditorModal inherits Rectangle {
                                             height: 26px;
                                             y: (parent.height - self.height) / 2;
                                             primary: root.credential-id == c.id;
-                                            clicked => { root.credential-id = c.id; }
+                                            clicked => {
+                                                root.credential-id = c.id;
+                                                root.active-cred-label = c.name + " (" + c.subtitle + ")";
+                                            }
                                         }
                                     }
                                 }
                             }
 
-                            if root.proto == "ssh" : HorizontalLayout {
-                                height: 32px;
-                                spacing: 8px;
-                                FieldLabel { text: "Auth method:"; vertical-alignment: center; }
-                                ChoiceChip {
-                                    label: "Password";
-                                    selected: root.auth-type != "key";
-                                    clicked => { root.auth-type = "password"; }
-                                }
-                                ChoiceChip {
-                                    label: "Private key";
-                                    selected: root.auth-type == "key";
-                                    clicked => { root.auth-type = "key"; }
-                                }
-                            }
+                            if root.credential-id == "" : VerticalLayout {
+                                spacing: 10px;
 
-                            if root.auth-type != "key" || root.proto != "ssh" : VerticalLayout {
-                                spacing: 5px;
-                                FieldLabel { text: "Password"; }
-                                RemoxInput {
-                                    text <=> root.password;
-                                    placeholder-text: root.vault-unlocked
-                                        ? "(leave empty to keep existing or prompt on connect)"
-                                        : "(unlock Vault first to store encrypted password)";
-                                    input-type: InputType.password;
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: root.proto == "vnc" ? "Username (optional)" : "Username"; }
+                                    RemoxInput {
+                                        text <=> root.username;
+                                        placeholder-text: root.proto == "rdp"
+                                            ? ".\\administrator or CORP\\user"
+                                            : root.proto == "vnc"
+                                                ? "Optional (RealVNC / ARD only)"
+                                                : "root";
+                                    }
+                                    if root.proto == "rdp" : Text {
+                                        text: "Local account outside a domain: enter .\\user so Remox resolves SERVER\\user automatically.";
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
                                 }
-                            }
 
-                            if root.proto == "ssh" && root.auth-type == "key" : VerticalLayout {
-                                spacing: 5px;
-                                FieldLabel { text: "Key file"; }
-                                RemoxInput {
-                                    text <=> root.key-file;
-                                    placeholder-text: "~/.ssh/id_ed25519";
-                                    font-family: Theme.mono-font;
+                                if root.proto == "ssh" : HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px;
+                                    FieldLabel { text: "Auth method:"; vertical-alignment: center; }
+                                    ChoiceChip {
+                                        label: "Password";
+                                        selected: root.auth-type != "key";
+                                        clicked => { root.auth-type = "password"; }
+                                    }
+                                    ChoiceChip {
+                                        label: "Private key";
+                                        selected: root.auth-type == "key";
+                                        clicked => { root.auth-type = "key"; }
+                                    }
+                                }
+
+                                if root.auth-type != "key" || root.proto != "ssh" : VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "Password"; }
+                                    RemoxInput {
+                                        text <=> root.password;
+                                        placeholder-text: root.vault-unlocked
+                                            ? "(leave empty to keep existing or prompt on connect)"
+                                            : "(unlock Vault first to store encrypted password)";
+                                        input-type: InputType.password;
+                                    }
+                                }
+
+                                if root.proto == "ssh" && root.auth-type == "key" : VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "Key file"; }
+                                    HorizontalLayout {
+                                        height: 34px;
+                                        spacing: 8px;
+                                        RemoxInput {
+                                            horizontal-stretch: 1;
+                                            text <=> root.key-file;
+                                            placeholder-text: "~/.ssh/id_ed25519";
+                                            font-family: Theme.mono-font;
+                                        }
+                                        RemoxButton {
+                                            text: "Browse...";
+                                            height: 34px;
+                                            clicked => { root.browse-key-file(); }
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        // PAGE 2: SSH / TELNET OPTIONS
+                        // PAGE 2: SSH & AUTOMATION / TELNET AUTOMATION
                         if root.active-tab == 2 && (root.proto == "ssh" || root.proto == "telnet") : VerticalLayout {
                             spacing: 10px;
 
                             if root.proto == "ssh" : VerticalLayout {
                                 spacing: 10px;
 
-                                SectionHeading { text: "SSH OPTIONS"; }
+                                SectionHeading { text: "SSH TRANSPORT"; }
                                 HorizontalLayout {
                                     height: 58px;
                                     spacing: 10px;
@@ -1437,7 +1583,7 @@ export component SessionEditorModal inherits Rectangle {
 
                                 ThemeCheckBox { text: "Enable compression (-C)"; checked <=> root.compression; }
                                 ThemeCheckBox { text: "Agent forwarding (-A)"; checked <=> root.agent-forward; }
-                                Rectangle {
+                                if root.agent-forward : Rectangle {
                                     background: Theme.amber-tint;
                                     border-radius: 6px;
                                     HorizontalLayout {
@@ -1459,7 +1605,7 @@ export component SessionEditorModal inherits Rectangle {
                                 RemoxTextArea {
                                     text <=> root.ssh-options;
                                     placeholder-text: "-o KexAlgorithms=+diffie-hellman-group1-sha1\n-o HostKeyAlgorithms=+ssh-rsa";
-                                    area-height: 64px;
+                                    area-height: 60px;
                                 }
                             }
 
@@ -1471,10 +1617,10 @@ export component SessionEditorModal inherits Rectangle {
                                 VerticalLayout {
                                     horizontal-stretch: 1;
                                     spacing: 5px;
-                                    FieldLabel { text: "Post-login"; }
+                                    FieldLabel { text: "Post-login command"; }
                                     RemoxInput {
                                         text <=> root.post-login-cmd;
-                                        placeholder-text: root.proto == "telnet" ? "terminal length 0" : "sudo -i";
+                                        placeholder-text: root.proto == "telnet" ? "terminal length 0" : "whoami";
                                         font-family: Theme.mono-font;
                                     }
                                 }
@@ -1492,60 +1638,63 @@ export component SessionEditorModal inherits Rectangle {
 
                             Rectangle { height: 1px; background: Theme.line-soft; }
                             SectionHeading { text: "PRIVILEGE ELEVATION"; }
-                            HorizontalLayout {
-                                height: 30px;
-                                spacing: 8px;
-                                FieldLabel { text: "Method:"; vertical-alignment: center; }
-                                ChoiceChip {
-                                    label: "sudo";
-                                    selected: root.elevate-method != "su" && root.elevate-method != "enable";
-                                    clicked => {
-                                        root.elevate-method = "sudo";
-                                        if (root.sudo-cmd == "" || root.sudo-cmd == "enable" || root.sudo-cmd == "su -") {
-                                            root.sudo-cmd = "sudo -i";
-                                        }
-                                    }
-                                }
-                                ChoiceChip {
-                                    label: "su";
-                                    selected: root.elevate-method == "su";
-                                    clicked => {
-                                        root.elevate-method = "su";
-                                        if (root.sudo-cmd == "" || root.sudo-cmd == "enable" || root.sudo-cmd == "sudo -i") {
-                                            root.sudo-cmd = "su -";
-                                        }
-                                    }
-                                }
-                                ChoiceChip {
-                                    label: "enable";
-                                    selected: root.elevate-method == "enable";
-                                    clicked => {
-                                        root.elevate-method = "enable";
-                                        if (root.sudo-cmd == "" || root.sudo-cmd == "sudo -i" || root.sudo-cmd == "su -") {
-                                            root.sudo-cmd = "enable";
-                                        }
-                                    }
-                                }
-                            }
                             ThemeCheckBox {
                                 text: root.elevate-method == "enable"
                                     ? "Auto-enter privileged mode (enable) after login"
-                                    : "Auto-elevate to root after login";
+                                    : "Auto-elevate after login";
                                 checked <=> root.auto-sudo;
                             }
-                            FieldLabel { text: "Elevation command"; }
-                            RemoxInput {
-                                text <=> root.sudo-cmd;
-                                placeholder-text: root.elevate-method == "enable" ? "enable" : (root.elevate-method == "su" ? "su -" : "sudo -i");
-                                font-family: Theme.mono-font;
+                            if root.auto-sudo : VerticalLayout {
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 8px;
+                                    FieldLabel { text: "Method:"; vertical-alignment: center; }
+                                    ChoiceChip {
+                                        label: "sudo";
+                                        selected: root.elevate-method != "su" && root.elevate-method != "enable";
+                                        clicked => {
+                                            root.elevate-method = "sudo";
+                                            if (root.sudo-cmd == "" || root.sudo-cmd == "enable" || root.sudo-cmd == "su -") {
+                                                root.sudo-cmd = "sudo -i";
+                                            }
+                                        }
+                                    }
+                                    ChoiceChip {
+                                        label: "su";
+                                        selected: root.elevate-method == "su";
+                                        clicked => {
+                                            root.elevate-method = "su";
+                                            if (root.sudo-cmd == "" || root.sudo-cmd == "enable" || root.sudo-cmd == "sudo -i") {
+                                                root.sudo-cmd = "su -";
+                                            }
+                                        }
+                                    }
+                                    ChoiceChip {
+                                        label: "enable";
+                                        selected: root.elevate-method == "enable";
+                                        clicked => {
+                                            root.elevate-method = "enable";
+                                            if (root.sudo-cmd == "" || root.sudo-cmd == "sudo -i" || root.sudo-cmd == "su -") {
+                                                root.sudo-cmd = "enable";
+                                            }
+                                        }
+                                    }
+                                }
+                                FieldLabel { text: "Elevation command"; }
+                                RemoxInput {
+                                    text <=> root.sudo-cmd;
+                                    placeholder-text: root.elevate-method == "enable" ? "enable" : (root.elevate-method == "su" ? "su -" : "sudo -i");
+                                    font-family: Theme.mono-font;
+                                }
+                                ThemeCheckBox { text: "Send saved password at elevation prompt"; checked <=> root.sudo-use-saved-pw; }
                             }
-                            ThemeCheckBox { text: "Send saved password at elevation prompt"; checked <=> root.sudo-use-saved-pw; }
                             if root.proto == "ssh" : ThemeCheckBox { text: "Open SFTP as root via sudo"; checked <=> root.sftp-sudo; }
 
                             Rectangle { height: 1px; background: Theme.line-soft; }
                             SectionHeading { text: "AUTO-RECONNECT"; }
                             ThemeCheckBox { text: "Reconnect automatically after a drop"; checked <=> root.auto-reconnect; }
-                            HorizontalLayout {
+                            if root.auto-reconnect : HorizontalLayout {
                                 height: 58px;
                                 spacing: 10px;
                                 VerticalLayout {
@@ -1568,14 +1717,6 @@ export component SessionEditorModal inherits Rectangle {
                                         font-family: Theme.mono-font;
                                     }
                                 }
-                            }
-
-                            FieldLabel { text: "Operational notes"; }
-                            RemoxTextArea {
-                                text <=> root.notes;
-                                placeholder-text: "Operational session notes...";
-                                font-family: Theme.ui-font;
-                                area-height: 54px;
                             }
                         }
 
@@ -1631,7 +1772,7 @@ export component SessionEditorModal inherits Rectangle {
 
                             ThemeCheckBox { text: "Share clipboard"; checked <=> root.rdp-clipboard; }
                             ThemeCheckBox { text: "Share local drives with the remote server"; checked <=> root.rdp-drives; }
-                            Rectangle {
+                            if root.rdp-drives : Rectangle {
                                 background: Theme.amber-tint;
                                 border-radius: 6px;
                                 HorizontalLayout {
@@ -1701,6 +1842,265 @@ export component SessionEditorModal inherits Rectangle {
                                 }
                             }
                         }
+
+                        // PAGE 5: JUMP HOST & PORT FORWARDING (SSH)
+                        if root.active-tab == 5 && root.proto == "ssh" : VerticalLayout {
+                            spacing: 10px;
+
+                            SectionHeading { text: "SSH JUMP HOST (PROXYJUMP -J)"; }
+                            Text {
+                                text: "Route this SSH connection through a saved bastion profile or specify a jump endpoint directly.";
+                                color: Theme.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: root.jump-session-id == "" ? Theme.accent : Theme.border;
+                                background: root.jump-session-id == "" ? Theme.accent-tint : Theme.surface;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.jump-session-id = ""; }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: "Direct connection / Manual jump host";
+                                        color: root.jump-session-id == "" ? Theme.text : Theme.muted;
+                                        font-size: 12px;
+                                        font-weight: root.jump-session-id == "" ? 600 : 500;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            if root.jump-host-options.length > 0 : ListView {
+                                height: min(108px, root.jump-host-options.length * 36px);
+                                for j in root.jump-host-options : Rectangle {
+                                    height: 32px;
+                                    border-radius: 7px;
+                                    background: root.jump-session-id == j.id ? Theme.accent-tint : Theme.surface;
+                                    border-width: root.jump-session-id == j.id ? 1px : 0px;
+                                    border-color: Theme.accent;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: j.label;
+                                            color: Theme.text;
+                                            font-size: 12px;
+                                            font-weight: root.jump-session-id == j.id ? 600 : 500;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: j.subtitle;
+                                            color: Theme.faint;
+                                            font-size: 11px;
+                                            font-family: Theme.mono-font;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        RemoxButton {
+                                            y: (parent.height - self.height) / 2;
+                                            height: 24px;
+                                            text: root.jump-session-id == j.id ? "Selected" : "Use";
+                                            primary: root.jump-session-id == j.id;
+                                            clicked => {
+                                                root.jump-session-id = j.id;
+                                                root.jump-host = "";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.jump-session-id == "" : VerticalLayout {
+                                spacing: 5px;
+                                FieldLabel { text: "Manual jump host (optional)"; }
+                                RemoxInput {
+                                    text <=> root.jump-host;
+                                    placeholder-text: "user@bastion.example.test:22";
+                                    font-family: Theme.mono-font;
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.line-soft; }
+                            SectionHeading { text: "PORT FORWARDING (-L, -R, -D SOCKS5)"; }
+
+                            if root.tunnels.length == 0 : Text {
+                                text: "No port forwarding rules configured yet.";
+                                color: Theme.faint;
+                                font-size: 11.5px;
+                            }
+
+                            for tr in root.tunnels : Rectangle {
+                                height: 38px;
+                                border-radius: 7px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+                                    Rectangle {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 30px;
+                                        height: 22px;
+                                        border-radius: 5px;
+                                        background: Theme.accent-tint;
+                                        Text {
+                                            text: tr.kind == "remote" ? "-R" : (tr.kind == "dynamic" ? "-D" : "-L");
+                                            color: Theme.accent2;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            font-family: Theme.mono-font;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Text {
+                                            text: tr.name != "" ? tr.name + " · " + tr.spec : tr.spec;
+                                            color: Theme.text;
+                                            font-size: 11.5px;
+                                            font-family: Theme.mono-font;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    ChoiceChip {
+                                        y: (parent.height - self.height) / 2;
+                                        label: tr.auto_start ? "Auto" : "Manual";
+                                        selected: tr.auto_start;
+                                        clicked => { root.toggle-tunnel-auto(tr.id); }
+                                    }
+                                    RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 26px;
+                                        height: 26px;
+                                        icon: @image-url("../assets/icons/trash.svg");
+                                        icon-size: 13px;
+                                        clicked => { root.remove-tunnel(tr.id); }
+                                    }
+                                }
+                            }
+
+                            // Compact Add Tunnel form
+                            Rectangle {
+                                background: Theme.surface;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        height: 30px;
+                                        spacing: 6px;
+                                        ChoiceChip {
+                                            label: "Local (-L)";
+                                            selected: root.new-tun-kind != "remote" && root.new-tun-kind != "dynamic";
+                                            clicked => { root.new-tun-kind = "local"; }
+                                        }
+                                        ChoiceChip {
+                                            label: "Remote (-R)";
+                                            selected: root.new-tun-kind == "remote";
+                                            clicked => { root.new-tun-kind = "remote"; }
+                                        }
+                                        ChoiceChip {
+                                            label: "SOCKS5 (-D)";
+                                            selected: root.new-tun-kind == "dynamic";
+                                            clicked => { root.new-tun-kind = "dynamic"; }
+                                        }
+                                    }
+                                    RemoxInput {
+                                        text <=> root.new-tun-name;
+                                        placeholder-text: "Label (optional, e.g. Internal Grafana)";
+                                    }
+                                    HorizontalLayout {
+                                        height: 34px;
+                                        spacing: 6px;
+                                        RemoxInput {
+                                            horizontal-stretch: 1;
+                                            text <=> root.new-tun-bind-host;
+                                            placeholder-text: "127.0.0.1";
+                                            font-family: Theme.mono-font;
+                                        }
+                                        RemoxInput {
+                                            horizontal-stretch: 0;
+                                            width: 92px;
+                                            text <=> root.new-tun-bind-port;
+                                            placeholder-text: root.new-tun-kind == "dynamic" ? "1080" : "8080";
+                                            font-family: Theme.mono-font;
+                                        }
+                                    }
+                                    if root.new-tun-kind != "dynamic" : HorizontalLayout {
+                                        height: 34px;
+                                        spacing: 6px;
+                                        RemoxInput {
+                                            horizontal-stretch: 1;
+                                            text <=> root.new-tun-target-host;
+                                            placeholder-text: root.new-tun-kind == "remote" ? "127.0.0.1 (local svc)" : "127.0.0.1 (remote dest)";
+                                            font-family: Theme.mono-font;
+                                        }
+                                        RemoxInput {
+                                            horizontal-stretch: 0;
+                                            width: 92px;
+                                            text <=> root.new-tun-target-port;
+                                            placeholder-text: "80";
+                                            font-family: Theme.mono-font;
+                                        }
+                                    }
+                                    if root.tun-error-msg != "" : Text {
+                                        text: root.tun-error-msg;
+                                        color: Theme.red;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        height: 30px;
+                                        spacing: 8px;
+                                        ThemeCheckBox {
+                                            horizontal-stretch: 1;
+                                            text: "Auto-start when connected";
+                                            checked <=> root.new-tun-auto-start;
+                                        }
+                                        RemoxButton {
+                                            height: 30px;
+                                            text: "+ Add tunnel";
+                                            clicked => { root.add-tunnel(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // PAGE 6: SERIAL LOGGING & NOTES
+                        if root.active-tab == 6 && root.proto == "serial" : VerticalLayout {
+                            spacing: 10px;
+
+                            SectionHeading { text: "LOGGING & NOTES"; }
+                            ThemeCheckBox {
+                                text: "Exclude from auto-logging";
+                                checked <=> root.no-auto-log;
+                            }
+                            FieldLabel { text: "Operational notes"; }
+                            RemoxTextArea {
+                                text <=> root.notes;
+                                placeholder-text: "Console cable, rack location, or device serial notes...";
+                                font-family: Theme.ui-font;
+                                area-height: 110px;
+                            }
+                        }
                     }
                 }
             }
@@ -1737,9 +2137,13 @@ export component SessionEditorModal inherits Rectangle {
                         spacing: 8px;
                         RemoxButton { text: "Cancel"; clicked => { root.close-requested(); } }
                         RemoxButton {
-                            text: "Save session";
-                            primary: true;
+                            text: "Save";
                             clicked => { root.save(); }
+                        }
+                        RemoxButton {
+                            text: "Save & Connect";
+                            primary: true;
+                            clicked => { root.save-and-connect(); }
                         }
                     }
                 }

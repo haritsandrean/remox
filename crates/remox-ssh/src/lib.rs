@@ -6,6 +6,7 @@ pub mod serial;
 pub mod sftp;
 pub mod telnet;
 pub mod terminal;
+pub mod tunnel;
 
 pub use client::{
     build_preferred_algorithms, looks_like_password_prompt_at_end, verify_known_host_entry,
@@ -27,3 +28,4 @@ pub use terminal::{
     resolve_color_rgb, FloodMetrics, TerminalCell, TerminalCwd, TerminalEngine, TerminalSnapshot,
     DEFAULT_BG, DEFAULT_FG,
 };
+pub use tunnel::{send_socks5_reply, socks5_handshake, TunnelStatusUpdate};

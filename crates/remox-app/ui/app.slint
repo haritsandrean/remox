@@ -2,9 +2,9 @@ import { ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
     Theme, RemoxButton, RemoxIconButton, RemoxInput, ThemeSwitch, KbdChip,
     SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
-    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow
+    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow
 } from "theme.slint";
-export { Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem, SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow }
+export { Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem, SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow }
 import {
     QuickConnectModal, SessionEditorModal, VaultUnlockModal, CredentialModal, HostKeyModal,
     MfaModal, PasteReviewModal, ImportModal, AboutModal, FolderActionModal,
@@ -90,6 +90,8 @@ export component AppWindow inherits Window {
     in-out property <string> active-tab-security-info: "-";
     in-out property <string> active-tab-log-path: "-";
     in-out property <string> active-tab-notes: "";
+    in-out property <string> active-tab-jump-label: "";
+    in-out property <[TunnelRuleRow]> active-tab-tunnels: [];
     in-out property <bool> active-tab-recording: false;
 
     // Viewport & fokus
@@ -291,6 +293,19 @@ export component AppWindow inherits Window {
     in-out property <string> se-flow-control: "none";
     in-out property <[string]> se-serial-ports: [];
     in-out property <string> se-notes: "";
+    in-out property <string> se-jump-session-id: "";
+    in-out property <string> se-jump-host: "";
+    in-out property <[JumpHostOption]> se-jump-host-options: [];
+    in-out property <[TunnelRuleRow]> se-tunnels: [];
+    in-out property <string> se-new-tun-kind: "local";
+    in-out property <string> se-new-tun-name: "";
+    in-out property <string> se-new-tun-bind-host: "127.0.0.1";
+    in-out property <string> se-new-tun-bind-port: "";
+    in-out property <string> se-new-tun-target-host: "127.0.0.1";
+    in-out property <string> se-new-tun-target-port: "";
+    in-out property <bool> se-new-tun-auto-start: true;
+    in-out property <string> se-tun-error-msg: "";
+    in-out property <string> se-active-cred-label: "";
     in-out property <string> se-error-msg: "";
 
     // Properti Vault / HostKey / MFA / Paste / Import / Palette
@@ -404,11 +419,18 @@ export component AppWindow inherits Window {
     callback dismiss-toast(int);
     callback submit-quick-connect();
     callback save-session-editor();
+    callback save-and-connect-session-editor();
+    callback browse-se-key-file();
+    callback se-add-tunnel();
+    callback se-remove-tunnel(string);
+    callback se-toggle-tunnel-auto(string);
     callback duplicate-from-editor();
     callback delete-from-editor();
     callback open-vault-from-editor();
     callback scan-serial-ports();
     callback request-new-folder-from-editor();
+    callback toggle-active-tunnel(string);
+    callback open-active-session-tunnels();
     callback submit-folder-modal();
     callback vault-unlock-or-create();
     callback vault-reset-create();
@@ -2915,6 +2937,7 @@ export component AppWindow inherits Window {
                                             { k: "Status", v: root.active-tab-status-label },
                                             { k: "Protocol", v: root.active-tab-proto },
                                             { k: "Server", v: root.active-tab-host },
+                                            { k: "Jump", v: root.active-tab-jump-label != "" ? root.active-tab-jump-label : "Direct" },
                                             { k: "User", v: root.active-tab-user != "" ? root.active-tab-user : "-" },
                                             { k: "Auth", v: root.active-tab-auth != "" ? root.active-tab-auth : "-" },
                                             { k: "Log", v: root.active-tab-recording ? "Recording" : "Off" }
@@ -3076,6 +3099,103 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                // PORT FORWARDS / TUNNELS section (SSH only)
+                                if root.active-tab-proto == "SSH" : VerticalLayout {
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    padding-top: 14px;
+                                    padding-bottom: 10px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        height: 20px;
+                                        Text {
+                                            text: "PORT FORWARDS";
+                                            color: Theme.faint;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            letter-spacing: 0.7px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        TouchArea {
+                                            width: manage-lbl.preferred-width;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-active-session-tunnels(); }
+                                            manage-lbl := Text {
+                                                text: "Configure";
+                                                color: Theme.accent2;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    if root.active-tab-tunnels.length == 0 : Text {
+                                        text: "No tunnels configured. Use Configure to add -L, -R, or -D forwards.";
+                                        color: Theme.faint;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    for tun in root.active-tab-tunnels : Rectangle {
+                                        border-radius: 7px;
+                                        background: Theme.surface;
+                                        border-width: 1px;
+                                        border-color: tun.error-msg != "" ? Theme.red : (tun.active ? Theme.green : Theme.border);
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Rectangle {
+                                                    width: 7px;
+                                                    height: 7px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 3.5px;
+                                                    background: tun.error-msg != "" ? Theme.red : (tun.active ? Theme.green : Theme.faint);
+                                                }
+                                                Text {
+                                                    text: tun.name != "" ? tun.name : tun.kind;
+                                                    color: Theme.text;
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                                if tun.active && tun.active-conns > 0 : Text {
+                                                    text: tun.active-conns + " conn";
+                                                    color: Theme.green;
+                                                    font-size: 10.5px;
+                                                    vertical-alignment: center;
+                                                }
+                                                RemoxButton {
+                                                    text: tun.active ? "Stop" : "Start";
+                                                    height: 22px;
+                                                    enabled: root.active-tab-status-kind == 2;
+                                                    clicked => { root.toggle-active-tunnel(tun.id); }
+                                                }
+                                            }
+                                            Text {
+                                                text: tun.spec;
+                                                color: Theme.muted;
+                                                font-size: 10.5px;
+                                                font-family: Theme.mono-font;
+                                                overflow: elide;
+                                            }
+                                            if tun.error-msg != "" : Text {
+                                                text: tun.error-msg;
+                                                color: Theme.red;
+                                                font-size: 10.5px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.active-tab-proto == "SSH" : Rectangle { height: 1px; background: Theme.border; }
+
                                 // SNIPPETS section (.snip)
                                 if !root.active-tab-is-desktop : VerticalLayout {
                                     vertical-stretch: 1;
@@ -3197,12 +3317,30 @@ export component AppWindow inherits Window {
         stop-bits <=> root.se-stop-bits;
         flow-control <=> root.se-flow-control;
         serial-port-options: root.se-serial-ports;
+        jump-session-id <=> root.se-jump-session-id;
+        jump-host <=> root.se-jump-host;
+        jump-host-options: root.se-jump-host-options;
+        tunnels: root.se-tunnels;
+        new-tun-kind <=> root.se-new-tun-kind;
+        new-tun-name <=> root.se-new-tun-name;
+        new-tun-bind-host <=> root.se-new-tun-bind-host;
+        new-tun-bind-port <=> root.se-new-tun-bind-port;
+        new-tun-target-host <=> root.se-new-tun-target-host;
+        new-tun-target-port <=> root.se-new-tun-target-port;
+        new-tun-auto-start <=> root.se-new-tun-auto-start;
+        tun-error-msg: root.se-tun-error-msg;
+        active-cred-label <=> root.se-active-cred-label;
         notes <=> root.se-notes;
         error-msg: root.se-error-msg;
         vault-unlocked: root.vault-unlocked;
         credentials: root.cred-rows;
         close-requested => { root.show-session-editor = false; }
         save => { root.save-session-editor(); }
+        save-and-connect => { root.save-and-connect-session-editor(); }
+        browse-key-file => { root.browse-se-key-file(); }
+        add-tunnel => { root.se-add-tunnel(); }
+        remove-tunnel(tid) => { root.se-remove-tunnel(tid); }
+        toggle-tunnel-auto(tid) => { root.se-toggle-tunnel-auto(tid); }
         duplicate-profile => { root.duplicate-from-editor(); }
         delete-profile => { root.delete-from-editor(); }
         open-vault => { root.open-vault-from-editor(); }

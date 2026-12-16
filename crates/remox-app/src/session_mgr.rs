@@ -266,6 +266,9 @@ impl AppDataStore {
             reconnect_delay: 5,
             reconnect_max: 5,
             no_auto_log: false,
+            jump_session_id: String::new(),
+            jump_host: String::new(),
+            port_forwards: Vec::new(),
             id: String::new(),
             extra: Map::new(),
         }
@@ -515,12 +518,44 @@ impl AppDataStore {
         let _ = self.save_settings();
     }
 
-    /// Kembalikan `true` bila sesi membutuhkan Vault terbuka namun Vault saat ini masih terkunci.
+    /// Kembalikan `true` bila sesi (atau bastion SSH `jump_session_id`-nya hingga 3 hop)
+    /// membutuhkan Vault terbuka namun Vault saat ini masih terkunci.
     pub fn session_needs_vault_unlock(&self, session: &Session) -> bool {
-        !self.vault.unlocked()
-            && (!session.credential_id.trim().is_empty()
-                || !session.enc_password.trim().is_empty()
-                || !session.enc_root_password.trim().is_empty())
+        if self.vault.unlocked() {
+            return false;
+        }
+        let direct_needs = |s: &Session| {
+            !s.credential_id.trim().is_empty()
+                || !s.enc_password.trim().is_empty()
+                || !s.enc_root_password.trim().is_empty()
+        };
+        if direct_needs(session) {
+            return true;
+        }
+        if !session.conn_type.eq_ignore_ascii_case("ssh") {
+            return false;
+        }
+        let mut visited = HashSet::new();
+        if !session.id.is_empty() {
+            visited.insert(session.id.clone());
+        }
+        let mut cur_jump_id = session.jump_session_id.trim().to_string();
+        for _ in 0..3 {
+            if cur_jump_id.is_empty() || !visited.insert(cur_jump_id.clone()) {
+                break;
+            }
+            let Some(hop) = self.find_session(&cur_jump_id) else {
+                break;
+            };
+            if direct_needs(hop) {
+                return true;
+            }
+            if !hop.conn_type.eq_ignore_ascii_case("ssh") {
+                break;
+            }
+            cur_jump_id = hop.jump_session_id.trim().to_string();
+        }
+        false
     }
 
     /// Resolusi rahasia password sesi di memori dari Vault atau token terenkripsi.
@@ -1378,6 +1413,37 @@ mod tests {
         assert!(!store.session_needs_vault_unlock(&cred_sess));
         assert!(!store.session_needs_vault_unlock(&enc_pw_sess));
         assert!(!store.session_needs_vault_unlock(&enc_su_sess));
+    }
+
+    #[test]
+    fn session_needs_vault_unlock_checks_jump_host_chain_and_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AppDataStore::load(dir.path()).unwrap();
+
+        let mut bastion = AppDataStore::blank_session("ssh");
+        bastion.id = "bastion-1".to_string();
+        bastion.name = "Bastion".to_string();
+        bastion.host = "10.0.0.1".to_string();
+        bastion.credential_id = "cred-bastion".to_string();
+
+        let mut leaf = AppDataStore::blank_session("ssh");
+        leaf.id = "leaf-1".to_string();
+        leaf.name = "Internal App".to_string();
+        leaf.host = "10.1.0.5".to_string();
+        leaf.jump_session_id = "bastion-1".to_string();
+
+        // Siklus A -> B -> A tanpa rahasia harus berhenti bersih dan mengembalikan false.
+        let mut cyc_a = AppDataStore::blank_session("ssh");
+        cyc_a.id = "cyc-a".to_string();
+        cyc_a.jump_session_id = "cyc-b".to_string();
+        let mut cyc_b = AppDataStore::blank_session("ssh");
+        cyc_b.id = "cyc-b".to_string();
+        cyc_b.jump_session_id = "cyc-a".to_string();
+
+        store.sessions = vec![bastion, leaf.clone(), cyc_a.clone(), cyc_b];
+
+        assert!(store.session_needs_vault_unlock(&leaf));
+        assert!(!store.session_needs_vault_unlock(&cyc_a));
     }
 
     #[test]

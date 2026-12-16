@@ -5,7 +5,10 @@ mod session_mgr;
 mod sftp_mgr;
 mod term_render;
 
-use remox_core::Session;
+use remox_core::{
+    format_port_forward_spec, parse_jump_spec, validate_port_forward, PortForwardKind,
+    PortForwardRule, Session,
+};
 use remox_migrate::{dry_run_migration, DryRunStatus};
 use remox_platform::{
     attach_parent_console_if_needed, classify_terminal_shortcut_with_super,
@@ -24,7 +27,8 @@ use remox_ssh::{
     HostKeyDecision, MfaPromptItem, SerialConnectConfig, SerialEvent, SerialSessionHandle,
     SessionLogger, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle, SshAuth,
     SshConnectConfig, SshEvent, SshSessionHandle, SshState, TelnetConnectConfig, TelnetEvent,
-    TelnetSessionHandle, TerminalEngine, TransferProgress, MAX_QUICK_EDIT_BYTES,
+    TelnetSessionHandle, TerminalEngine, TransferProgress, TunnelStatusUpdate,
+    MAX_QUICK_EDIT_BYTES,
 };
 use remox_vault::CredentialVault;
 use remox_vnc::{
@@ -235,6 +239,55 @@ enum TerminalEventRx {
     Serial(mpsc::UnboundedReceiver<SerialEvent>),
 }
 
+#[derive(Clone)]
+struct LiveTunnelState {
+    rule: PortForwardRule,
+    active: bool,
+    bound_port: u16,
+    active_conns: u32,
+    error: String,
+}
+
+impl LiveTunnelState {
+    fn from_rule(rule: PortForwardRule) -> Self {
+        Self {
+            rule,
+            active: false,
+            bound_port: 0,
+            active_conns: 0,
+            error: String::new(),
+        }
+    }
+
+    fn effective_spec(&self) -> String {
+        if self.active && self.bound_port > 0 && self.rule.bind_port == 0 {
+            let mut effective = self.rule.clone();
+            effective.bind_port = self.bound_port;
+            format_port_forward_spec(&effective)
+        } else {
+            format_port_forward_spec(&self.rule)
+        }
+    }
+
+    fn to_ui_row(&self) -> TunnelRuleRow {
+        let kind = match self.rule.kind {
+            PortForwardKind::Local => "local",
+            PortForwardKind::Remote => "remote",
+            PortForwardKind::Dynamic => "dynamic",
+        };
+        TunnelRuleRow {
+            id: self.rule.id.as_str().into(),
+            name: self.rule.name.as_str().into(),
+            kind: kind.into(),
+            spec: self.effective_spec().into(),
+            auto_start: self.rule.auto_start,
+            active: self.active,
+            active_conns: self.active_conns as i32,
+            error_msg: self.error.as_str().into(),
+        }
+    }
+}
+
 struct SshTabState {
     engine: Arc<TerminalEngine>,
     handle: Option<TerminalTransport>,
@@ -249,6 +302,7 @@ struct SshTabState {
     reconnect_attempts: u32,
     next_reconnect_at: Option<Instant>,
     reconnect_blocked: bool,
+    tunnels: Vec<LiveTunnelState>,
     sftp: SftpTabState,
 }
 
@@ -623,6 +677,7 @@ struct AppState {
     quit_confirmed: bool,
     broadcast: BroadcastState,
     sftp_editor: SftpEditorState,
+    se_tunnels: Vec<PortForwardRule>,
 }
 
 struct CliArgs {
@@ -797,6 +852,7 @@ fn init_app_runtime(
         quit_confirmed: false,
         broadcast: BroadcastState::default(),
         sftp_editor: SftpEditorState::default(),
+        se_tunnels: Vec::new(),
     }));
 
     refresh_all_ui_models(app, &state.borrow());
@@ -1850,7 +1906,10 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             {
                 let mut s = st.borrow_mut();
                 s.editing_session_id.clear();
+                s.se_tunnels.clear();
                 refresh_folder_options(&app, &s);
+                refresh_se_jump_host_options(&app, &s, "");
+                refresh_se_tunnels_model(&app, &s.se_tunnels);
             }
             app.set_se_is_new(true);
             app.set_se_id("".into());
@@ -1865,6 +1924,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             app.set_se_user("".into());
             app.set_se_auth_type("password".into());
             app.set_se_cred_id("".into());
+            app.set_se_active_cred_label("".into());
             app.set_se_key_file("".into());
             app.set_se_password("".into());
             app.set_se_no_auto_log(false);
@@ -1900,6 +1960,16 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             app.set_se_stop_bits("1".into());
             app.set_se_flow_control("none".into());
             app.set_se_serial_ports(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+            app.set_se_jump_session_id("".into());
+            app.set_se_jump_host("".into());
+            app.set_se_new_tun_kind("local".into());
+            app.set_se_new_tun_name("".into());
+            app.set_se_new_tun_bind_host("127.0.0.1".into());
+            app.set_se_new_tun_bind_port("".into());
+            app.set_se_new_tun_target_host("127.0.0.1".into());
+            app.set_se_new_tun_target_port("".into());
+            app.set_se_new_tun_auto_start(true);
+            app.set_se_tun_error_msg("".into());
             app.set_se_notes("".into());
             app.set_se_error_msg("".into());
             app.set_show_session_editor(true);
@@ -1912,78 +1982,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_open_edit_session_editor(move |sid| {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
-            let Some(sess) = s.store.find_session(sid.as_str()).cloned() else {
-                return;
-            };
-            s.editing_session_id = sess.id.clone();
-            app.set_se_is_new(false);
-            app.set_se_id(sess.id.as_str().into());
-            app.set_se_active_tab(0);
-            app.set_se_name(sess.name.as_str().into());
-            app.set_se_color(if sess.color.is_empty() { "#2f81f7" } else { sess.color.as_str() }.into());
-            app.set_se_proto(sess.conn_type.as_str().into());
-            app.set_se_folder(sess.folder.as_str().into());
-            app.set_se_folder_picker_open(false);
-            refresh_folder_options(&app, &s);
-            app.set_se_host(sess.host.as_str().into());
-            app.set_se_port(sess.port.to_string().into());
-            app.set_se_user(sess.username.as_str().into());
-            app.set_se_auth_type(if sess.auth_type == "key" { "key" } else { "password" }.into());
-            app.set_se_cred_id(sess.credential_id.as_str().into());
-            app.set_se_key_file(sess.key_file.as_str().into());
-            app.set_se_password("".into());
-            app.set_se_no_auto_log(sess.no_auto_log);
-            app.set_se_keep_alive(sess.keep_alive > 0);
-            app.set_se_keep_alive_sec(sess.keep_alive.to_string().into());
-            app.set_se_terminal_type(if sess.terminal_type.is_empty() { "xterm-256color" } else { sess.terminal_type.as_str() }.into());
-            app.set_se_compression(sess.compression);
-            app.set_se_agent_forward(sess.agent_forward);
-            app.set_se_legacy_algos(sess.legacy_algos);
-            app.set_se_ssh_options(sess.ssh_options.as_str().into());
-            app.set_se_post_login_cmd(sess.post_login_cmd.as_str().into());
-            app.set_se_post_login_delay(sess.post_login_delay.to_string().into());
-            app.set_se_elevate_method(
-                match sess.elevate_method.trim() {
-                    "su" => "su",
-                    "enable" => "enable",
-                    _ => "sudo",
-                }
-                .into(),
-            );
-            app.set_se_auto_sudo(sess.auto_sudo);
-            let default_cmd = match sess.elevate_method.trim() {
-                "su" => "su -",
-                "enable" => "enable",
-                _ => "sudo -i",
-            };
-            app.set_se_sudo_cmd(if sess.sudo_cmd.is_empty() { default_cmd } else { sess.sudo_cmd.as_str() }.into());
-            app.set_se_sudo_use_saved_pw(sess.sudo_use_saved_pw);
-            app.set_se_sftp_sudo(sess.sftp_sudo);
-            app.set_se_auto_reconnect(sess.auto_reconnect);
-            app.set_se_reconnect_delay(sess.reconnect_delay.to_string().into());
-            app.set_se_reconnect_max(sess.reconnect_max.to_string().into());
-            app.set_se_rdp_resolution(sess.rdp_resolution.as_str().into());
-            app.set_se_rdp_scale(sess.rdp_scale.as_str().into());
-            app.set_se_rdp_keyboard(sess.rdp_keyboard.as_str().into());
-            app.set_se_rdp_clipboard(sess.rdp_clipboard);
-            app.set_se_rdp_drives(sess.rdp_drives);
-            app.set_se_vnc_scaling(sess.vnc_scaling.as_str().into());
-            app.set_se_vnc_view_only(sess.vnc_view_only);
-            app.set_se_vnc_clipboard(sess.vnc_clipboard);
-            app.set_se_serial_port(sess.serial_port.as_str().into());
-            app.set_se_baud(sess.baud.to_string().into());
-            app.set_se_data_bits(sess.data_bits.to_string().into());
-            app.set_se_parity(sess.parity.as_str().into());
-            app.set_se_stop_bits(format!("{}", sess.stop_bits).into());
-            app.set_se_flow_control(sess.flow_control.as_str().into());
-            app.set_se_notes(sess.ssh_notes.as_str().into());
-            app.set_se_error_msg("".into());
-            if sess.conn_type.eq_ignore_ascii_case("serial") {
-                refresh_serial_port_options(&app);
-            } else {
-                app.set_se_serial_ports(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
-            }
-            app.set_show_session_editor(true);
+            open_edit_session_editor_internal(&app, &mut s, sid.as_str(), 0);
         });
     }
 
@@ -2797,117 +2796,166 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_save_session_editor(move || {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
-            let proto = app.get_se_proto().trim().to_ascii_lowercase();
-            let canonical_proto = match proto.as_str() {
-                "rdp" | "telnet" | "serial" | "vnc" => proto.as_str(),
-                _ => "ssh",
-            };
-            let mut sess = if !app.get_se_is_new() && !s.editing_session_id.is_empty() {
-                s.store
-                    .find_session(&s.editing_session_id)
-                    .cloned()
-                    .unwrap_or_else(|| AppDataStore::blank_session(canonical_proto))
-            } else {
-                AppDataStore::blank_session(canonical_proto)
-            };
+            save_session_editor_internal(&app, &mut s, false);
+        });
+    }
 
-            sess.conn_type = canonical_proto.to_string();
-            sess.name = app.get_se_name().trim().to_string();
-            let color = app.get_se_color().trim().to_string();
-            if !color.is_empty() {
-                sess.color = color;
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_save_and_connect_session_editor(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            save_session_editor_internal(&app, &mut s, true);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_browse_se_key_file(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            if let Some(p) = pick_open_file("Select SSH Private Key", "Private Key Files (*)", "*") {
+                app.set_se_key_file(p.to_string_lossy().as_ref().into());
+                app.set_se_auth_type("key".into());
             }
-            sess.folder = app.get_se_folder().trim().to_string();
-            sess.host = app.get_se_host().trim().to_string();
-            let default_port = match canonical_proto {
-                "telnet" => 23,
-                "rdp" => 3389,
-                "vnc" => 5900,
-                _ => 22,
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_se_add_tunnel(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let kind = match app.get_se_new_tun_kind().trim().to_ascii_lowercase().as_str() {
+                "remote" => PortForwardKind::Remote,
+                "dynamic" => PortForwardKind::Dynamic,
+                _ => PortForwardKind::Local,
             };
-            sess.port = app.get_se_port().trim().parse().unwrap_or(default_port);
-            sess.username = app.get_se_user().trim().to_string();
-            sess.auth_type = if app.get_se_auth_type().trim() == "key" {
-                "key".to_string()
+            let name = app.get_se_new_tun_name().trim().to_string();
+            let bind_host = {
+                let b = app.get_se_new_tun_bind_host().trim().to_string();
+                if b.is_empty() { "127.0.0.1".to_string() } else { b }
+            };
+            let Ok(bind_port) = app.get_se_new_tun_bind_port().trim().parse::<u16>() else {
+                app.set_se_tun_error_msg("Bind port must be a valid port number (1-65535).".into());
+                return;
+            };
+            let (target_host, target_port) = if kind == PortForwardKind::Dynamic {
+                (String::new(), 0)
             } else {
-                "password".to_string()
+                let th = app.get_se_new_tun_target_host().trim().to_string();
+                let Ok(tp) = app.get_se_new_tun_target_port().trim().parse::<u16>() else {
+                    app.set_se_tun_error_msg("Target port must be a valid port number (1-65535).".into());
+                    return;
+                };
+                (th, tp)
             };
-            sess.credential_id = app.get_se_cred_id().trim().to_string();
-            sess.key_file = app.get_se_key_file().trim().to_string();
-            sess.no_auto_log = app.get_se_no_auto_log();
-            sess.keep_alive = app
-                .get_se_keep_alive_sec()
-                .trim()
-                .parse::<i64>()
-                .unwrap_or(if app.get_se_keep_alive() { 30 } else { 0 });
-            sess.terminal_type = {
-                let tt = app.get_se_terminal_type().trim().to_string();
-                if tt.is_empty() { "xterm-256color".to_string() } else { tt }
+            let rule = PortForwardRule {
+                id: format!("tun-{}", Uuid::new_v4().simple()),
+                name,
+                kind,
+                bind_host,
+                bind_port,
+                target_host,
+                target_port,
+                auto_start: app.get_se_new_tun_auto_start(),
             };
-            sess.compression = app.get_se_compression();
-            sess.agent_forward = app.get_se_agent_forward();
-            sess.legacy_algos = app.get_se_legacy_algos();
-            sess.ssh_options = app.get_se_ssh_options().to_string();
-            sess.post_login_cmd = app.get_se_post_login_cmd().trim().to_string();
-            sess.post_login_delay = app.get_se_post_login_delay().trim().parse().unwrap_or(800);
-            sess.elevate_method = match app.get_se_elevate_method().trim() {
-                "su" => "su".to_string(),
-                "enable" => "enable".to_string(),
-                _ => "sudo".to_string(),
+            if s.se_tunnels.iter().any(|existing| {
+                existing.kind == rule.kind
+                    && existing.bind_host.eq_ignore_ascii_case(&rule.bind_host)
+                    && existing.bind_port == rule.bind_port
+            }) {
+                app.set_se_tun_error_msg(
+                    "A tunnel rule with the same kind and bind address/port already exists.".into(),
+                );
+                return;
+            }
+            if let Err(err) = validate_port_forward(&rule) {
+                app.set_se_tun_error_msg(err.into());
+                return;
+            }
+            s.se_tunnels.push(rule);
+            app.set_se_tun_error_msg("".into());
+            app.set_se_new_tun_name("".into());
+            app.set_se_new_tun_bind_port("".into());
+            app.set_se_new_tun_target_port("".into());
+            refresh_se_tunnels_model(&app, &s.se_tunnels);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_se_remove_tunnel(move |tid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.se_tunnels.retain(|r| r.id != tid.as_str());
+            app.set_se_tun_error_msg("".into());
+            refresh_se_tunnels_model(&app, &s.se_tunnels);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_se_toggle_tunnel_auto(move |tid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if let Some(rule) = s.se_tunnels.iter_mut().find(|r| r.id == tid.as_str()) {
+                rule.auto_start = !rule.auto_start;
+            }
+            refresh_se_tunnels_model(&app, &s.se_tunnels);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_active_tunnel(move |tid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let s = st.borrow();
+            let Some(tab) = s.active_tab_idx.and_then(|i| s.tabs.get(i)) else {
+                return;
             };
-            sess.auto_sudo = app.get_se_auto_sudo();
-            sess.sudo_cmd = app.get_se_sudo_cmd().trim().to_string();
-            sess.sudo_use_saved_pw = app.get_se_sudo_use_saved_pw();
-            sess.sftp_sudo = app.get_se_sftp_sudo();
-            sess.auto_reconnect = app.get_se_auto_reconnect();
-            sess.reconnect_delay = app.get_se_reconnect_delay().trim().parse().unwrap_or(5);
-            sess.reconnect_max = app.get_se_reconnect_max().trim().parse().unwrap_or(5);
+            let TabBackend::Ssh(ssh) = &tab.backend else {
+                return;
+            };
+            let Some(sh) = ssh.handle.as_ref().and_then(TerminalTransport::as_ssh) else {
+                app.set_status_text("SSH session is not connected.".into());
+                return;
+            };
+            let Some(tun) = ssh.tunnels.iter().find(|t| t.rule.id == tid.as_str()) else {
+                return;
+            };
+            if tun.active {
+                sh.stop_tunnel(tid.as_str());
+            } else {
+                sh.start_tunnel(tun.rule.clone());
+            }
+        });
+    }
 
-            sess.rdp_resolution = app.get_se_rdp_resolution().trim().to_string();
-            sess.rdp_scale = app.get_se_rdp_scale().trim().to_string();
-            sess.rdp_keyboard = app.get_se_rdp_keyboard().trim().to_string();
-            sess.rdp_clipboard = app.get_se_rdp_clipboard();
-            sess.rdp_drives = app.get_se_rdp_drives();
-
-            sess.vnc_scaling = app.get_se_vnc_scaling().trim().to_string();
-            sess.vnc_view_only = app.get_se_vnc_view_only();
-            sess.vnc_clipboard = app.get_se_vnc_clipboard();
-
-            sess.serial_port = app.get_se_serial_port().trim().to_string();
-            sess.baud = app.get_se_baud().trim().parse().unwrap_or(9600);
-            sess.data_bits = app.get_se_data_bits().trim().parse().unwrap_or(8);
-            sess.parity = app.get_se_parity().trim().to_string();
-            sess.stop_bits = app.get_se_stop_bits().trim().parse().unwrap_or(1.0);
-            sess.flow_control = app.get_se_flow_control().trim().to_string();
-
-            sess.ssh_notes = app.get_se_notes().to_string();
-
-            let pw = Zeroizing::new(app.get_se_password().to_string());
-            let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
-            match s.store.upsert_session(sess, pw_opt) {
-                Ok(saved) => {
-                    app.set_se_error_msg("".into());
-                    app.set_se_password("".into());
-                    app.set_show_session_editor(false);
-                    refresh_sidebar_model(&app, &s);
-                    if saved.conn_type.eq_ignore_ascii_case("rdp")
-                        && !saved.host.trim().is_empty()
-                        && is_rdp_dot_username(&s.store.resolve_username(&saved))
-                    {
-                        spawn_rdp_server_name_prefetch(
-                            s.rt.handle(),
-                            s.rdp_prefetch_tx.clone(),
-                            vec![saved.host.trim().to_string()],
-                        );
-                    }
-                    let msg = format!("Profile '{}' saved.", saved.name);
-                    app.set_status_text(msg.as_str().into());
-                    push_toast(&app, &mut s, "ok", msg);
-                }
-                Err(e) => {
-                    app.set_se_error_msg(e.as_str().into());
-                    app.set_status_text(e.into());
-                }
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_open_active_session_tunnels(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let sid = s
+                .active_tab_idx
+                .and_then(|i| s.tabs.get(i))
+                .map(|t| t.session.id.clone())
+                .unwrap_or_default();
+            if !sid.is_empty() && s.store.find_session(&sid).is_some() {
+                open_edit_session_editor_internal(&app, &mut s, &sid, 5);
+            } else {
+                push_toast(
+                    &app,
+                    &mut s,
+                    "info",
+                    "Save this Quick Connect session first to configure persistent port forwards.",
+                );
             }
         });
     }
@@ -4441,6 +4489,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     let mut status_msg: Option<String> = None;
     let mut reopen_sftp_tabs: Vec<usize> = Vec::new();
     let mut sftp_ui_dirty = false;
+    let mut active_tunnels_dirty = false;
     let mut pending_toasts: Vec<(&'static str, String)> = Vec::new();
     let mut auto_reconnect_tabs: Vec<usize> = Vec::new();
     let mut rdp_pinned_certs: Vec<(String, String)> = Vec::new();
@@ -4493,6 +4542,13 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                                         }
                                     }
                                     SshState::Disconnected | SshState::Failed => {
+                                        for t in &mut ssh.tunnels {
+                                            t.active = false;
+                                            t.active_conns = 0;
+                                        }
+                                        if active_is_this_tab {
+                                            active_tunnels_dirty = true;
+                                        }
                                         if let Some((delay_secs, max_attempts)) = auto_reconn_cfg {
                                             if !ssh.reconnect_blocked {
                                                 if ssh.reconnect_attempts < max_attempts {
@@ -4579,6 +4635,20 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                                 ssh_fatal_msg = Some(msg.clone());
                                 status_msg = Some(msg);
                             }
+                            SshEvent::TunnelStatus(upd) => {
+                                apply_tunnel_status_update(&mut ssh.tunnels, &upd);
+                                if let Some(err) = upd.error.as_deref().filter(|e| !e.is_empty()) {
+                                    if !upd.active {
+                                        pending_toasts.push((
+                                            "err",
+                                            format!("Tunnel {}: {err}", upd.id),
+                                        ));
+                                    }
+                                }
+                                if active_is_this_tab {
+                                    active_tunnels_dirty = true;
+                                }
+                            }
                             SshEvent::Error(err) => {
                                 if ssh_fatal_msg.as_deref() != Some(err.as_str()) {
                                     write_terminal_error_banner(
@@ -4619,6 +4689,13 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                                         ssh.reconnect_blocked = false;
                                     }
                                     SshState::Disconnected | SshState::Failed => {
+                                        for t in &mut ssh.tunnels {
+                                            t.active = false;
+                                            t.active_conns = 0;
+                                        }
+                                        if active_is_this_tab {
+                                            active_tunnels_dirty = true;
+                                        }
                                         if let Some((delay_secs, max_attempts)) = auto_reconn_cfg {
                                             if !ssh.reconnect_blocked {
                                                 if ssh.reconnect_attempts < max_attempts {
@@ -5256,6 +5333,8 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     if tab_model_dirty {
         refresh_tabs_model(app, s);
         sync_active_tab_props(app, s);
+    } else if active_tunnels_dirty {
+        sync_active_tab_tunnels(app, s);
     }
     if sidebar_status_dirty {
         refresh_sidebar_model(app, s);
@@ -5569,13 +5648,16 @@ fn open_session_in_new_tab(
     override_pw: Option<Zeroizing<String>>,
 ) {
     let tab_id = Uuid::new_v4().to_string();
-    let (pw, auth_err) = match override_pw {
+    let (pw, mut auth_err) = match override_pw {
         Some(p) => (p, None),
         None => match s.store.resolve_password(&sess) {
             Ok(p) => (p, None),
             Err(e) => (Zeroizing::new(String::new()), Some(e)),
         },
     };
+    if auth_err.is_none() && s.store.session_needs_vault_unlock(&sess) {
+        auth_err = Some("Jump host uses Credential Vault. Unlock the Vault before connecting.".to_string());
+    }
     if let Some(err) = auth_err {
         app.set_status_text(err.as_str().into());
         if s.store.session_needs_vault_unlock(&sess) {
@@ -5723,6 +5805,7 @@ fn open_session_in_new_tab(
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
                 reconnect_blocked: false,
+                tunnels: Vec::new(),
                 sftp,
             }),
         });
@@ -5766,6 +5849,7 @@ fn open_session_in_new_tab(
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
                 reconnect_blocked: false,
+                tunnels: Vec::new(),
                 sftp,
             }),
         });
@@ -5860,6 +5944,12 @@ fn open_session_in_new_tab(
             Arc::clone(&engine),
             ev_tx,
         );
+        let ssh_tunnels: Vec<LiveTunnelState> = sess
+            .port_forwards
+            .iter()
+            .cloned()
+            .map(LiveTunnelState::from_rule)
+            .collect();
         let sftp = SftpTabState::new(&sess, &username);
         s.tabs.push(TabRuntime {
             tab_id,
@@ -5881,6 +5971,7 @@ fn open_session_in_new_tab(
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
                 reconnect_blocked: false,
+                tunnels: ssh_tunnels,
                 sftp,
             }),
         });
@@ -6033,6 +6124,23 @@ fn build_ssh_connect_config(
     cols: usize,
     rows: usize,
 ) -> SshConnectConfig {
+    let mut visited = HashSet::new();
+    if !sess.id.is_empty() {
+        visited.insert(sess.id.clone());
+    }
+    build_ssh_connect_config_inner(store, sess, pw, log_file, cols, rows, 0, &mut visited)
+}
+
+fn build_ssh_connect_config_inner(
+    store: &AppDataStore,
+    sess: &Session,
+    pw: &Zeroizing<String>,
+    log_file: Option<PathBuf>,
+    cols: usize,
+    rows: usize,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> SshConnectConfig {
     let username = store.resolve_username(sess);
     let auth = build_ssh_auth(store, sess, pw.clone());
     let keep_alive_secs = if sess.keep_alive > 0 {
@@ -6041,6 +6149,65 @@ fn build_ssh_connect_config(
         0
     };
     let elevate_password = resolve_elevate_password(store, sess, pw);
+
+    let jump_host = if depth < 3 {
+        let jid = sess.jump_session_id.trim();
+        let manual = sess.jump_host.trim();
+        if !jid.is_empty() {
+            store
+                .find_session(jid)
+                .filter(|js| js.conn_type.eq_ignore_ascii_case("ssh") && visited.insert(js.id.clone()))
+                .map(|jump_sess| {
+                    let jump_pw = store.resolve_password(jump_sess).unwrap_or_default();
+                    Box::new(build_ssh_connect_config_inner(
+                        store,
+                        jump_sess,
+                        &jump_pw,
+                        None,
+                        cols,
+                        rows,
+                        depth + 1,
+                        visited,
+                    ))
+                })
+        } else if !manual.is_empty() {
+            parse_jump_spec(manual).ok().map(|(j_user, j_host, j_port)| {
+                let jump_user = j_user.unwrap_or_else(|| username.clone());
+                let jump_auth = build_ssh_auth(store, sess, pw.clone());
+                Box::new(SshConnectConfig {
+                    host: j_host,
+                    port: j_port,
+                    username: jump_user,
+                    auth: jump_auth,
+                    known_hosts_path: Some(store.known_hosts_path()),
+                    accept_new_host_key: false,
+                    interactive_host_key: true,
+                    log_file: None,
+                    log_timestamps: false,
+                    keep_alive_secs,
+                    compression: false,
+                    agent_forward: false,
+                    cols: cols.max(2) as u32,
+                    rows: rows.max(1) as u32,
+                    terminal_type: sess.terminal_type.clone(),
+                    legacy_algos: sess.legacy_algos,
+                    ssh_options: String::new(),
+                    post_login_cmd: String::new(),
+                    post_login_delay_ms: 0,
+                    auto_sudo: false,
+                    elevate_method: String::new(),
+                    sudo_cmd: String::new(),
+                    elevate_password: None,
+                    jump_host: None,
+                    port_forwards: Vec::new(),
+                })
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     SshConnectConfig {
         host: sess.host.clone(),
@@ -6066,6 +6233,12 @@ fn build_ssh_connect_config(
         elevate_method: sess.elevate_method.clone(),
         sudo_cmd: sess.sudo_cmd.clone(),
         elevate_password,
+        jump_host,
+        port_forwards: if depth == 0 {
+            sess.port_forwards.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -6122,6 +6295,12 @@ fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
             ssh.events = Some(TerminalEventRx::Telnet(ev_rx));
             ssh.saved_password = pw;
         } else if let Some(cfg) = ssh_cfg {
+            for t in &mut ssh.tunnels {
+                t.active = false;
+                t.bound_port = 0;
+                t.active_conns = 0;
+                t.error.clear();
+            }
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             let new_h = SshSessionHandle::start(
                 s.rt.handle(),
@@ -7844,6 +8023,398 @@ fn refresh_folder_options(app: &AppWindow, s: &AppState) {
     app.set_se_folder_options(ModelRc::new(VecModel::from(folders)));
 }
 
+fn refresh_se_jump_host_options(app: &AppWindow, s: &AppState, exclude_id: &str) {
+    let mut opts: Vec<JumpHostOption> = s
+        .store
+        .sessions
+        .iter()
+        .filter(|item| item.conn_type.eq_ignore_ascii_case("ssh") && item.id != exclude_id)
+        .map(|item| {
+            let user = s.store.resolve_username(item);
+            let port = if item.port > 0 { item.port } else { 22 };
+            let subtitle = if user.is_empty() {
+                format!("{}:{port}", item.host)
+            } else {
+                format!("{user}@{}:{port}", item.host)
+            };
+            JumpHostOption {
+                id: item.id.as_str().into(),
+                label: if item.name.trim().is_empty() {
+                    item.host.as_str().into()
+                } else {
+                    item.name.as_str().into()
+                },
+                subtitle: subtitle.into(),
+            }
+        })
+        .collect();
+    opts.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    app.set_se_jump_host_options(ModelRc::new(VecModel::from(opts)));
+}
+
+fn refresh_se_tunnels_model(app: &AppWindow, rules: &[PortForwardRule]) {
+    let rows: Vec<TunnelRuleRow> = rules
+        .iter()
+        .map(|r| LiveTunnelState::from_rule(r.clone()).to_ui_row())
+        .collect();
+    app.set_se_tunnels(ModelRc::new(VecModel::from(rows)));
+}
+
+fn resolve_active_cred_label(store: &AppDataStore, cred_id: &str) -> String {
+    let id = cred_id.trim();
+    if id.is_empty() {
+        return String::new();
+    }
+    if store.vault.unlocked() {
+        if let Some(c) = store.vault.get(id) {
+            let sub = if c.username.trim().is_empty() {
+                c.auth_type.as_str()
+            } else {
+                c.username.trim()
+            };
+            return format!("{} ({})", c.name, sub);
+        }
+    }
+    format!("Vault credential ({id})")
+}
+
+fn open_edit_session_editor_internal(
+    app: &AppWindow,
+    s: &mut AppState,
+    sid: &str,
+    initial_tab: i32,
+) {
+    let Some(sess) = s.store.find_session(sid).cloned() else {
+        return;
+    };
+    s.editing_session_id = sess.id.clone();
+    s.se_tunnels = sess.port_forwards.clone();
+    app.set_se_is_new(false);
+    app.set_se_id(sess.id.as_str().into());
+    app.set_se_active_tab(initial_tab);
+    app.set_se_name(sess.name.as_str().into());
+    app.set_se_color(
+        if sess.color.is_empty() {
+            "#2f81f7"
+        } else {
+            sess.color.as_str()
+        }
+        .into(),
+    );
+    app.set_se_proto(sess.conn_type.as_str().into());
+    app.set_se_folder(sess.folder.as_str().into());
+    app.set_se_folder_picker_open(false);
+    refresh_folder_options(app, s);
+    refresh_se_jump_host_options(app, s, &sess.id);
+    refresh_se_tunnels_model(app, &s.se_tunnels);
+    app.set_se_host(sess.host.as_str().into());
+    app.set_se_port(sess.port.to_string().into());
+    app.set_se_user(sess.username.as_str().into());
+    app.set_se_auth_type(if sess.auth_type == "key" { "key" } else { "password" }.into());
+    app.set_se_cred_id(sess.credential_id.as_str().into());
+    app.set_se_active_cred_label(resolve_active_cred_label(&s.store, &sess.credential_id).into());
+    app.set_se_key_file(sess.key_file.as_str().into());
+    app.set_se_password("".into());
+    app.set_se_no_auto_log(sess.no_auto_log);
+    app.set_se_keep_alive(sess.keep_alive > 0);
+    app.set_se_keep_alive_sec(sess.keep_alive.to_string().into());
+    app.set_se_terminal_type(
+        if sess.terminal_type.is_empty() {
+            "xterm-256color"
+        } else {
+            sess.terminal_type.as_str()
+        }
+        .into(),
+    );
+    app.set_se_compression(sess.compression);
+    app.set_se_agent_forward(sess.agent_forward);
+    app.set_se_legacy_algos(sess.legacy_algos);
+    app.set_se_ssh_options(sess.ssh_options.as_str().into());
+    app.set_se_post_login_cmd(sess.post_login_cmd.as_str().into());
+    app.set_se_post_login_delay(sess.post_login_delay.to_string().into());
+    app.set_se_elevate_method(
+        match sess.elevate_method.trim() {
+            "su" => "su",
+            "enable" => "enable",
+            _ => "sudo",
+        }
+        .into(),
+    );
+    app.set_se_auto_sudo(sess.auto_sudo);
+    let default_cmd = match sess.elevate_method.trim() {
+        "su" => "su -",
+        "enable" => "enable",
+        _ => "sudo -i",
+    };
+    app.set_se_sudo_cmd(
+        if sess.sudo_cmd.is_empty() {
+            default_cmd
+        } else {
+            sess.sudo_cmd.as_str()
+        }
+        .into(),
+    );
+    app.set_se_sudo_use_saved_pw(sess.sudo_use_saved_pw);
+    app.set_se_sftp_sudo(sess.sftp_sudo);
+    app.set_se_auto_reconnect(sess.auto_reconnect);
+    app.set_se_reconnect_delay(sess.reconnect_delay.to_string().into());
+    app.set_se_reconnect_max(sess.reconnect_max.to_string().into());
+    app.set_se_rdp_resolution(sess.rdp_resolution.as_str().into());
+    app.set_se_rdp_scale(sess.rdp_scale.as_str().into());
+    app.set_se_rdp_keyboard(sess.rdp_keyboard.as_str().into());
+    app.set_se_rdp_clipboard(sess.rdp_clipboard);
+    app.set_se_rdp_drives(sess.rdp_drives);
+    app.set_se_vnc_scaling(sess.vnc_scaling.as_str().into());
+    app.set_se_vnc_view_only(sess.vnc_view_only);
+    app.set_se_vnc_clipboard(sess.vnc_clipboard);
+    app.set_se_serial_port(sess.serial_port.as_str().into());
+    app.set_se_baud(sess.baud.to_string().into());
+    app.set_se_data_bits(sess.data_bits.to_string().into());
+    app.set_se_parity(sess.parity.as_str().into());
+    app.set_se_stop_bits(format!("{}", sess.stop_bits).into());
+    app.set_se_flow_control(sess.flow_control.as_str().into());
+    app.set_se_jump_session_id(sess.jump_session_id.as_str().into());
+    app.set_se_jump_host(sess.jump_host.as_str().into());
+    app.set_se_new_tun_kind("local".into());
+    app.set_se_new_tun_name("".into());
+    app.set_se_new_tun_bind_host("127.0.0.1".into());
+    app.set_se_new_tun_bind_port("".into());
+    app.set_se_new_tun_target_host("127.0.0.1".into());
+    app.set_se_new_tun_target_port("".into());
+    app.set_se_new_tun_auto_start(true);
+    app.set_se_tun_error_msg("".into());
+    app.set_se_notes(sess.ssh_notes.as_str().into());
+    app.set_se_error_msg("".into());
+    if sess.conn_type.eq_ignore_ascii_case("serial") {
+        refresh_serial_port_options(app);
+    } else {
+        app.set_se_serial_ports(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    }
+    app.set_show_session_editor(true);
+}
+
+fn save_session_editor_internal(app: &AppWindow, s: &mut AppState, connect_after: bool) {
+    let proto = app.get_se_proto().trim().to_ascii_lowercase();
+    let canonical_proto = match proto.as_str() {
+        "rdp" | "telnet" | "serial" | "vnc" => proto.as_str(),
+        _ => "ssh",
+    };
+    let mut sess = if !app.get_se_is_new() && !s.editing_session_id.is_empty() {
+        s.store
+            .find_session(&s.editing_session_id)
+            .cloned()
+            .unwrap_or_else(|| AppDataStore::blank_session(canonical_proto))
+    } else {
+        AppDataStore::blank_session(canonical_proto)
+    };
+
+    sess.conn_type = canonical_proto.to_string();
+    sess.name = app.get_se_name().trim().to_string();
+    let color = app.get_se_color().trim().to_string();
+    if !color.is_empty() {
+        sess.color = color;
+    }
+    sess.folder = app.get_se_folder().trim().to_string();
+    sess.host = app.get_se_host().trim().to_string();
+    let default_port = match canonical_proto {
+        "telnet" => 23,
+        "rdp" => 3389,
+        "vnc" => 5900,
+        _ => 22,
+    };
+    sess.port = app.get_se_port().trim().parse().unwrap_or(default_port);
+    sess.username = app.get_se_user().trim().to_string();
+    sess.auth_type = if app.get_se_auth_type().trim() == "key" {
+        "key".to_string()
+    } else {
+        "password".to_string()
+    };
+    sess.credential_id = app.get_se_cred_id().trim().to_string();
+    sess.key_file = app.get_se_key_file().trim().to_string();
+    sess.no_auto_log = app.get_se_no_auto_log();
+    sess.keep_alive = app
+        .get_se_keep_alive_sec()
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(if app.get_se_keep_alive() { 30 } else { 0 });
+    sess.terminal_type = {
+        let tt = app.get_se_terminal_type().trim().to_string();
+        if tt.is_empty() {
+            "xterm-256color".to_string()
+        } else {
+            tt
+        }
+    };
+    sess.compression = app.get_se_compression();
+    sess.agent_forward = app.get_se_agent_forward();
+    sess.legacy_algos = app.get_se_legacy_algos();
+    sess.ssh_options = app.get_se_ssh_options().to_string();
+    sess.post_login_cmd = app.get_se_post_login_cmd().trim().to_string();
+    sess.post_login_delay = app.get_se_post_login_delay().trim().parse().unwrap_or(800);
+    sess.elevate_method = match app.get_se_elevate_method().trim() {
+        "su" => "su".to_string(),
+        "enable" => "enable".to_string(),
+        _ => "sudo".to_string(),
+    };
+    sess.auto_sudo = app.get_se_auto_sudo();
+    sess.sudo_cmd = app.get_se_sudo_cmd().trim().to_string();
+    sess.sudo_use_saved_pw = app.get_se_sudo_use_saved_pw();
+    sess.sftp_sudo = app.get_se_sftp_sudo();
+    sess.auto_reconnect = app.get_se_auto_reconnect();
+    sess.reconnect_delay = app.get_se_reconnect_delay().trim().parse().unwrap_or(5);
+    sess.reconnect_max = app.get_se_reconnect_max().trim().parse().unwrap_or(5);
+
+    if canonical_proto == "ssh" {
+        sess.jump_session_id = app.get_se_jump_session_id().trim().to_string();
+        sess.jump_host = app.get_se_jump_host().trim().to_string();
+        sess.port_forwards = s.se_tunnels.clone();
+    } else {
+        sess.jump_session_id.clear();
+        sess.jump_host.clear();
+        sess.port_forwards.clear();
+    }
+
+    sess.rdp_resolution = app.get_se_rdp_resolution().trim().to_string();
+    sess.rdp_scale = app.get_se_rdp_scale().trim().to_string();
+    sess.rdp_keyboard = app.get_se_rdp_keyboard().trim().to_string();
+    sess.rdp_clipboard = app.get_se_rdp_clipboard();
+    sess.rdp_drives = app.get_se_rdp_drives();
+
+    sess.vnc_scaling = app.get_se_vnc_scaling().trim().to_string();
+    sess.vnc_view_only = app.get_se_vnc_view_only();
+    sess.vnc_clipboard = app.get_se_vnc_clipboard();
+
+    sess.serial_port = app.get_se_serial_port().trim().to_string();
+    sess.baud = app.get_se_baud().trim().parse().unwrap_or(9600);
+    sess.data_bits = app.get_se_data_bits().trim().parse().unwrap_or(8);
+    sess.parity = app.get_se_parity().trim().to_string();
+    sess.stop_bits = app.get_se_stop_bits().trim().parse().unwrap_or(1.0);
+    sess.flow_control = app.get_se_flow_control().trim().to_string();
+
+    sess.ssh_notes = app.get_se_notes().to_string();
+
+    let pw = Zeroizing::new(app.get_se_password().to_string());
+    let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+    match s.store.upsert_session(sess, pw_opt) {
+        Ok(saved) => {
+            app.set_se_error_msg("".into());
+            app.set_se_password("".into());
+            app.set_show_session_editor(false);
+            for tab in &mut s.tabs {
+                if tab.session.id == saved.id {
+                    tab.session = saved.clone();
+                    if let TabBackend::Ssh(ssh) = &mut tab.backend {
+                        let prev = std::mem::take(&mut ssh.tunnels);
+                        ssh.tunnels = saved
+                            .port_forwards
+                            .iter()
+                            .cloned()
+                            .map(|rule| {
+                                if let Some(old) = prev.iter().find(|t| t.rule.id == rule.id) {
+                                    LiveTunnelState {
+                                        rule,
+                                        active: old.active,
+                                        bound_port: old.bound_port,
+                                        active_conns: old.active_conns,
+                                        error: old.error.clone(),
+                                    }
+                                } else {
+                                    LiveTunnelState::from_rule(rule)
+                                }
+                            })
+                            .collect();
+                    }
+                }
+            }
+            refresh_sidebar_model(app, s);
+            refresh_tabs_model(app, s);
+            sync_active_tab_props(app, s);
+            if saved.conn_type.eq_ignore_ascii_case("rdp")
+                && !saved.host.trim().is_empty()
+                && is_rdp_dot_username(&s.store.resolve_username(&saved))
+            {
+                spawn_rdp_server_name_prefetch(
+                    s.rt.handle(),
+                    s.rdp_prefetch_tx.clone(),
+                    vec![saved.host.trim().to_string()],
+                );
+            }
+            let msg = format!("Profile '{}' saved.", saved.name);
+            app.set_status_text(msg.as_str().into());
+            push_toast(app, s, "ok", msg);
+            if connect_after {
+                let override_pw = if pw.is_empty() { None } else { Some(pw) };
+                open_session_in_new_tab(app, s, saved, override_pw);
+            }
+        }
+        Err(e) => {
+            app.set_se_error_msg(e.as_str().into());
+            app.set_status_text(e.into());
+        }
+    }
+}
+
+fn apply_tunnel_status_update(tunnels: &mut Vec<LiveTunnelState>, upd: &TunnelStatusUpdate) {
+    if let Some(existing) = tunnels.iter_mut().find(|t| t.rule.id == upd.id) {
+        existing.active = upd.active;
+        existing.bound_port = upd.bound_port;
+        existing.active_conns = upd.active_conns;
+        existing.error = upd.error.clone().unwrap_or_default();
+    } else {
+        tunnels.push(LiveTunnelState {
+            rule: PortForwardRule {
+                id: upd.id.clone(),
+                name: upd.id.clone(),
+                kind: PortForwardKind::Local,
+                bind_host: "127.0.0.1".to_string(),
+                bind_port: upd.bound_port,
+                target_host: String::new(),
+                target_port: 0,
+                auto_start: false,
+            },
+            active: upd.active,
+            bound_port: upd.bound_port,
+            active_conns: upd.active_conns,
+            error: upd.error.clone().unwrap_or_default(),
+        });
+    }
+}
+
+fn format_jump_label(store: &AppDataStore, sess: &Session) -> String {
+    if !sess.conn_type.eq_ignore_ascii_case("ssh") {
+        return String::new();
+    }
+    let jid = sess.jump_session_id.trim();
+    if !jid.is_empty() {
+        return store
+            .find_session(jid)
+            .map(|js| {
+                if js.name.trim().is_empty() {
+                    format!("{}:{}", js.host, js.port)
+                } else {
+                    js.name.clone()
+                }
+            })
+            .unwrap_or_else(|| jid.to_string());
+    }
+    let manual = sess.jump_host.trim();
+    if !manual.is_empty() {
+        return manual.to_string();
+    }
+    String::new()
+}
+
+fn sync_active_tab_tunnels(app: &AppWindow, s: &AppState) {
+    let rows: Vec<TunnelRuleRow> = match s.active_tab_idx.and_then(|i| s.tabs.get(i)) {
+        Some(TabRuntime {
+            backend: TabBackend::Ssh(ssh),
+            ..
+        }) => ssh.tunnels.iter().map(LiveTunnelState::to_ui_row).collect(),
+        _ => Vec::new(),
+    };
+    app.set_active_tab_tunnels(ModelRc::new(VecModel::from(rows)));
+}
+
 fn refresh_vault_ui(app: &AppWindow, s: &AppState) {
     app.set_vault_exists(s.store.vault_exists);
     app.set_vault_damaged(s.store.vault_damaged);
@@ -7920,6 +8491,8 @@ fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
         app.set_active_tab_security_info("-".into());
         app.set_active_tab_log_path("-".into());
         app.set_active_tab_notes("".into());
+        app.set_active_tab_jump_label("".into());
+        app.set_active_tab_tunnels(ModelRc::new(VecModel::from(Vec::<TunnelRuleRow>::new())));
         app.set_active_tab_recording(false);
         return;
     };
@@ -7991,7 +8564,9 @@ fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
     app.set_active_tab_detail_msg(detail_msg.into());
     app.set_active_tab_security_info(tab.security_info.as_str().into());
     app.set_active_tab_notes(tab.session.ssh_notes.as_str().into());
+    app.set_active_tab_jump_label(format_jump_label(&s.store, &tab.session).into());
     app.set_active_tab_recording(tab.is_recording());
+    sync_active_tab_tunnels(app, s);
     let log_str = match &tab.backend {
         TabBackend::Ssh(ssh) => ssh
             .log_path
@@ -11628,6 +12203,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
                 reconnect_blocked: false,
+                tunnels: Vec::new(),
                 sftp,
             }),
         });
@@ -12026,6 +12602,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     reconnect_attempts: 0,
                     next_reconnect_at: None,
                     reconnect_blocked: i == 2,
+                    tunnels: Vec::new(),
                     sftp,
                 }),
             });
@@ -12140,6 +12717,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         reconnect_attempts: 0,
                         next_reconnect_at: None,
                         reconnect_blocked: false,
+                        tunnels: Vec::new(),
                         sftp,
                     }),
                 });
@@ -12240,6 +12818,7 @@ mod ui_tests {
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
                 reconnect_blocked: false,
+                tunnels: Vec::new(),
                 sftp,
             }),
         }];
@@ -12383,6 +12962,7 @@ mod ui_tests {
                     reconnect_attempts: 0,
                     next_reconnect_at: None,
                     reconnect_blocked: false,
+                    tunnels: Vec::new(),
                     sftp,
                 }),
             }
@@ -12596,5 +13176,76 @@ mod ui_tests {
         assert_eq!(norm_crlf, "a=1\nb=2");
         assert_eq!(super::restore_editor_line_endings(&norm_crlf, crlf_true), "a=1\r\nb=2");
         assert_eq!(super::format_editor_meta(&norm_crlf, crlf_true), "UTF-8 · CRLF · 2 line(s) · 8 B");
+    }
+
+    #[test]
+    fn build_ssh_connect_config_resolves_jump_chain_manual_jump_and_cycle_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = AppDataStore::load(dir.path()).unwrap();
+
+        let mut bastion = AppDataStore::blank_session("ssh");
+        bastion.id = "bastion-hop".to_string();
+        bastion.name = "Bastion".to_string();
+        bastion.host = "10.0.0.10".to_string();
+        bastion.port = 2222;
+        bastion.username = "jumpuser".to_string();
+
+        let mut target = AppDataStore::blank_session("ssh");
+        target.id = "target-host".to_string();
+        target.name = "Target".to_string();
+        target.host = "10.1.0.20".to_string();
+        target.port = 22;
+        target.username = "appuser".to_string();
+        target.jump_session_id = "bastion-hop".to_string();
+        target.port_forwards = vec![remox_core::PortForwardRule {
+            id: "tun-db".to_string(),
+            name: "Postgres".to_string(),
+            kind: remox_core::PortForwardKind::Local,
+            bind_host: "127.0.0.1".to_string(),
+            bind_port: 15432,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 5432,
+            auto_start: true,
+        }];
+
+        // Siklus A -> B -> A tidak boleh menyebabkan rekursi tak hingga.
+        let mut cyc_a = AppDataStore::blank_session("ssh");
+        cyc_a.id = "cyc-a".to_string();
+        cyc_a.host = "10.0.1.1".to_string();
+        cyc_a.jump_session_id = "cyc-b".to_string();
+        let mut cyc_b = AppDataStore::blank_session("ssh");
+        cyc_b.id = "cyc-b".to_string();
+        cyc_b.host = "10.0.1.2".to_string();
+        cyc_b.jump_session_id = "cyc-a".to_string();
+
+        store.sessions = vec![bastion.clone(), target.clone(), cyc_a.clone(), cyc_b];
+
+        let pw = Zeroizing::new(String::new());
+        let cfg = super::build_ssh_connect_config(&store, &target, &pw, None, 80, 24);
+        assert_eq!(cfg.host, "10.1.0.20");
+        assert_eq!(cfg.port_forwards.len(), 1);
+        let j1 = cfg.jump_host.expect("saved bastion hop resolved");
+        assert_eq!(j1.host, "10.0.0.10");
+        assert_eq!(j1.port, 2222);
+        assert_eq!(j1.username, "jumpuser");
+        assert!(j1.port_forwards.is_empty());
+
+        // Manual jump_host fallback saat jump_session_id kosong.
+        let mut manual_target = AppDataStore::blank_session("ssh");
+        manual_target.id = "manual-target".to_string();
+        manual_target.host = "10.2.0.5".to_string();
+        manual_target.username = "fallback".to_string();
+        manual_target.jump_host = "ops@edge.example.com:2200".to_string();
+        let mcfg = super::build_ssh_connect_config(&store, &manual_target, &pw, None, 80, 24);
+        let mj = mcfg.jump_host.expect("manual jump spec parsed");
+        assert_eq!(mj.host, "edge.example.com");
+        assert_eq!(mj.port, 2200);
+        assert_eq!(mj.username, "ops");
+
+        // Uji pelindung siklus A -> B -> A berhenti bersih di hop B.
+        let ccfg = super::build_ssh_connect_config(&store, &cyc_a, &pw, None, 80, 24);
+        let hop_b = ccfg.jump_host.expect("cyc-a resolves hop cyc-b");
+        assert_eq!(hop_b.host, "10.0.1.2");
+        assert!(hop_b.jump_host.is_none(), "cycle back to cyc-a must be stopped");
     }
 }

@@ -6,9 +6,15 @@ use crate::sftp::{
     SftpSessionHandle,
 };
 use crate::terminal::TerminalEngine;
+use crate::tunnel::{
+    spawn_dynamic_socks5, spawn_local_forward, ConnCounterGuard, RemoteForwardTarget,
+    TunnelStatusUpdate,
+};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use remox_core::{parse_ssh_options, SshOptionCategory, SshOptionOp};
+use remox_core::{
+    parse_ssh_options, PortForwardKind, PortForwardRule, SshOptionCategory, SshOptionOp,
+};
 use remox_storage::{load_known_hosts, pin_known_host_atomic, KnownHostRecord};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{
@@ -17,7 +23,9 @@ use russh::keys::{
 use russh::{cipher, kex, mac, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, Preferred};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -85,6 +93,8 @@ pub struct SshConnectConfig {
     pub elevate_method: String,
     pub sudo_cmd: String,
     pub elevate_password: Option<Zeroizing<String>>,
+    pub jump_host: Option<Box<SshConnectConfig>>,
+    pub port_forwards: Vec<PortForwardRule>,
     #[cfg(test)]
     pub test_agent_addr: Option<std::net::SocketAddr>,
 }
@@ -115,6 +125,8 @@ impl Default for SshConnectConfig {
             elevate_method: "sudo".to_string(),
             sudo_cmd: "sudo -i".to_string(),
             elevate_password: None,
+            jump_host: None,
+            port_forwards: Vec::new(),
             #[cfg(test)]
             test_agent_addr: None,
         }
@@ -153,6 +165,7 @@ pub enum SshEvent {
         responder: Arc<Mutex<Option<oneshot::Sender<Option<Vec<String>>>>>>,
     },
     FatalAuthOrHostKey(String),
+    TunnelStatus(TunnelStatusUpdate),
     Error(String),
 }
 
@@ -161,6 +174,8 @@ pub enum SshCommand {
     SendBytes(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     SetLogging(Option<(PathBuf, bool)>),
+    StartTunnel(PortForwardRule),
+    StopTunnel(String),
     OpenSftp {
         mode: SftpAccessMode,
         saved_password: Option<Zeroizing<String>>,
@@ -254,6 +269,14 @@ impl SshSessionHandle {
         rx
     }
 
+    pub fn start_tunnel(&self, rule: PortForwardRule) {
+        let _ = self.cmd_tx.send(SshCommand::StartTunnel(rule));
+    }
+
+    pub fn stop_tunnel(&self, id: &str) {
+        let _ = self.cmd_tx.send(SshCommand::StopTunnel(id.to_string()));
+    }
+
     /// Putus sesi secara non-blocking (`< 1 ms`), membatalkan handshake/socket yang macet.
     pub fn close(&self) {
         let _ = self.cmd_tx.send(SshCommand::Close);
@@ -311,13 +334,14 @@ fn format_sha256_fingerprint(key_b64: &str) -> String {
     }
 }
 
-struct SpikeClientHandler {
+pub(crate) struct SpikeClientHandler {
     host: String,
     port: u16,
     known_hosts_path: Option<PathBuf>,
     accept_new_host_key: bool,
     interactive_host_key: bool,
     agent_forward: bool,
+    remote_forwards: Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
     #[cfg(test)]
     test_agent_addr: Option<std::net::SocketAddr>,
     event_tx: mpsc::UnboundedSender<SshEvent>,
@@ -399,6 +423,63 @@ impl client::Handler for SpikeClientHandler {
                 test_addr,
             )
             .await;
+        });
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let found = self
+            .remote_forwards
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&(connected_address.to_string(), connected_port))
+                    .cloned()
+                    .or_else(|| {
+                        map.iter()
+                            .find(|((_, p), _)| *p == connected_port)
+                            .map(|(_, v)| v.clone())
+                    })
+            });
+        let Some(target) = found else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let _guard = ConnCounterGuard::new(
+                target.id,
+                target.bound_port,
+                target.active_conns,
+                target.event_tx,
+            );
+            let mut tcp = match tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::TcpStream::connect((target.target_host.as_str(), target.target_port)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => return,
+            };
+            let _ = tcp.set_nodelay(true);
+            let mut chan_stream = channel.into_stream();
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut tcp) => {}
+            }
         });
         Ok(())
     }
@@ -1136,13 +1217,162 @@ impl PostLoginRunner {
     }
 }
 
-async fn run_ssh_session(
-    config: SshConnectConfig,
-    terminal: Arc<TerminalEngine>,
-    mut cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
+enum ActiveTunnelEntry {
+    LocalOrDynamic(CancellationToken),
+    Remote {
+        bind_host: String,
+        bound_port: u32,
+    },
+}
+
+fn normalized_remote_bind_host(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+async fn stop_active_tunnel_entry(
+    id: &str,
+    entry: ActiveTunnelEntry,
+    handle: &client::Handle<SpikeClientHandler>,
+    remote_forwards: &Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
     event_tx: &mpsc::UnboundedSender<SshEvent>,
-    cancel: CancellationToken,
-) -> Result<(), String> {
+) {
+    match entry {
+        ActiveTunnelEntry::LocalOrDynamic(tok) => {
+            tok.cancel();
+        }
+        ActiveTunnelEntry::Remote {
+            bind_host,
+            bound_port,
+        } => {
+            if let Ok(mut map) = remote_forwards.lock() {
+                map.retain(|_, v| v.id != id);
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                handle.cancel_tcpip_forward(bind_host, bound_port),
+            )
+            .await;
+            let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                id: id.to_string(),
+                active: false,
+                bound_port: 0,
+                active_conns: 0,
+                error: None,
+            }));
+        }
+    }
+}
+
+async fn start_tunnel_rule(
+    rule: PortForwardRule,
+    handle: &Arc<client::Handle<SpikeClientHandler>>,
+    remote_forwards: &Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
+    active_tunnels: &mut HashMap<String, ActiveTunnelEntry>,
+    event_tx: &mpsc::UnboundedSender<SshEvent>,
+    session_cancel: &CancellationToken,
+) {
+    if let Some(prev) = active_tunnels.remove(&rule.id) {
+        stop_active_tunnel_entry(&rule.id, prev, handle, remote_forwards, event_tx).await;
+    }
+    match rule.kind {
+        PortForwardKind::Local => {
+            let tok = session_cancel.child_token();
+            spawn_local_forward(rule.clone(), Arc::clone(handle), event_tx.clone(), tok.clone());
+            active_tunnels.insert(rule.id, ActiveTunnelEntry::LocalOrDynamic(tok));
+        }
+        PortForwardKind::Dynamic => {
+            let tok = session_cancel.child_token();
+            spawn_dynamic_socks5(rule.clone(), Arc::clone(handle), event_tx.clone(), tok.clone());
+            active_tunnels.insert(rule.id, ActiveTunnelEntry::LocalOrDynamic(tok));
+        }
+        PortForwardKind::Remote => {
+            let bind_host = normalized_remote_bind_host(&rule.bind_host);
+            let res = tokio::time::timeout(
+                Duration::from_secs(10),
+                handle.tcpip_forward(bind_host.clone(), rule.bind_port as u32),
+            )
+            .await;
+            match res {
+                Ok(Ok(assigned)) => {
+                    let bound_port = if assigned > 0 {
+                        assigned as u16
+                    } else {
+                        rule.bind_port
+                    };
+                    let key = (bind_host.clone(), bound_port as u32);
+                    if let Ok(mut map) = remote_forwards.lock() {
+                        map.insert(
+                            key,
+                            RemoteForwardTarget {
+                                id: rule.id.clone(),
+                                target_host: rule.target_host.trim().to_string(),
+                                target_port: rule.target_port,
+                                bound_port,
+                                active_conns: Arc::new(AtomicU32::new(0)),
+                                event_tx: event_tx.clone(),
+                            },
+                        );
+                    }
+                    active_tunnels.insert(
+                        rule.id.clone(),
+                        ActiveTunnelEntry::Remote {
+                            bind_host,
+                            bound_port: bound_port as u32,
+                        },
+                    );
+                    let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                        id: rule.id,
+                        active: true,
+                        bound_port,
+                        active_conns: 0,
+                        error: None,
+                    }));
+                }
+                Ok(Err(e)) => {
+                    let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                        id: rule.id,
+                        active: false,
+                        bound_port: 0,
+                        active_conns: 0,
+                        error: Some(format!(
+                            "Remote forward {}:{}: {e}",
+                            bind_host, rule.bind_port
+                        )),
+                    }));
+                }
+                Err(_) => {
+                    let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                        id: rule.id,
+                        active: false,
+                        bound_port: 0,
+                        active_conns: 0,
+                        error: Some(format!(
+                            "Remote forward {}:{} timed out.",
+                            bind_host, rule.bind_port
+                        )),
+                    }));
+                }
+            }
+        }
+    }
+}
+
+async fn connect_and_authenticate_ssh<S>(
+    config: &SshConnectConfig,
+    stream: S,
+    terminal: &Arc<TerminalEngine>,
+    event_tx: &mpsc::UnboundedSender<SshEvent>,
+    cancel: &CancellationToken,
+    remote_forwards: Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
+) -> Result<Option<client::Handle<SpikeClientHandler>>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let keepalive = if config.keep_alive_secs == 0 {
         None
     } else {
@@ -1167,44 +1397,35 @@ async fn run_ssh_session(
         accept_new_host_key: config.accept_new_host_key,
         interactive_host_key: config.interactive_host_key,
         agent_forward: config.agent_forward,
+        remote_forwards,
         #[cfg(test)]
         test_agent_addr: config.test_agent_addr,
         event_tx: event_tx.clone(),
         cancel: cancel.clone(),
     };
 
-    let addr = (config.host.as_str(), config.port);
-    let tcp = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        res = tokio::net::TcpStream::connect(addr) => {
-            res.map_err(|e| format!("SSH connection failed: {e}"))?
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-    let _ = remox_core::enable_tcp_keepalive(&tcp);
-
     let mut handle = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        res = client::connect_stream(client_cfg, tcp, handler) => {
+        _ = cancel.cancelled() => return Ok(None),
+        res = client::connect_stream(client_cfg, stream, handler) => {
             res.map_err(|e| format!("SSH connection failed: {e}"))?
         }
     };
 
-    let mut auth_ok = match &config.auth {
+    let auth_ok = match &config.auth {
         SshAuth::KeyboardInteractive => {
             run_keyboard_interactive_loop(
                 &mut handle,
                 config.username.as_str(),
-                &terminal,
+                terminal,
                 event_tx,
-                &cancel,
+                cancel,
                 None,
             )
             .await?
         }
         SshAuth::Password(pw) => {
             let res: AuthResult = tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
+                _ = cancel.cancelled() => return Ok(None),
                 out = handle.authenticate_password(config.username.as_str(), pw.as_str()) => {
                     out.map_err(|e| format!("password auth failed: {e}"))?
                 }
@@ -1222,9 +1443,9 @@ async fn run_ssh_session(
                         run_keyboard_interactive_loop(
                             &mut handle,
                             config.username.as_str(),
-                            &terminal,
+                            terminal,
                             event_tx,
-                            &cancel,
+                            cancel,
                             auto_pw,
                         )
                         .await?
@@ -1244,7 +1465,7 @@ async fn run_ssh_session(
                 .map_err(|e| format!("RSA hash negotiation failed: {e}"))?
                 .flatten();
             let res: AuthResult = tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
+                _ = cancel.cancelled() => return Ok(None),
                 out = handle.authenticate_publickey(
                     config.username.as_str(),
                     PrivateKeyWithHashAlg::new(Arc::new(key_pair), rsa_hash),
@@ -1262,9 +1483,9 @@ async fn run_ssh_session(
                         run_keyboard_interactive_loop(
                             &mut handle,
                             config.username.as_str(),
-                            &terminal,
+                            terminal,
                             event_tx,
-                            &cancel,
+                            cancel,
                             None,
                         )
                         .await?
@@ -1279,12 +1500,181 @@ async fn run_ssh_session(
     if !auth_ok {
         return Err("SSH authentication rejected by server".to_string());
     }
-    let _ = &mut auth_ok;
+    Ok(Some(handle))
+}
+
+fn disconnect_ssh_handles_non_blocking(
+    primary: Option<Arc<client::Handle<SpikeClientHandler>>>,
+    jump_handles: Vec<Arc<client::Handle<SpikeClientHandler>>>,
+) {
+    tokio::spawn(async move {
+        if let Some(h) = primary {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                h.disconnect(Disconnect::ByApplication, "closed", "en"),
+            )
+            .await;
+        }
+        for jh in jump_handles.into_iter().rev() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                jh.disconnect(Disconnect::ByApplication, "closed", "en"),
+            )
+            .await;
+        }
+    });
+}
+
+fn establish_ssh_handle<'a>(
+    config: &'a SshConnectConfig,
+    terminal: &'a Arc<TerminalEngine>,
+    event_tx: &'a mpsc::UnboundedSender<SshEvent>,
+    cancel: &'a CancellationToken,
+    remote_forwards: Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
+    depth: u8,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Option<(
+                        client::Handle<SpikeClientHandler>,
+                        Vec<Arc<client::Handle<SpikeClientHandler>>>,
+                    )>,
+                    String,
+                >,
+            > + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        if depth > 3 {
+            return Err("ProxyJump chain exceeded maximum depth of 3 hops.".to_string());
+        }
+        if let Some(jump_cfg) = config.jump_host.as_deref() {
+            let notice = format!(
+                "\r\n\x1b[36m[Jump] Connecting via bastion {}@{}:{} -> {}:{}...\x1b[0m\r\n",
+                jump_cfg.username, jump_cfg.host, jump_cfg.port, config.host, config.port
+            );
+            terminal.feed_bytes_async(notice.as_bytes()).await;
+
+            let empty_rf = Arc::new(Mutex::new(HashMap::new()));
+            let Some((bastion_handle, mut jump_handles)) = establish_ssh_handle(
+                jump_cfg,
+                terminal,
+                event_tx,
+                cancel,
+                empty_rf,
+                depth + 1,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let bastion_arc = Arc::new(bastion_handle);
+            let jump_ch = tokio::select! {
+                _ = cancel.cancelled() => {
+                    disconnect_ssh_handles_non_blocking(None, vec![bastion_arc]);
+                    return Ok(None);
+                }
+                res = bastion_arc.channel_open_direct_tcpip(
+                    config.host.clone(),
+                    config.port as u32,
+                    "127.0.0.1",
+                    0,
+                ) => match res {
+                    Ok(ch) => ch,
+                    Err(e) => {
+                        disconnect_ssh_handles_non_blocking(Some(bastion_arc), jump_handles);
+                        return Err(format!("Jump host channel to {}:{} failed: {e}", config.host, config.port));
+                    }
+                }
+            };
+            let jump_stream = jump_ch.into_stream();
+            match connect_and_authenticate_ssh(
+                config,
+                jump_stream,
+                terminal,
+                event_tx,
+                cancel,
+                remote_forwards,
+            )
+            .await
+            {
+                Ok(Some(target_handle)) => {
+                    jump_handles.push(bastion_arc);
+                    Ok(Some((target_handle, jump_handles)))
+                }
+                Ok(None) => {
+                    disconnect_ssh_handles_non_blocking(Some(bastion_arc), jump_handles);
+                    Ok(None)
+                }
+                Err(e) => {
+                    disconnect_ssh_handles_non_blocking(Some(bastion_arc), jump_handles);
+                    Err(e)
+                }
+            }
+        } else {
+            let addr = (config.host.as_str(), config.port);
+            let tcp = tokio::select! {
+                _ = cancel.cancelled() => return Ok(None),
+                res = tokio::net::TcpStream::connect(addr) => {
+                    res.map_err(|e| format!("SSH connection failed: {e}"))?
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            let _ = remox_core::enable_tcp_keepalive(&tcp);
+            let Some(handle) = connect_and_authenticate_ssh(
+                config,
+                tcp,
+                terminal,
+                event_tx,
+                cancel,
+                remote_forwards,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((handle, Vec::new())))
+        }
+    })
+}
+
+async fn run_ssh_session(
+    config: SshConnectConfig,
+    terminal: Arc<TerminalEngine>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SshCommand>,
+    event_tx: &mpsc::UnboundedSender<SshEvent>,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    let remote_forwards = Arc::new(Mutex::new(HashMap::new()));
+    let Some((raw_handle, jump_handles)) = establish_ssh_handle(
+        &config,
+        &terminal,
+        event_tx,
+        &cancel,
+        Arc::clone(&remote_forwards),
+        0,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let handle = Arc::new(raw_handle);
 
     let mut channel = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
+        _ = cancel.cancelled() => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Ok(());
+        }
         res = handle.channel_open_session() => {
-            res.map_err(|e| format!("failed to open session channel: {e}"))?
+            match res {
+                Ok(ch) => ch,
+                Err(e) => {
+                    disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+                    return Err(format!("failed to open session channel: {e}"));
+                }
+            }
         }
     };
 
@@ -1315,11 +1705,24 @@ async fn run_ssh_session(
 
     let _ = event_tx.send(SshEvent::StateChanged(SshState::Connected));
 
+    let mut active_tunnels: HashMap<String, ActiveTunnelEntry> = HashMap::new();
+    for rule in config.port_forwards.iter().filter(|r| r.auto_start).cloned() {
+        start_tunnel_rule(
+            rule,
+            &handle,
+            &remote_forwards,
+            &mut active_tunnels,
+            event_tx,
+            &cancel,
+        )
+        .await;
+    }
+
     let mut post_login = PostLoginRunner::new(&config);
     let (sftp_ch_tx, mut sftp_ch_rx) =
         mpsc::unbounded_channel::<oneshot::Sender<Result<russh::Channel<client::Msg>, String>>>();
 
-    loop {
+    let res: Result<(), String> = loop {
         let runner_timer = async {
             match post_login.next_deadline() {
                 Some(dl) => tokio::time::sleep_until(dl.into()).await,
@@ -1329,20 +1732,12 @@ async fn run_ssh_session(
 
         tokio::select! {
             _ = cancel.cancelled() => {
-                // Lepas close di task terpisah berbatas waktu pendek agar teardown tetap non-blocking.
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        handle.disconnect(Disconnect::ByApplication, "closed", "en"),
-                    )
-                    .await;
-                });
-                return Ok(());
+                break Ok(());
             }
             _ = runner_timer => {
                 if let Some(payload) = post_login.on_timeout() {
                     if let Err(e) = channel.data(payload.as_bytes()).await {
-                        return Err(format!("failed to send post-login automation: {e}"));
+                        break Err(format!("failed to send post-login automation: {e}"));
                     }
                 }
             }
@@ -1351,7 +1746,7 @@ async fn run_ssh_session(
                     Some(SshCommand::SendBytes(bytes)) => {
                         post_login.cancel();
                         if let Err(e) = channel.data(&bytes[..]).await {
-                            return Err(format!("failed to send SSH data: {e}"));
+                            break Err(format!("failed to send SSH data: {e}"));
                         }
                     }
                     Some(SshCommand::Resize { cols, rows }) => {
@@ -1368,6 +1763,30 @@ async fn run_ssh_session(
                                     let _ = event_tx.send(SshEvent::Error(format!("failed to open session log: {e}")));
                                 }
                             }
+                        }
+                    }
+                    Some(SshCommand::StartTunnel(rule)) => {
+                        start_tunnel_rule(
+                            rule,
+                            &handle,
+                            &remote_forwards,
+                            &mut active_tunnels,
+                            event_tx,
+                            &cancel,
+                        )
+                        .await;
+                    }
+                    Some(SshCommand::StopTunnel(id)) => {
+                        if let Some(entry) = active_tunnels.remove(&id) {
+                            stop_active_tunnel_entry(&id, entry, &handle, &remote_forwards, event_tx).await;
+                        } else {
+                            let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                                id,
+                                active: false,
+                                bound_port: 0,
+                                active_conns: 0,
+                                error: None,
+                            }));
                         }
                     }
                     Some(SshCommand::OpenSftp {
@@ -1492,14 +1911,7 @@ async fn run_ssh_session(
                     }
                     Some(SshCommand::Close) | None => {
                         let _ = channel.eof().await;
-                        tokio::spawn(async move {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(250),
-                                handle.disconnect(Disconnect::ByApplication, "closed", "en"),
-                            )
-                            .await;
-                        });
-                        return Ok(());
+                        break Ok(());
                     }
                 }
             }
@@ -1525,7 +1937,7 @@ async fn run_ssh_session(
                         terminal.feed_bytes_async(&data).await;
                         if let Some(payload) = post_login.on_output(&data) {
                             if let Err(e) = channel.data(payload.as_bytes()).await {
-                                return Err(format!("failed to send post-login elevation: {e}"));
+                                break Err(format!("failed to send post-login elevation: {e}"));
                             }
                         }
                     }
@@ -1536,18 +1948,24 @@ async fn run_ssh_session(
                         terminal.feed_bytes_async(&data).await;
                         if let Some(payload) = post_login.on_output(&data) {
                             if let Err(e) = channel.data(payload.as_bytes()).await {
-                                return Err(format!("failed to send post-login elevation: {e}"));
+                                break Err(format!("failed to send post-login elevation: {e}"));
                             }
                         }
                     }
                     Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::Close) | None => {
-                        return Ok(());
+                        break Ok(());
                     }
                     _ => {}
                 }
             }
         }
+    };
+
+    for (tid, entry) in active_tunnels.drain() {
+        stop_active_tunnel_entry(&tid, entry, &handle, &remote_forwards, event_tx).await;
     }
+    disconnect_ssh_handles_non_blocking(Some(handle), jump_handles);
+    res
 }
 
 async fn open_fresh_sftp_channel(
@@ -3031,5 +3449,322 @@ mod tests {
         }
         assert!(rejected2.load(std::sync::atomic::Ordering::Acquire));
         handle2.close();
+    }
+
+    #[derive(Clone)]
+    struct TunnelJumpTestServer {
+        user: &'static str,
+        pass: &'static str,
+        welcome: &'static str,
+    }
+
+    impl server::Server for TunnelJumpTestServer {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    impl server::Handler for TunnelJumpTestServer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<server::Auth, Self::Error> {
+            if user == self.user && password == self.pass {
+                Ok(server::Auth::Accept)
+            } else {
+                Ok(server::Auth::reject())
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _term: &str,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _modes: &[(russh::Pty, u32)],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            session.data(channel, self.welcome.as_bytes().to_vec())?;
+            Ok(())
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<server::Msg>,
+            host_to_connect: &str,
+            port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: server::ChannelOpenHandle,
+            _session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            let port = u16::try_from(port_to_connect).unwrap_or(0);
+            let Ok(mut tcp) = tokio::net::TcpStream::connect((host_to_connect, port)).await else {
+                reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                return Ok(());
+            };
+            let _ = tcp.set_nodelay(true);
+            reply.accept().await;
+            tokio::spawn(async move {
+                let mut ch_stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut ch_stream, &mut tcp).await;
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_ssh_local_and_socks5_port_forwarding_relay_traffic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Loopback TCP echo service behind SSH
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = sock.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let keypair = Ed25519Keypair::from_seed(&[0x55u8; 32]);
+        let srv_cfg = Arc::new(server::Config {
+            keys: vec![PrivateKey::from(keypair)],
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..Default::default()
+        });
+        let mut srv = TunnelJumpTestServer {
+            user: "remox",
+            pass: "pilot123",
+            welcome: "SSH_READY\r\n",
+        };
+        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_addr = ssh_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = srv.run_on_socket(srv_cfg, &ssh_listener).await;
+        });
+
+        // Probe free local ports for -L and -D rules
+        let probe_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_port = probe_l.local_addr().unwrap().port();
+        drop(probe_l);
+        let probe_d = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = probe_d.local_addr().unwrap().port();
+        drop(probe_d);
+
+        let rt = tokio::runtime::Handle::current();
+        let term = TerminalEngine::new(&rt, 80, 24);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = SshSessionHandle::start(
+            &rt,
+            SshConnectConfig {
+                host: ssh_addr.ip().to_string(),
+                port: ssh_addr.port(),
+                username: "remox".to_string(),
+                auth: SshAuth::Password(Zeroizing::new("pilot123".to_string())),
+                accept_new_host_key: true,
+                port_forwards: vec![
+                    PortForwardRule {
+                        id: "l1".into(),
+                        name: "Echo-L".into(),
+                        kind: PortForwardKind::Local,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: local_port,
+                        target_host: "127.0.0.1".into(),
+                        target_port: echo_addr.port(),
+                        auto_start: true,
+                    },
+                    PortForwardRule {
+                        id: "d1".into(),
+                        name: "Proxy-D".into(),
+                        kind: PortForwardKind::Dynamic,
+                        bind_host: "127.0.0.1".into(),
+                        bind_port: socks_port,
+                        target_host: String::new(),
+                        target_port: 0,
+                        auto_start: true,
+                    },
+                ],
+                ..Default::default()
+            },
+            term,
+            ev_tx,
+        );
+
+        let mut l_active = false;
+        let mut d_active = false;
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = ev_rx.recv().await {
+                if let SshEvent::TunnelStatus(st) = ev {
+                    assert!(st.error.is_none(), "unexpected tunnel error: {:?}", st.error);
+                    if st.id == "l1" && st.active {
+                        l_active = true;
+                    }
+                    if st.id == "d1" && st.active {
+                        d_active = true;
+                    }
+                    if l_active && d_active {
+                        return;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(ready.is_ok(), "timed out waiting for -L and -D listeners");
+
+        // Verify -L relay
+        let mut l_conn = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        l_conn.write_all(b"HELLO_LOCAL").await.unwrap();
+        let mut l_buf = [0u8; 11];
+        l_conn.read_exact(&mut l_buf).await.unwrap();
+        assert_eq!(&l_buf, b"HELLO_LOCAL");
+
+        // Verify -D SOCKS5 relay
+        let mut d_conn = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .unwrap();
+        d_conn.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut auth_rep = [0u8; 2];
+        d_conn.read_exact(&mut auth_rep).await.unwrap();
+        assert_eq!(auth_rep, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_addr.port().to_be_bytes());
+        d_conn.write_all(&req).await.unwrap();
+        let mut socks_rep = [0u8; 10];
+        d_conn.read_exact(&mut socks_rep).await.unwrap();
+        assert_eq!(socks_rep[1], 0x00);
+        d_conn.write_all(b"HELLO_SOCKS5").await.unwrap();
+        let mut d_buf = [0u8; 12];
+        d_conn.read_exact(&mut d_buf).await.unwrap();
+        assert_eq!(&d_buf, b"HELLO_SOCKS5");
+
+        handle.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_ssh_proxy_jump_connects_through_bastion_and_echoes() {
+        let bastion_cfg = Arc::new(server::Config {
+            keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[0x61u8; 32]))],
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..Default::default()
+        });
+        let target_cfg = Arc::new(server::Config {
+            keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[0x62u8; 32]))],
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..Default::default()
+        });
+
+        let mut bastion_srv = TunnelJumpTestServer {
+            user: "bastion",
+            pass: "bastion-pw",
+            welcome: "BASTION\r\n",
+        };
+        let bastion_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bastion_addr = bastion_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = bastion_srv.run_on_socket(bastion_cfg, &bastion_listener).await;
+        });
+
+        let mut target_srv = TunnelJumpTestServer {
+            user: "target",
+            pass: "target-pw",
+            welcome: "TARGET_BEHIND_BASTION\r\n",
+        };
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = target_srv.run_on_socket(target_cfg, &target_listener).await;
+        });
+
+        let rt = tokio::runtime::Handle::current();
+        let term = TerminalEngine::new(&rt, 80, 24);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let handle = SshSessionHandle::start(
+            &rt,
+            SshConnectConfig {
+                host: target_addr.ip().to_string(),
+                port: target_addr.port(),
+                username: "target".to_string(),
+                auth: SshAuth::Password(Zeroizing::new("target-pw".to_string())),
+                accept_new_host_key: true,
+                jump_host: Some(Box::new(SshConnectConfig {
+                    host: bastion_addr.ip().to_string(),
+                    port: bastion_addr.port(),
+                    username: "bastion".to_string(),
+                    auth: SshAuth::Password(Zeroizing::new("bastion-pw".to_string())),
+                    accept_new_host_key: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            Arc::clone(&term),
+            ev_tx,
+        );
+
+        let connected = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = ev_rx.recv().await {
+                if matches!(ev, SshEvent::StateChanged(SshState::Connected)) {
+                    return Ok(());
+                }
+                if let SshEvent::Error(e) = ev {
+                    return Err(e);
+                }
+            }
+            Err("closed".to_string())
+        })
+        .await;
+        assert!(matches!(connected, Ok(Ok(()))), "jump connect failed: {connected:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_target = false;
+        while Instant::now() < deadline {
+            term.flush().await;
+            let text = term.snapshot().visible_text();
+            if text.contains("TARGET_BEHIND_BASTION") {
+                saw_target = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_target);
+        handle.close();
     }
 }

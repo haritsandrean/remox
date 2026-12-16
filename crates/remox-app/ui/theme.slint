@@ -109,6 +109,23 @@ export struct QuitSessionRow {
     is-more: bool,
 }
 
+export struct JumpHostOption {
+    id: string,
+    label: string,
+    subtitle: string,
+}
+
+export struct TunnelRuleRow {
+    id: string,
+    name: string,
+    kind: string, // local | remote | dynamic
+    spec: string,
+    auto_start: bool,
+    active: bool,
+    active_conns: int,
+    error_msg: string,
+}
+
 export global Theme {
     in-out property <bool> light-mode: false;
     in-out property <bool> reduced-motion: false;

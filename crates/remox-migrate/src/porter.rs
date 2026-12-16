@@ -73,6 +73,9 @@ fn new_blank_session(conn_type: &str) -> Session {
         reconnect_delay: 5,
         reconnect_max: 5,
         no_auto_log: false,
+        jump_session_id: String::new(),
+        jump_host: String::new(),
+        port_forwards: Vec::new(),
         id: Uuid::new_v4().to_string(),
         extra: serde_json::Map::new(),
     }

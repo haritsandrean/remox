@@ -66,6 +66,37 @@ fn default_reconnect_delay() -> i64 {
 fn default_reconnect_max() -> i64 {
     5
 }
+fn default_loopback_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+/// Jenis tunnel SSH port forwarding (`-L`, `-R`, `-D`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PortForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+/// Satu aturan SSH port forwarding per sesi.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortForwardRule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub kind: PortForwardKind,
+    #[serde(default = "default_loopback_host")]
+    pub bind_host: String,
+    pub bind_port: u16,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default)]
+    pub target_port: u16,
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+}
 
 /// Representasi sesi koneksi Remox yang kompatibel dengan `main.Session`.
 /// Field tak dikenal disimpan di `extra` agar round-trip tetap utuh.
@@ -161,6 +192,12 @@ pub struct Session {
     pub reconnect_max: i64,
     #[serde(default)]
     pub no_auto_log: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jump_session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jump_host: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_forwards: Vec<PortForwardRule>,
     #[serde(default)]
     pub id: String,
     #[serde(flatten)]
@@ -190,7 +227,7 @@ impl Session {
                     "post_login_cmd", "terminal_type", "ssh_notes", "conn_type",
                     "serial_port", "parity", "flow_control", "credential_id",
                     "elevate_method", "sudo_cmd", "root_password", "enc_root_password",
-                    "ssh_options", "enc_password", "id",
+                    "ssh_options", "enc_password", "jump_session_id", "jump_host", "id",
                 ];
                 const BOOL_FIELDS: &[&str] = &[
                     "compression", "agent_forward", "rdp_clipboard", "rdp_drives",
@@ -212,6 +249,8 @@ impl Session {
                         v.as_i64().is_some()
                     } else if k == "stop_bits" {
                         v.as_f64().is_some()
+                    } else if k == "port_forwards" {
+                        v.is_array()
                     } else {
                         true
                     };
