@@ -31,6 +31,16 @@ export struct TabItemRow {
     conn_type: string,
     status_kind: int,
     recording: bool,
+    broadcast_selected: bool,
+}
+
+export struct BroadcastTargetRow {
+    tab_id: string,
+    title: string,
+    host: string,
+    status_kind: int,
+    selected: bool,
+    connected: bool,
 }
 
 export struct MfaPromptRow {

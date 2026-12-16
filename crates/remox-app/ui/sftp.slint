@@ -99,6 +99,7 @@ export component SftpWorkspace inherits Rectangle {
     in property <int> remote-selected-count: 0;
     in property <string> remote-selected-size: "0 B";
     in property <string> remote-selected-label: "";
+    in property <bool> remote-selected-is-file: false;
 
     out property <bool> text-input-focused:
         lpath-inp.has-focus || rpath-inp.has-focus || lsearch-inp.has-text-focus || rsearch-inp.has-text-focus;
@@ -179,6 +180,7 @@ export component SftpWorkspace inherits Rectangle {
     callback upload-selected();
     callback download-selected();
     callback delete-selected(int);
+    callback edit-selected-remote();
     callback toggle-transfer-pause(string);
     callback cancel-transfer(string);
     callback clear-done-transfers();
@@ -1855,6 +1857,16 @@ export component SftpWorkspace inherits Rectangle {
 
                             if root.remote-selected-count > 0 : HorizontalLayout {
                                 spacing: 5px;
+                                if root.remote-selected-count == 1 && root.remote-selected-is-file : RemoxButton {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    text: "View / Edit";
+                                    has-icon: true;
+                                    icon: @image-url("../assets/icons/edit.svg");
+                                    icon-size: 12px;
+                                    enabled: root.sftp-running;
+                                    clicked => { root.edit-selected-remote(); }
+                                }
                                 Rectangle {
                                     y: (parent.height - self.height) / 2;
                                     height: 26px;
@@ -2222,6 +2234,8 @@ export component SftpWorkspace inherits Rectangle {
                     Text { text: "transfer"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
                     KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F2"; }
                     Text { text: "rename"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+                    KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F4"; }
+                    Text { text: "edit"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
                     KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: root.is-macos ? "Cmd+⌫" : "Del"; }
                     Text { text: "delete"; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
                     KbdChip { y: (parent.height - self.height) / 2; height: 20px; text: "F5"; }
@@ -2540,6 +2554,364 @@ export component SftpPromptModal inherits Rectangle {
                     danger: root.danger;
                     height: 32px;
                     clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+export component SftpFileEditorModal inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> is-macos: false;
+    in property <string> file-name: "";
+    in property <string> remote-path: "";
+    in property <string> mode-label: "";
+    in-out property <string> content: "";
+    in property <bool> dirty: false;
+    in property <bool> loading: false;
+    in property <bool> saving: false;
+    in-out property <bool> word-wrap: true;
+    in-out property <bool> confirm-discard: false;
+    in property <string> error-msg: "";
+    in property <string> meta-text: "";
+    callback close-requested();
+    callback discard-and-close();
+    callback save-requested();
+    callback reload-requested();
+    callback content-edited(string);
+
+    public function focus-editor() {
+        ed-inp.focus();
+    }
+
+    width: 100%;
+    height: 100%;
+    visible: root.open || self.opacity > 0.01;
+    opacity: root.open ? 1.0 : 0.0;
+    background: Theme.backdrop;
+    animate opacity { duration: Theme.motion-modal; easing: ease-out; }
+
+    TouchArea {
+        enabled: root.open;
+        clicked => { root.close-requested(); }
+    }
+
+    Rectangle {
+        width: min(880px, parent.width - 48px);
+        height: min(640px, parent.height - 48px);
+        x: (parent.width - self.width) / 2;
+        y: max(24px, (parent.height - self.height) / 2 + (root.open ? 0px : 10px));
+        animate y { duration: Theme.motion-modal; easing: ease-out; }
+        background: Theme.panel;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.light-mode ? #19233326 : #00000080;
+        clip: true;
+
+        TouchArea { enabled: root.open; }
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            // Pinned Editor Header
+            Rectangle {
+                height: 56px;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 14px;
+                    spacing: 10px;
+
+                    Image {
+                        width: 18px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/file.svg");
+                        colorize: Theme.accent2;
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: root.file-name != "" ? root.file-name : "Remote file";
+                                color: Theme.text;
+                                font-size: 14.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if root.dirty : Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: mod-txt.preferred-width + 12px;
+                                height: 20px;
+                                border-radius: 5px;
+                                background: Theme.amber-tint;
+                                border-width: 1px;
+                                border-color: Theme.amber;
+                                mod-txt := Text {
+                                    text: "Modified";
+                                    color: Theme.amber;
+                                    font-size: 10.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.remote-path;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            font-family: Theme.mono-font;
+                            overflow: elide;
+                        }
+                    }
+
+                    if root.mode-label != "" : Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: mode-txt.preferred-width + 14px;
+                        height: 24px;
+                        border-radius: 6px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        mode-txt := Text {
+                            text: root.mode-label;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            font-weight: 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: wrap-txt.preferred-width + 16px;
+                        height: 28px;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: root.word-wrap ? Theme.accent : Theme.border;
+                        background: root.word-wrap ? Theme.accent-tint : (wrap-ta.has-hover ? Theme.surface2 : Theme.surface);
+                        wrap-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.word-wrap = !root.word-wrap; }
+                        }
+                        wrap-txt := Text {
+                            text: "Wrap";
+                            color: root.word-wrap ? Theme.accent2 : Theme.muted;
+                            font-size: 11.5px;
+                            font-weight: root.word-wrap ? 600 : 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../assets/icons/refresh.svg");
+                        icon-size: 14px;
+                        bordered: true;
+                        enabled: !root.loading && !root.saving;
+                        clicked => { root.reload-requested(); }
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../assets/icons/close.svg");
+                        icon-size: 15px;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            // Unsaved-changes confirmation bar
+            if root.confirm-discard : Rectangle {
+                height: 44px;
+                background: Theme.amber-tint;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 16px;
+                    spacing: 10px;
+                    Image {
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/alert.svg");
+                        colorize: Theme.amber;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Unsaved changes will be lost.";
+                        color: Theme.text;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                    RemoxButton {
+                        y: (parent.height - self.height) / 2;
+                        height: 28px;
+                        text: "Keep editing";
+                        clicked => { root.confirm-discard = false; }
+                    }
+                    RemoxButton {
+                        y: (parent.height - self.height) / 2;
+                        height: 28px;
+                        text: "Discard";
+                        danger: true;
+                        clicked => { root.discard-and-close(); }
+                    }
+                }
+            }
+
+            // Inline error bar
+            if root.error-msg != "" : Rectangle {
+                height: err-txt.preferred-height + 16px;
+                background: Theme.red-tint;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 16px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    Image {
+                        width: 15px;
+                        height: 15px;
+                        y: 1px;
+                        source: @image-url("../assets/icons/alert.svg");
+                        colorize: Theme.red;
+                    }
+                    err-txt := Text {
+                        horizontal-stretch: 1;
+                        text: root.error-msg;
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: TextWrap.word-wrap;
+                    }
+                }
+            }
+
+            // Editor Body
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.term;
+                clip: true;
+
+                ed-scroll := ScrollView {
+                    visible: !root.loading;
+                    width: 100%;
+                    height: 100%;
+                    content-width: root.word-wrap ? ed-scroll.visible-width : max(ed-scroll.visible-width, ed-inp.preferred-width + 28px);
+                    content-height: max(ed-scroll.visible-height, ed-inp.preferred-height + 24px);
+
+                    TouchArea {
+                        enabled: !root.loading;
+                        x: 0px;
+                        y: 0px;
+                        width: max(ed-scroll.visible-width, ed-inp.preferred-width + 28px);
+                        height: max(ed-scroll.visible-height, ed-inp.preferred-height + 24px);
+                        mouse-cursor: MouseCursor.text;
+                        clicked => { ed-inp.focus(); }
+                    }
+
+                    ed-inp := TextInput {
+                        enabled: !root.loading;
+                        x: 14px;
+                        y: 12px;
+                        width: root.word-wrap
+                            ? max(200px, ed-scroll.visible-width - 28px)
+                            : max(ed-scroll.visible-width - 28px, self.preferred-width + 24px);
+                        height: max(ed-scroll.visible-height - 24px, self.preferred-height);
+                        text <=> root.content;
+                        color: Theme.text;
+                        selection-background-color: Theme.accent-tint;
+                        selection-foreground-color: Theme.text;
+                        font-family: Theme.mono-font;
+                        font-size: 12.5px;
+                        single-line: false;
+                        wrap: root.word-wrap ? TextWrap.word-wrap : TextWrap.no-wrap;
+                        read-only: root.saving;
+                        edited => { root.content-edited(self.text); }
+                    }
+                }
+
+                if root.loading : VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Text {
+                        text: "Loading remote file...";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            // Pinned Editor Footer
+            Rectangle {
+                height: 50px;
+                HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        Text {
+                            text: root.meta-text;
+                            color: Theme.muted;
+                            font-size: 11.5px;
+                            font-family: Theme.mono-font;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        KbdChip {
+                            y: (parent.height - self.height) / 2;
+                            height: 20px;
+                            text: root.is-macos ? "Cmd+S" : "Ctrl+S";
+                        }
+                        Text {
+                            text: "save";
+                            color: Theme.faint;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        RemoxButton {
+                            y: (parent.height - self.height) / 2;
+                            height: 32px;
+                            text: "Close";
+                            clicked => { root.close-requested(); }
+                        }
+                        RemoxButton {
+                            y: (parent.height - self.height) / 2;
+                            height: 32px;
+                            text: root.saving ? "Saving..." : "Save";
+                            primary: true;
+                            enabled: root.dirty && !root.loading && !root.saving;
+                            clicked => { root.save-requested(); }
+                        }
+                    }
                 }
             }
         }

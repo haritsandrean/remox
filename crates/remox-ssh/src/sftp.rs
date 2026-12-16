@@ -47,6 +47,20 @@ const SSH_FX_NO_SUCH_FILE: u32 = 2;
 
 const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_QUICK_EDIT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reject binary files (NUL bytes) and non-UTF-8 payloads before opening inline quick-edit.
+pub fn validate_text_file_bytes(bytes: &[u8]) -> Result<String, String> {
+    if bytes.contains(&0) {
+        return Err(
+            "Binary file detected. Download the file instead of opening it in the text editor."
+                .to_string(),
+        );
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        "File is not valid UTF-8 text. Download it instead of editing inline.".to_string()
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SftpAccessMode {
@@ -132,6 +146,24 @@ pub enum SftpEvent {
         message: String,
     },
     TransferUpdate(TransferProgress),
+    TextFileLoaded {
+        remote_path: String,
+        content: String,
+        size_bytes: u64,
+    },
+    TextFileLoadError {
+        remote_path: String,
+        error: String,
+    },
+    TextFileSaved {
+        remote_path: String,
+        refresh_path: String,
+        size_bytes: u64,
+    },
+    TextFileSaveError {
+        remote_path: String,
+        error: String,
+    },
     Error(String),
     Closed,
 }
@@ -152,6 +184,15 @@ pub enum SftpRequest {
     DeleteBatch {
         parent_dir: String,
         items: Vec<(String, bool)>,
+    },
+    ReadTextFile {
+        remote_path: String,
+        max_bytes: u64,
+    },
+    WriteTextFile {
+        remote_path: String,
+        parent_dir: String,
+        contents: Vec<u8>,
     },
     Upload {
         id: String,
@@ -350,6 +391,21 @@ impl SftpSessionHandle {
         let _ = self.req_tx.send(SftpRequest::DeleteBatch {
             parent_dir: parent_dir.to_string(),
             items,
+        });
+    }
+
+    pub fn request_read_text_file(&self, remote_path: &str, max_bytes: u64) {
+        let _ = self.req_tx.send(SftpRequest::ReadTextFile {
+            remote_path: remote_path.to_string(),
+            max_bytes,
+        });
+    }
+
+    pub fn request_write_text_file(&self, remote_path: &str, parent_dir: &str, contents: Vec<u8>) {
+        let _ = self.req_tx.send(SftpRequest::WriteTextFile {
+            remote_path: remote_path.to_string(),
+            parent_dir: parent_dir.to_string(),
+            contents,
         });
     }
 
@@ -608,6 +664,49 @@ async fn run_sftp_client_loop<S>(
                     });
                 }
             }
+            SftpRequest::ReadTextFile {
+                remote_path,
+                max_bytes,
+            } => {
+                let res = match client.read_file_bytes(&remote_path, max_bytes).await {
+                    Ok((bytes, size_bytes)) => validate_text_file_bytes(&bytes).map(|content| (content, size_bytes)),
+                    Err(e) => Err(e),
+                };
+                match res {
+                    Ok((content, size_bytes)) => {
+                        let _ = event_tx.send(SftpEvent::TextFileLoaded {
+                            remote_path,
+                            content,
+                            size_bytes,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = event_tx.send(SftpEvent::TextFileLoadError {
+                            remote_path,
+                            error,
+                        });
+                    }
+                }
+            }
+            SftpRequest::WriteTextFile {
+                remote_path,
+                parent_dir,
+                contents,
+            } => match client.write_file_bytes(&remote_path, &contents).await {
+                Ok(size_bytes) => {
+                    let _ = event_tx.send(SftpEvent::TextFileSaved {
+                        remote_path,
+                        refresh_path: normalize_remote_dir(&parent_dir),
+                        size_bytes,
+                    });
+                }
+                Err(error) => {
+                    let _ = event_tx.send(SftpEvent::TextFileSaveError {
+                        remote_path,
+                        error,
+                    });
+                }
+            },
             SftpRequest::Upload {
                 id,
                 local_path,
@@ -1377,11 +1476,119 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                     .map_err(|e| format!("Failed finalizing download: {e}"))?;
                 Ok(bytes)
             }
-            Err(err) => {
+                Err(err) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 Err(err)
             }
         }
+    }
+
+    pub async fn read_file_bytes(
+        &mut self,
+        remote_path: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, u64), String> {
+        if let Some(entry) = self.stat(remote_path).await? {
+            if entry.is_dir {
+                return Err("Cannot open a directory in the text editor.".to_string());
+            }
+            if entry.size > max_bytes {
+                return Err(format!(
+                    "File is too large for inline editor ({} bytes; max {} bytes). Download it instead.",
+                    entry.size, max_bytes
+                ));
+            }
+        }
+
+        let open_id = self.alloc_id();
+        let mut body = Vec::new();
+        body.extend_from_slice(&open_id.to_be_bytes());
+        put_string(&mut body, remote_path.as_bytes());
+        body.extend_from_slice(&SSH_FXF_READ.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        self.write_packet(SSH_FXP_OPEN, &body).await?;
+
+        let handle = self.read_handle(open_id).await?;
+        let res: Result<Vec<u8>, String> = async {
+            let mut out = Vec::new();
+            let mut offset = 0u64;
+            loop {
+                let rid = self.alloc_id();
+                let mut rbody = Vec::with_capacity(20 + handle.len());
+                rbody.extend_from_slice(&rid.to_be_bytes());
+                put_string(&mut rbody, &handle);
+                rbody.extend_from_slice(&offset.to_be_bytes());
+                rbody.extend_from_slice(&(CHUNK_BYTES as u32).to_be_bytes());
+                self.write_packet(SSH_FXP_READ, &rbody).await?;
+
+                match self.read_packet().await? {
+                    (SSH_FXP_DATA, payload) => {
+                        let mut cur = PacketReader::new(&payload);
+                        let _ = cur.read_u32()?;
+                        let chunk = cur.read_bytes()?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        if (out.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                            return Err(format!(
+                                "File exceeds inline editor limit ({max_bytes} bytes). Download it instead."
+                            ));
+                        }
+                        out.extend_from_slice(&chunk);
+                        offset += chunk.len() as u64;
+                    }
+                    (SSH_FXP_STATUS, payload) => {
+                        let mut cur = PacketReader::new(&payload);
+                        let _ = cur.read_u32()?;
+                        let (code, msg) = parse_status_error(&mut cur)?;
+                        if code == SSH_FX_EOF {
+                            break;
+                        }
+                        return Err(msg);
+                    }
+                    (other, _) => return Err(format!("Unexpected SFTP READ response {other}.")),
+                }
+            }
+            Ok(out)
+        }
+        .await;
+
+        let _ = self.close_handle(&handle).await;
+        res.map(|bytes| {
+            let len = bytes.len() as u64;
+            (bytes, len)
+        })
+    }
+
+    pub async fn write_file_bytes(&mut self, remote_path: &str, data: &[u8]) -> Result<u64, String> {
+        let open_id = self.alloc_id();
+        let mut body = Vec::new();
+        body.extend_from_slice(&open_id.to_be_bytes());
+        put_string(&mut body, remote_path.as_bytes());
+        body.extend_from_slice(&(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC).to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        self.write_packet(SSH_FXP_OPEN, &body).await?;
+
+        let handle = self.read_handle(open_id).await?;
+        let res: Result<u64, String> = async {
+            let mut offset = 0u64;
+            for chunk in data.chunks(CHUNK_BYTES) {
+                let wid = self.alloc_id();
+                let mut wbody = Vec::with_capacity(16 + handle.len() + chunk.len());
+                wbody.extend_from_slice(&wid.to_be_bytes());
+                put_string(&mut wbody, &handle);
+                wbody.extend_from_slice(&offset.to_be_bytes());
+                put_string(&mut wbody, chunk);
+                self.write_packet(SSH_FXP_WRITE, &wbody).await?;
+                self.expect_ok(wid).await?;
+                offset += chunk.len() as u64;
+            }
+            Ok(data.len() as u64)
+        }
+        .await;
+
+        let _ = self.close_handle(&handle).await;
+        res
     }
 
     async fn read_handle(&mut self, expected_id: u32) -> Result<Vec<u8>, String> {
@@ -2166,5 +2373,18 @@ mod tests {
             .is_ok()
         );
         let _ = srv_pw.await;
+    }
+
+    #[test]
+    fn validate_text_file_bytes_accepts_utf8_and_rejects_binary_or_invalid_utf8() {
+        assert_eq!(validate_text_file_bytes(b"").unwrap(), "");
+        assert_eq!(
+            validate_text_file_bytes(b"listen 80;\nserver_name app.example.test;\n").unwrap(),
+            "listen 80;\nserver_name app.example.test;\n"
+        );
+        let bin_err = validate_text_file_bytes(b"ELF\x00\x01\x02").unwrap_err();
+        assert!(bin_err.contains("Binary"), "unexpected err: {bin_err}");
+        let utf8_err = validate_text_file_bytes(&[0xFF, 0xFE, 0xFD]).unwrap_err();
+        assert!(utf8_err.contains("UTF-8"), "unexpected err: {utf8_err}");
     }
 }

@@ -63,6 +63,7 @@ pub enum AppShortcut {
     Palette,
     NewTab,
     CloseTab,
+    Broadcast,
     QuickConnect,
     Find,
     NextTab,
@@ -130,6 +131,7 @@ fn classify_terminal_shortcut_platform(
             (true, PhysicalKey::Char(c)) => match c.to_ascii_uppercase() {
                 'P' => KeyDecision::App(AppShortcut::Palette),
                 'Q' => KeyDecision::App(AppShortcut::QuickConnect),
+                'B' => KeyDecision::App(AppShortcut::Broadcast),
                 _ => KeyDecision::PassToRemote,
             },
             (true, PhysicalKey::BracketRight) => KeyDecision::App(AppShortcut::NextTab),
@@ -160,6 +162,7 @@ fn classify_terminal_shortcut_platform(
             'W' => KeyDecision::App(AppShortcut::CloseTab),
             'Q' => KeyDecision::App(AppShortcut::QuickConnect),
             'F' => KeyDecision::App(AppShortcut::Find),
+            'B' => KeyDecision::App(AppShortcut::Broadcast),
             _ => KeyDecision::PassToRemote,
         },
         (true, PhysicalKey::Equal) | (_, PhysicalKey::NumpadAdd) => {
@@ -403,6 +406,15 @@ mod tests {
             KeyDecision::App(AppShortcut::CloseTab)
         );
         assert_eq!(
+            classify_terminal_shortcut(true, true, false, PhysicalKey::Char('b')),
+            KeyDecision::App(AppShortcut::Broadcast)
+        );
+        // Plain Ctrl+B must stay PassToRemote (tmux prefix).
+        assert_eq!(
+            classify_terminal_shortcut(true, false, false, PhysicalKey::Char('b')),
+            KeyDecision::PassToRemote
+        );
+        assert_eq!(
             classify_terminal_shortcut(true, false, false, PhysicalKey::Numpad(0)),
             KeyDecision::App(AppShortcut::ZoomReset)
         );
@@ -465,6 +477,14 @@ mod tests {
         assert_eq!(
             classify_terminal_shortcut_platform(false, false, false, true, PhysicalKey::Char('w'), true),
             KeyDecision::App(AppShortcut::CloseTab)
+        );
+        assert_eq!(
+            classify_terminal_shortcut_platform(false, true, false, true, PhysicalKey::Char('b'), true),
+            KeyDecision::App(AppShortcut::Broadcast)
+        );
+        assert_eq!(
+            classify_terminal_shortcut_platform(true, false, false, false, PhysicalKey::Char('b'), true),
+            KeyDecision::PassToRemote
         );
         // Ctrl+C dan Ctrl+W pada macOS tetap diteruskan ke shell SSH.
         assert_eq!(

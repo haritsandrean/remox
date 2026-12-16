@@ -24,7 +24,7 @@ use remox_ssh::{
     HostKeyDecision, MfaPromptItem, SerialConnectConfig, SerialEvent, SerialSessionHandle,
     SessionLogger, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle, SshAuth,
     SshConnectConfig, SshEvent, SshSessionHandle, SshState, TelnetConnectConfig, TelnetEvent,
-    TelnetSessionHandle, TerminalEngine, TransferProgress,
+    TelnetSessionHandle, TerminalEngine, TransferProgress, MAX_QUICK_EDIT_BYTES,
 };
 use remox_vault::CredentialVault;
 use remox_vnc::{
@@ -321,6 +321,10 @@ impl TabRuntime {
         matches!(self.backend, TabBackend::Vnc(_))
     }
 
+    fn is_ssh_like(&self) -> bool {
+        matches!(self.backend, TabBackend::Ssh(_))
+    }
+
     fn is_recording(&self) -> bool {
         match &self.backend {
             TabBackend::Ssh(s) => s.recording,
@@ -428,6 +432,30 @@ enum SftpPromptKind {
     Rename { pane: i32, path: String, parent_dir: String },
     Delete { pane: i32, parent_dir: String, items: Vec<(String, bool, String)> },
     Overwrite { is_upload: bool, items: Vec<PendingTransferItem>, target_dir: String },
+}
+
+#[derive(Default)]
+struct BroadcastState {
+    open: bool,
+    live_mode: bool,
+    paused: bool,
+    selected_tab_ids: HashSet<String>,
+    history: Vec<String>,
+    history_idx: Option<usize>,
+}
+
+#[derive(Default)]
+struct SftpEditorState {
+    tab_id: String,
+    remote_path: String,
+    parent_dir: String,
+    file_name: String,
+    original_text: String,
+    uses_crlf: bool,
+    dirty: bool,
+    loading: bool,
+    saving: bool,
+    pending_reload: bool,
 }
 
 #[derive(Clone)]
@@ -593,6 +621,8 @@ struct AppState {
     window_focused: bool,
     tick_is_idle: bool,
     quit_confirmed: bool,
+    broadcast: BroadcastState,
+    sftp_editor: SftpEditorState,
 }
 
 struct CliArgs {
@@ -765,6 +795,8 @@ fn init_app_runtime(
         window_focused: true,
         tick_is_idle: false,
         quit_confirmed: false,
+        broadcast: BroadcastState::default(),
+        sftp_editor: SftpEditorState::default(),
     }));
 
     refresh_all_ui_models(app, &state.borrow());
@@ -1093,6 +1125,9 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             } else if id == "action:open_logs" {
                 let mut s = st.borrow_mut();
                 open_session_logs_for_app(&app, &mut s, false);
+            } else if id == "action:toggle_broadcast" {
+                let mut s = st.borrow_mut();
+                toggle_broadcast_bar(&app, &mut s);
             } else if id == "action:new_tab_find" {
                 let mut s = st.borrow_mut();
                 if let Some(idx) = s.active_tab_idx {
@@ -1555,25 +1590,20 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 CtxTarget::Terminal { tab_idx } => match action.as_str() {
                     "term:copy" => {
                         {
-                            let s = st.borrow();
-                            if let Some(TabRuntime {
-                                backend: TabBackend::Ssh(ssh),
-                                ..
-                            }) = s.tabs.get(tab_idx)
-                            {
-                                let snap = ssh.engine.snapshot();
-                                if let Some((a, b)) = ssh.selection {
-                                    let text = snap.extract_selection_text(a, b);
-                                    let trimmed = text.trim_end();
-                                    let msg = match s.clipboard.set_text(trimmed) {
-                                        Ok(()) => format!(
-                                            "Copied {} characters to clipboard.",
-                                            trimmed.chars().count()
-                                        ),
-                                        Err(e) => e.to_string(),
-                                    };
-                                    app.set_status_text(msg.into());
+                            let mut s = st.borrow_mut();
+                            let copied = match s.tabs.get(tab_idx) {
+                                Some(TabRuntime {
+                                    backend: TabBackend::Ssh(ssh),
+                                    ..
+                                }) => {
+                                    let snap = ssh.engine.snapshot();
+                                    ssh.selection
+                                        .map(|(a, b)| snap.extract_selection_text(a, b).trim_end().to_string())
                                 }
+                                _ => None,
+                            };
+                            if let Some(trimmed) = copied {
+                                copy_terminal_text_with_toast(&app, &mut s, &trimmed);
                             }
                         }
                         app.invoke_focus_active_stage();
@@ -2489,12 +2519,8 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
             if let Some((a, b)) = sel_final {
                 let text = snap.extract_selection_text(a, b);
                 if !text.is_empty() {
-                    let msg = match s.clipboard.set_text(&text) {
-                        Ok(()) => format!("Copied {} characters to clipboard.", text.chars().count()),
-                        Err(e) => e.to_string(),
-                    };
                     if let Some(app) = app_weak.upgrade() {
-                        app.set_status_text(msg.into());
+                        copy_terminal_text_with_toast(&app, &mut s, &text);
                     }
                 }
             }
@@ -3761,6 +3787,19 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 }
 
                 let mapped = map_winit_physical_key(key_ev.physical_key);
+
+                // Shortcut Simpan (Ctrl+S / Cmd+S) di modal Quick View / Edit SFTP
+                if pressed
+                    && app.get_show_sftp_editor_modal()
+                    && primary
+                    && !shift
+                    && !alt
+                    && matches!(mapped, Some(PhysicalKey::Char('s' | 'S')))
+                {
+                    sftp_editor_save_requested(&app, &mut s);
+                    return EventResult::PreventDefault;
+                }
+
                 let any_modal = any_modal_open(&app);
 
                 // Jika ada modal terbuka, tangani navigasi Command Palette serta tombol Escape.
@@ -3857,6 +3896,18 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     s.tabs.get(active_idx),
                     Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) if ssh.sftp.open
                 );
+
+                if pressed
+                    && primary
+                    && shift
+                    && !alt
+                    && !is_desktop
+                    && !sftp_active
+                    && matches!(mapped, Some(PhysicalKey::Char('b' | 'B')))
+                {
+                    toggle_broadcast_bar(&app, &mut s);
+                    return EventResult::PreventDefault;
+                }
 
                 if !is_desktop && sftp_active {
                     let sftp_typing = app.get_sftp_text_input_focused()
@@ -4083,6 +4134,11 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                     sftp_open_rename_for_active(&app, &mut s, active_idx);
                                     return EventResult::PreventDefault;
                                 }
+                                PhysicalKey::F(4) => {
+                                    if sftp_open_edit_for_active(&app, &mut s, active_idx) {
+                                        return EventResult::PreventDefault;
+                                    }
+                                }
                                 PhysicalKey::Delete => {
                                     let has_sel = matches!(
                                         s.tabs.get(active_idx),
@@ -4134,7 +4190,33 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     return EventResult::Propagate;
                 }
 
-                if !is_desktop && app.get_ssh_stage_focused() && !app.get_find_open() {
+                if !is_desktop && !sftp_active && app.get_broadcast_input_focused() {
+                    if pressed {
+                        match mapped {
+                            Some(PhysicalKey::ArrowUp) => {
+                                broadcast_history_step(&app, &mut s, -1);
+                                return EventResult::PreventDefault;
+                            }
+                            Some(PhysicalKey::ArrowDown) => {
+                                broadcast_history_step(&app, &mut s, 1);
+                                return EventResult::PreventDefault;
+                            }
+                            Some(PhysicalKey::Escape) => {
+                                if app.get_broadcast_targets_open() {
+                                    app.set_broadcast_targets_open(false);
+                                } else {
+                                    drop(s);
+                                    app.invoke_focus_active_stage();
+                                }
+                                return EventResult::PreventDefault;
+                            }
+                            _ => {}
+                        }
+                    }
+                    return EventResult::Propagate;
+                }
+
+                if !is_desktop && app.get_ssh_stage_focused() && !app.get_find_open() && !app.get_broadcast_input_focused() {
                     let Some(pk) = mapped else {
                         return EventResult::Propagate;
                     };
@@ -4182,7 +4264,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 _ => None,
                             });
                             if let Some(bytes) = terminal_key_to_bytes(pk, txt, ctrl, alt, shift) {
-                                send_bytes_to_tab(&mut s, active_idx, bytes);
+                                send_live_or_active_bytes(&mut s, active_idx, bytes);
                             }
                             return EventResult::PreventDefault;
                         }
@@ -4972,7 +5054,13 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         sidebar_status_dirty = true;
     }
 
+    let mut editor_loaded: Option<(String, String, String)> = None;
+    let mut editor_load_err: Option<(String, String, String)> = None;
+    let mut editor_saved: Option<(String, String, String)> = None;
+    let mut editor_save_err: Option<(String, String, String)> = None;
+
     for idx in 0..s.tabs.len() {
+        let tab_id = s.tabs[idx].tab_id.clone();
         if let TabBackend::Ssh(ssh) = &mut s.tabs[idx].backend {
             if let Some(mut open_rx) = ssh.sftp.open_rx.take() {
                 match open_rx.try_recv() {
@@ -5095,6 +5183,23 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                             sftp_ui_dirty = true;
                         }
                     }
+                    SftpEvent::TextFileLoaded { remote_path, content, size_bytes: _ } => {
+                        editor_loaded = Some((tab_id.clone(), remote_path, content));
+                    }
+                    SftpEvent::TextFileLoadError { remote_path, error } => {
+                        editor_load_err = Some((tab_id.clone(), remote_path, error));
+                    }
+                    SftpEvent::TextFileSaved { remote_path, refresh_path, size_bytes: _ } => {
+                        if !refresh_path.is_empty() {
+                            if let Some(h) = &ssh.sftp.handle {
+                                h.request_list(&refresh_path);
+                            }
+                        }
+                        editor_saved = Some((tab_id.clone(), remote_path, refresh_path));
+                    }
+                    SftpEvent::TextFileSaveError { remote_path, error } => {
+                        editor_save_err = Some((tab_id.clone(), remote_path, error));
+                    }
                     SftpEvent::Error(err) => {
                         pending_toasts.push(("err", err.clone()));
                         status_msg = Some(err);
@@ -5125,6 +5230,18 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
 
     for (kind, msg) in pending_toasts {
         push_toast(app, s, kind, msg);
+    }
+    if let Some((tab_id, remote_path, content)) = editor_loaded {
+        handle_sftp_editor_loaded(app, s, &tab_id, &remote_path, content);
+    }
+    if let Some((tab_id, remote_path, error)) = editor_load_err {
+        handle_sftp_editor_load_error(app, s, &tab_id, &remote_path, error);
+    }
+    if let Some((tab_id, remote_path, _refresh_path)) = editor_saved {
+        handle_sftp_editor_saved(app, s, &tab_id, &remote_path);
+    }
+    if let Some((tab_id, remote_path, error)) = editor_save_err {
+        handle_sftp_editor_save_error(app, s, &tab_id, &remote_path, error);
     }
     if sftp_ui_dirty {
         sync_sftp_ui(app, s);
@@ -6190,6 +6307,7 @@ fn close_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
     let closed_id = s.tabs[idx].tab_id.clone();
     s.tabs[idx].close_non_blocking();
     s.tabs.remove(idx);
+    s.broadcast.selected_tab_ids.remove(&closed_id);
 
     // Bersihkan prompt tertunda milik tab yang ditutup agar responder tidak diblokir.
     s.hostkey_queue.retain(|p| p.tab_id != closed_id);
@@ -6236,9 +6354,17 @@ fn physical_span(origin: f32, extent: f32, scale: f32) -> u32 {
 }
 
 fn stage_physical_size(app: &AppWindow, scale: f32) -> (u32, u32) {
+    let mut logical_h = app.get_stage_h();
+    if app.get_broadcast_open()
+        && !app.get_sftp_open()
+        && !app.get_active_tab_is_rdp()
+        && !app.get_active_tab_is_vnc()
+    {
+        logical_h = (logical_h - 44.0).max(64.0);
+    }
     (
         physical_span(app.get_stage_x(), app.get_stage_w(), scale),
-        physical_span(app.get_stage_y(), app.get_stage_h(), scale),
+        physical_span(app.get_stage_y(), logical_h, scale),
     )
 }
 
@@ -6363,22 +6489,23 @@ fn handle_ssh_app_shortcut(
 ) {
     match shortcut {
         AppShortcut::Copy => {
-            if let Some(TabRuntime {
-                backend: TabBackend::Ssh(ssh),
-                ..
-            }) = s.tabs.get(active_idx)
-            {
-                let snap = ssh.engine.snapshot();
-                let text = if let Some((a, b)) = ssh.selection {
-                    snap.extract_selection_text(a, b)
-                } else {
-                    snap.visible_text()
-                };
-                let msg = match s.clipboard.set_text(text.trim_end()) {
-                    Ok(()) => "Terminal text copied via Ctrl+Shift+C.".to_string(),
-                    Err(e) => e.to_string(),
-                };
-                app.set_status_text(msg.into());
+            let copied = match s.tabs.get(active_idx) {
+                Some(TabRuntime {
+                    backend: TabBackend::Ssh(ssh),
+                    ..
+                }) => {
+                    let snap = ssh.engine.snapshot();
+                    let text = if let Some((a, b)) = ssh.selection {
+                        snap.extract_selection_text(a, b)
+                    } else {
+                        snap.visible_text()
+                    };
+                    Some(text.trim_end().to_string())
+                }
+                _ => None,
+            };
+            if let Some(trimmed) = copied {
+                copy_terminal_text_with_toast(app, s, &trimmed);
             }
         }
         AppShortcut::Paste => match s.clipboard.get_text() {
@@ -6420,6 +6547,9 @@ fn handle_ssh_app_shortcut(
                 s.find_matches_cache.clear();
                 s.force_ssh_redraw = true;
             }
+        }
+        AppShortcut::Broadcast => {
+            toggle_broadcast_bar(app, s);
         }
         AppShortcut::QuickConnect => {
             app.set_show_quick_connect(true);
@@ -7008,6 +7138,7 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:renderer_gpu", "Renderer: GPU (FemtoVG)", "Restart to apply", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
+        ("action:toggle_broadcast", "Toggle Broadcast Command", "Multi-server SSH", "action"),
         ("action:open_logs", "Open session logs folder", "Session logs", "action"),
         ("action:import", "Import .netshell", "Migration", "action"),
         ("action:about", "About Remox", "Info", "action"),
@@ -7602,7 +7733,9 @@ fn request_app_close(app: &AppWindow, s: &mut AppState) -> slint::CloseRequestRe
 
 fn any_modal_open(app: &AppWindow) -> bool {
     app.get_ctx_open()
+        || app.get_broadcast_targets_open()
         || app.get_show_quit_modal()
+        || app.get_show_sftp_editor_modal()
         || app.get_show_sftp_access_modal()
         || app.get_show_sftp_prompt_modal()
         || app.get_show_folder_modal()
@@ -7621,9 +7754,13 @@ fn any_modal_open(app: &AppWindow) -> bool {
 fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
     if app.get_show_quit_modal() {
         app.invoke_quit_cancel();
+    } else if app.get_broadcast_targets_open() {
+        app.set_broadcast_targets_open(false);
     } else if app.get_ctx_open() {
         s.ctx_target = CtxTarget::None;
         app.set_ctx_open(false);
+    } else if app.get_show_sftp_editor_modal() {
+        sftp_editor_request_close(app, s);
     } else if app.get_show_sftp_prompt_modal() {
         s.sftp_prompt = SftpPromptKind::None;
         app.set_show_sftp_prompt_modal(false);
@@ -7756,10 +7893,14 @@ fn refresh_tabs_model(app: &AppWindow, s: &AppState) {
             conn_type: t.session.conn_type.as_str().into(),
             status_kind: t.status_kind,
             recording: t.is_recording(),
+            broadcast_selected: t.is_ssh_like()
+                && t.status_kind == 2
+                && s.broadcast.selected_tab_ids.contains(&t.tab_id),
         })
         .collect();
     app.set_tabs(ModelRc::new(VecModel::from(rows)));
     app.set_active_tab_idx(s.active_tab_idx.map(|i| i as i32).unwrap_or(-1));
+    sync_broadcast_props(app, s);
 }
 
 fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
@@ -8040,6 +8181,7 @@ fn sync_sftp_ui(app: &AppWindow, s: &AppState) {
     app.set_sftp_remote_selected_count(r_sel_count);
     app.set_sftp_remote_selected_size(format_bytes(r_sel_bytes).into());
     app.set_sftp_remote_selected_label(r_sel_label.into());
+    app.set_sftp_remote_selected_is_file(r_sel_count == 1 && r_sel_files == 1 && r_sel_folders == 0);
 
     let mut active_cnt = 0usize;
     let mut done_cnt = 0usize;
@@ -8778,6 +8920,20 @@ fn sftp_handle_ctx_action(
                 app.invoke_sftp_download_selected();
             }
         }
+        "sftp:row_edit" => {
+            if pane == 1 && !is_dir && !path.is_empty() {
+                let mut s = st.borrow_mut();
+                if let Some(idx) = s.active_tab_idx {
+                    let parent_dir = match s.tabs.get(idx) {
+                        Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) => {
+                            ssh.sftp.remote_path.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    open_sftp_quick_editor(app, &mut s, idx, path, parent_dir, name);
+                }
+            }
+        }
         "sftp:row_rename" => {
             let mut s = st.borrow_mut();
             if let Some(idx) = s.active_tab_idx {
@@ -9272,6 +9428,16 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let del_kbd = if cfg!(target_os = "macos") { "Cmd+⌫" } else { "Del" };
             let rename_kbd = if cfg!(target_os = "macos") { "Cmd+Shift+R" } else { "F2" };
             let mut items = vec![ctx_hdr(&hdr)];
+            if pane == 1 && sel_cnt == 1 && !is_dir && !is_drive {
+                items.push(ctx_item_kbd(
+                    "sftp:row_edit",
+                    "View / Edit",
+                    "edit",
+                    "F4",
+                    false,
+                    !running,
+                ));
+            }
             if sel_cnt <= 1 && is_dir {
                 items.push(ctx_item("sftp:row_enter", "Enter folder", "folder", false, false));
             }
@@ -10096,6 +10262,735 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 }
             }
         });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_broadcast(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            toggle_broadcast_bar(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_broadcast_mode(move |live| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            {
+                let mut s = st.borrow_mut();
+                s.broadcast.live_mode = live;
+                s.broadcast.paused = false;
+                sync_broadcast_props(&app, &s);
+            }
+            if live {
+                app.invoke_focus_active_stage();
+            } else {
+                app.invoke_focus_broadcast_input();
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_broadcast_paused(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.broadcast.paused = !s.broadcast.paused;
+            sync_broadcast_props(&app, &s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_broadcast_target(move |tab_id| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let tid = tab_id.as_str();
+            let connected = s
+                .tabs
+                .iter()
+                .any(|t| t.tab_id == tid && t.is_ssh_like() && t.status_kind == 2);
+            if s.broadcast.selected_tab_ids.contains(tid) {
+                s.broadcast.selected_tab_ids.remove(tid);
+            } else if connected {
+                s.broadcast.selected_tab_ids.insert(tid.to_string());
+            }
+            refresh_tabs_model(&app, &s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_broadcast_select_preset(move |preset| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            match preset.as_str() {
+                "all" => {
+                    s.broadcast.selected_tab_ids = s
+                        .tabs
+                        .iter()
+                        .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                        .map(|t| t.tab_id.clone())
+                        .collect();
+                }
+                "active" => {
+                    let active_id = s
+                        .active_tab_idx
+                        .and_then(|i| s.tabs.get(i))
+                        .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                        .map(|t| t.tab_id.clone());
+                    s.broadcast.selected_tab_ids.clear();
+                    if let Some(tid) = active_id {
+                        s.broadcast.selected_tab_ids.insert(tid);
+                    }
+                }
+                "none" => {
+                    s.broadcast.selected_tab_ids.clear();
+                }
+                _ => {}
+            }
+            refresh_tabs_model(&app, &s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_broadcast_send_command(move |cmd| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            broadcast_send_command(&app, &mut s, cmd.as_str());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_broadcast_send_interrupt(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            broadcast_send_interrupt(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_broadcast_history_nav(move |dir| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            broadcast_history_step(&app, &mut s, dir);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_edit_selected_remote(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if let Some(idx) = s.active_tab_idx {
+                sftp_open_edit_for_active(&app, &mut s, idx);
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_edited(move |txt| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let raw = txt.as_str();
+            let dirty = raw != s.sftp_editor.original_text;
+            let uses_crlf = s.sftp_editor.uses_crlf;
+            s.sftp_editor.dirty = dirty;
+            app.set_sftp_editor_dirty(dirty);
+            app.set_sftp_editor_confirm_discard(false);
+            app.set_sftp_editor_error_msg("".into());
+            app.set_sftp_editor_meta_text(format_editor_meta(raw, uses_crlf).into());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_save(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            sftp_editor_save_requested(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_reload(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            sftp_editor_reload_requested(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_close(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            sftp_editor_request_close(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_discard(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            sftp_editor_confirm_discard(&app, &mut s);
+        });
+    }
+}
+
+fn format_copy_toast_message(text: &str) -> String {
+    let chars = text.chars().count();
+    let lines = text.lines().count().max(1);
+    if lines > 1 {
+        format!("Copied {lines} lines ({chars} characters) to clipboard.")
+    } else if chars == 1 {
+        "Copied 1 character to clipboard.".to_string()
+    } else {
+        format!("Copied {chars} characters to clipboard.")
+    }
+}
+
+fn copy_terminal_text_with_toast(app: &AppWindow, s: &mut AppState, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    match s.clipboard.set_text(text) {
+        Ok(()) => {
+            let msg = format_copy_toast_message(text);
+            app.set_status_text(msg.as_str().into());
+            push_toast(app, s, "ok", msg);
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            app.set_status_text(msg.as_str().into());
+            push_toast(app, s, "err", msg);
+        }
+    }
+}
+
+fn sync_broadcast_props(app: &AppWindow, s: &AppState) {
+    let mut targets = Vec::new();
+    let mut selected_count = 0i32;
+    let mut total_count = 0i32;
+    for tab in &s.tabs {
+        if !tab.is_ssh_like() {
+            continue;
+        }
+        let connected = tab.status_kind == 2;
+        if connected {
+            total_count += 1;
+        }
+        let selected = connected && s.broadcast.selected_tab_ids.contains(&tab.tab_id);
+        if selected {
+            selected_count += 1;
+        }
+        let host = if tab.session.conn_type.eq_ignore_ascii_case("serial") {
+            tab.session.serial_port.clone()
+        } else if tab.session.port != 22 {
+            format!("{}:{}", tab.session.host, tab.session.port)
+        } else {
+            tab.session.host.clone()
+        };
+        targets.push(BroadcastTargetRow {
+            tab_id: tab.tab_id.as_str().into(),
+            title: tab.session.name.as_str().into(),
+            host: host.into(),
+            status_kind: tab.status_kind,
+            selected,
+            connected,
+        });
+    }
+    let active_is_target = s
+        .active_tab_idx
+        .and_then(|i| s.tabs.get(i))
+        .is_some_and(|t| {
+            t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
+        });
+    app.set_broadcast_open(s.broadcast.open);
+    app.set_broadcast_live_mode(s.broadcast.live_mode);
+    app.set_broadcast_paused(s.broadcast.paused);
+    app.set_broadcast_targets(ModelRc::new(VecModel::from(targets)));
+    app.set_broadcast_selected_count(selected_count);
+    app.set_broadcast_total_count(total_count);
+    app.set_active_tab_is_broadcast_target(active_is_target);
+}
+
+fn toggle_broadcast_bar(app: &AppWindow, s: &mut AppState) {
+    let next = !s.broadcast.open;
+    s.broadcast.open = next;
+    if next {
+        s.broadcast.paused = false;
+        let has_valid = s.tabs.iter().any(|t| {
+            t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
+        });
+        if !has_valid {
+            s.broadcast.selected_tab_ids = s
+                .tabs
+                .iter()
+                .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                .map(|t| t.tab_id.clone())
+                .collect();
+        }
+    } else {
+        app.set_broadcast_targets_open(false);
+    }
+    s.force_ssh_redraw = true;
+    s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(40));
+    refresh_tabs_model(app, s);
+    if next && !s.broadcast.live_mode {
+        app.invoke_focus_broadcast_input();
+    } else if !next {
+        app.invoke_focus_active_stage();
+    }
+}
+
+fn collect_selected_broadcast_indices(s: &AppState) -> Vec<usize> {
+    s.tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn broadcast_history_navigate(
+    history: &[String],
+    history_idx: &mut Option<usize>,
+    dir: i32,
+) -> Option<String> {
+    if history.is_empty() {
+        return None;
+    }
+    if dir < 0 {
+        let next_idx = match *history_idx {
+            None => history.len() - 1,
+            Some(i) => i.saturating_sub(1),
+        };
+        *history_idx = Some(next_idx);
+        return history.get(next_idx).cloned();
+    }
+    if dir > 0 {
+        return match *history_idx {
+            None => None,
+            Some(i) if i + 1 < history.len() => {
+                *history_idx = Some(i + 1);
+                history.get(i + 1).cloned()
+            }
+            Some(_) => {
+                *history_idx = None;
+                Some(String::new())
+            }
+        };
+    }
+    None
+}
+
+fn broadcast_history_step(app: &AppWindow, s: &mut AppState, dir: i32) {
+    if let Some(next_cmd) =
+        broadcast_history_navigate(&s.broadcast.history, &mut s.broadcast.history_idx, dir)
+    {
+        app.set_broadcast_cmd_text(next_cmd.into());
+    }
+}
+
+fn broadcast_send_command(app: &AppWindow, s: &mut AppState, raw_cmd: &str) {
+    let cmd = raw_cmd.trim_end_matches(['\r', '\n']);
+    if cmd.is_empty() {
+        return;
+    }
+    let targets = collect_selected_broadcast_indices(s);
+    if targets.is_empty() {
+        push_toast(
+            app,
+            s,
+            "warn",
+            "No connected target tabs selected for broadcast.",
+        );
+        return;
+    }
+    let payload = format!("{cmd}\r").into_bytes();
+    for idx in &targets {
+        send_bytes_to_tab(s, *idx, payload.clone());
+    }
+    if s.broadcast.history.last().map(String::as_str) != Some(cmd) {
+        s.broadcast.history.push(cmd.to_string());
+        if s.broadcast.history.len() > 50 {
+            let excess = s.broadcast.history.len() - 50;
+            s.broadcast.history.drain(..excess);
+        }
+    }
+    s.broadcast.history_idx = None;
+    app.set_broadcast_cmd_text("".into());
+    let msg = format!("Broadcast command sent to {} tab(s).", targets.len());
+    app.set_status_text(msg.as_str().into());
+    push_toast(app, s, "ok", msg);
+}
+
+fn broadcast_send_interrupt(app: &AppWindow, s: &mut AppState) {
+    let targets = collect_selected_broadcast_indices(s);
+    if targets.is_empty() {
+        push_toast(
+            app,
+            s,
+            "warn",
+            "No connected target tabs selected for broadcast.",
+        );
+        return;
+    }
+    for idx in &targets {
+        send_bytes_to_tab(s, *idx, vec![0x03]);
+    }
+    let msg = format!("Sent Ctrl+C interrupt to {} tab(s).", targets.len());
+    app.set_status_text(msg.as_str().into());
+    push_toast(app, s, "info", msg);
+}
+
+fn send_live_or_active_bytes(s: &mut AppState, active_idx: usize, bytes: Vec<u8>) {
+    let active_in_broadcast = s.broadcast.open
+        && s.broadcast.live_mode
+        && !s.broadcast.paused
+        && s.tabs.get(active_idx).is_some_and(|t| {
+            t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
+        });
+    if active_in_broadcast {
+        let targets = collect_selected_broadcast_indices(s);
+        if !targets.is_empty() {
+            for idx in targets {
+                send_bytes_to_tab(s, idx, bytes.clone());
+            }
+            return;
+        }
+    }
+    send_bytes_to_tab(s, active_idx, bytes);
+}
+
+fn normalize_editor_text(raw: &str) -> (String, bool) {
+    let uses_crlf = raw.contains("\r\n");
+    let normalized = if uses_crlf {
+        raw.replace("\r\n", "\n")
+    } else {
+        raw.to_string()
+    };
+    (normalized, uses_crlf)
+}
+
+fn restore_editor_line_endings(text: &str, uses_crlf: bool) -> String {
+    if uses_crlf {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_editor_meta(text: &str, uses_crlf: bool) -> String {
+    let lines = if text.is_empty() {
+        1
+    } else {
+        text.split('\n').count()
+    };
+    let eol = if uses_crlf { "CRLF" } else { "LF" };
+    let byte_len = restore_editor_line_endings(text, uses_crlf).len() as u64;
+    format!("UTF-8 · {eol} · {lines} line(s) · {}", format_bytes(byte_len))
+}
+
+fn sftp_open_edit_for_active(app: &AppWindow, s: &mut AppState, active_idx: usize) -> bool {
+    let target = match s.tabs.get(active_idx) {
+        Some(TabRuntime {
+            backend: TabBackend::Ssh(ssh),
+            ..
+        }) if ssh.sftp.open && ssh.sftp.remote_selected.len() == 1 => {
+            ssh.sftp.remote_selected.iter().next().and_then(|sel_path| {
+                ssh.sftp
+                    .remote_entries
+                    .iter()
+                    .find(|e| e.path == *sel_path && !e.is_dir)
+                    .map(|e| (e.path.clone(), ssh.sftp.remote_path.clone(), e.name.clone()))
+            })
+        }
+        _ => None,
+    };
+    if let Some((remote_path, parent_dir, file_name)) = target {
+        open_sftp_quick_editor(app, s, active_idx, remote_path, parent_dir, file_name);
+        true
+    } else {
+        false
+    }
+}
+
+fn open_sftp_quick_editor(
+    app: &AppWindow,
+    s: &mut AppState,
+    tab_idx: usize,
+    remote_path: String,
+    parent_dir: String,
+    file_name: String,
+) {
+    let Some(tab) = s.tabs.get(tab_idx) else {
+        return;
+    };
+    let TabBackend::Ssh(ssh) = &tab.backend else {
+        return;
+    };
+    if !ssh.sftp.running {
+        push_toast(
+            app,
+            s,
+            "warn",
+            "Start the SFTP channel first to view or edit remote files.",
+        );
+        return;
+    }
+    let Some(handle) = &ssh.sftp.handle else {
+        push_toast(app, s, "warn", "SFTP channel handle is not ready.");
+        return;
+    };
+    let tab_id = tab.tab_id.clone();
+    let mode_label = ssh.sftp.mode_label.clone();
+    handle.request_read_text_file(&remote_path, MAX_QUICK_EDIT_BYTES);
+
+    s.sftp_editor = SftpEditorState {
+        tab_id,
+        remote_path: remote_path.clone(),
+        parent_dir,
+        file_name: file_name.clone(),
+        original_text: String::new(),
+        uses_crlf: false,
+        dirty: false,
+        loading: true,
+        saving: false,
+        pending_reload: false,
+    };
+    app.set_sftp_editor_file_name(file_name.into());
+    app.set_sftp_editor_remote_path(remote_path.into());
+    app.set_sftp_editor_mode_label(mode_label.into());
+    app.set_sftp_editor_content("".into());
+    app.set_sftp_editor_dirty(false);
+    app.set_sftp_editor_loading(true);
+    app.set_sftp_editor_saving(false);
+    app.set_sftp_editor_confirm_discard(false);
+    app.set_sftp_editor_error_msg("".into());
+    app.set_sftp_editor_meta_text("Loading...".into());
+    app.set_show_sftp_editor_modal(true);
+}
+
+fn handle_sftp_editor_loaded(
+    app: &AppWindow,
+    s: &mut AppState,
+    tab_id: &str,
+    remote_path: &str,
+    content: String,
+) {
+    if !app.get_show_sftp_editor_modal()
+        || s.sftp_editor.tab_id != tab_id
+        || s.sftp_editor.remote_path != remote_path
+    {
+        return;
+    }
+    let (normalized, uses_crlf) = normalize_editor_text(&content);
+    let meta = format_editor_meta(&normalized, uses_crlf);
+    s.sftp_editor.original_text = normalized.clone();
+    s.sftp_editor.uses_crlf = uses_crlf;
+    s.sftp_editor.dirty = false;
+    s.sftp_editor.loading = false;
+    s.sftp_editor.saving = false;
+    s.sftp_editor.pending_reload = false;
+    app.set_sftp_editor_content(normalized.into());
+    app.set_sftp_editor_dirty(false);
+    app.set_sftp_editor_loading(false);
+    app.set_sftp_editor_saving(false);
+    app.set_sftp_editor_confirm_discard(false);
+    app.set_sftp_editor_error_msg("".into());
+    app.set_sftp_editor_meta_text(meta.into());
+    app.invoke_focus_sftp_editor();
+}
+
+fn handle_sftp_editor_load_error(
+    app: &AppWindow,
+    s: &mut AppState,
+    tab_id: &str,
+    remote_path: &str,
+    error: String,
+) {
+    if !app.get_show_sftp_editor_modal()
+        || s.sftp_editor.tab_id != tab_id
+        || s.sftp_editor.remote_path != remote_path
+    {
+        return;
+    }
+    s.sftp_editor.loading = false;
+    s.sftp_editor.saving = false;
+    s.sftp_editor.pending_reload = false;
+    app.set_sftp_editor_loading(false);
+    app.set_sftp_editor_saving(false);
+    app.set_sftp_editor_meta_text("Load failed".into());
+    app.set_sftp_editor_error_msg(error.as_str().into());
+    push_toast(app, s, "err", error);
+}
+
+fn handle_sftp_editor_saved(
+    app: &AppWindow,
+    s: &mut AppState,
+    tab_id: &str,
+    remote_path: &str,
+) {
+    let fname = if s.sftp_editor.file_name.is_empty() {
+        remote_path.to_string()
+    } else {
+        s.sftp_editor.file_name.clone()
+    };
+    if app.get_show_sftp_editor_modal()
+        && s.sftp_editor.tab_id == tab_id
+        && s.sftp_editor.remote_path == remote_path
+    {
+        let current = app.get_sftp_editor_content().to_string();
+        let meta = format_editor_meta(&current, s.sftp_editor.uses_crlf);
+        s.sftp_editor.original_text = current;
+        s.sftp_editor.dirty = false;
+        s.sftp_editor.saving = false;
+        app.set_sftp_editor_dirty(false);
+        app.set_sftp_editor_saving(false);
+        app.set_sftp_editor_confirm_discard(false);
+        app.set_sftp_editor_error_msg("".into());
+        app.set_sftp_editor_meta_text(meta.into());
+    }
+    let msg = format!("Saved '{fname}'.");
+    app.set_status_text(msg.as_str().into());
+    push_toast(app, s, "ok", msg);
+}
+
+fn handle_sftp_editor_save_error(
+    app: &AppWindow,
+    s: &mut AppState,
+    tab_id: &str,
+    remote_path: &str,
+    error: String,
+) {
+    if app.get_show_sftp_editor_modal()
+        && s.sftp_editor.tab_id == tab_id
+        && s.sftp_editor.remote_path == remote_path
+    {
+        s.sftp_editor.saving = false;
+        app.set_sftp_editor_saving(false);
+        app.set_sftp_editor_error_msg(error.as_str().into());
+    }
+    push_toast(app, s, "err", error);
+}
+
+fn sftp_editor_save_requested(app: &AppWindow, s: &mut AppState) {
+    if !app.get_show_sftp_editor_modal() || s.sftp_editor.loading || s.sftp_editor.saving || !s.sftp_editor.dirty {
+        return;
+    }
+    let text = app.get_sftp_editor_content().to_string();
+    let encoded = restore_editor_line_endings(&text, s.sftp_editor.uses_crlf).into_bytes();
+    let tab_id = s.sftp_editor.tab_id.clone();
+    let remote_path = s.sftp_editor.remote_path.clone();
+    let parent_dir = s.sftp_editor.parent_dir.clone();
+    let handle = s
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == tab_id)
+        .and_then(|t| match &t.backend {
+            TabBackend::Ssh(ssh) if ssh.sftp.running => ssh.sftp.handle.clone(),
+            _ => None,
+        });
+    let Some(h) = handle else {
+        let msg = "SFTP channel is closed; cannot save file.".to_string();
+        app.set_sftp_editor_error_msg(msg.as_str().into());
+        push_toast(app, s, "err", msg);
+        return;
+    };
+    s.sftp_editor.saving = true;
+    app.set_sftp_editor_saving(true);
+    app.set_sftp_editor_confirm_discard(false);
+    app.set_sftp_editor_error_msg("".into());
+    h.request_write_text_file(&remote_path, &parent_dir, encoded);
+}
+
+fn sftp_editor_reload_requested(app: &AppWindow, s: &mut AppState) {
+    if !app.get_show_sftp_editor_modal() || s.sftp_editor.loading || s.sftp_editor.saving {
+        return;
+    }
+    if s.sftp_editor.dirty && !app.get_sftp_editor_confirm_discard() {
+        s.sftp_editor.pending_reload = true;
+        app.set_sftp_editor_confirm_discard(true);
+        return;
+    }
+    s.sftp_editor.pending_reload = false;
+    app.set_sftp_editor_confirm_discard(false);
+    let tab_id = s.sftp_editor.tab_id.clone();
+    let remote_path = s.sftp_editor.remote_path.clone();
+    let handle = s
+        .tabs
+        .iter()
+        .find(|t| t.tab_id == tab_id)
+        .and_then(|t| match &t.backend {
+            TabBackend::Ssh(ssh) if ssh.sftp.running => ssh.sftp.handle.clone(),
+            _ => None,
+        });
+    let Some(h) = handle else {
+        app.set_sftp_editor_error_msg("SFTP channel is closed.".into());
+        return;
+    };
+    s.sftp_editor.loading = true;
+    app.set_sftp_editor_loading(true);
+    app.set_sftp_editor_error_msg("".into());
+    app.set_sftp_editor_meta_text("Reloading...".into());
+    h.request_read_text_file(&remote_path, MAX_QUICK_EDIT_BYTES);
+}
+
+fn sftp_editor_close_now(app: &AppWindow, s: &mut AppState) {
+    s.sftp_editor = SftpEditorState::default();
+    app.set_sftp_editor_confirm_discard(false);
+    app.set_sftp_editor_dirty(false);
+    app.set_sftp_editor_loading(false);
+    app.set_sftp_editor_saving(false);
+    app.set_sftp_editor_content("".into());
+    app.set_sftp_editor_error_msg("".into());
+    app.set_show_sftp_editor_modal(false);
+}
+
+fn sftp_editor_request_close(app: &AppWindow, s: &mut AppState) {
+    if s.sftp_editor.saving {
+        return;
+    }
+    if s.sftp_editor.dirty && !app.get_sftp_editor_confirm_discard() {
+        s.sftp_editor.pending_reload = false;
+        app.set_sftp_editor_confirm_discard(true);
+        return;
+    }
+    sftp_editor_close_now(app, s);
+}
+
+fn sftp_editor_confirm_discard(app: &AppWindow, s: &mut AppState) {
+    if s.sftp_editor.pending_reload {
+        s.sftp_editor.dirty = false;
+        app.set_sftp_editor_dirty(false);
+        sftp_editor_reload_requested(app, s);
+    } else {
+        sftp_editor_close_now(app, s);
     }
 }
 
@@ -11641,5 +12536,65 @@ mod ui_tests {
         assert!(!entries[0].2);
         assert_eq!(entries[1].1, "subdir");
         assert!(entries[1].2);
+    }
+
+    #[test]
+    fn format_copy_toast_message_summarizes_without_leaking_text() {
+        let single = super::format_copy_toast_message("super-secret-token");
+        assert_eq!(single, "Copied 18 characters to clipboard.");
+        assert!(!single.contains("secret"));
+
+        let one_char = super::format_copy_toast_message("x");
+        assert_eq!(one_char, "Copied 1 character to clipboard.");
+
+        let multi = super::format_copy_toast_message("line1\nline2\nline3");
+        assert_eq!(multi, "Copied 3 lines (17 characters) to clipboard.");
+        assert!(!multi.contains("line1"));
+    }
+
+    #[test]
+    fn broadcast_history_navigation_steps_back_and_forward_cleanly() {
+        let history = vec!["uptime".to_string(), "df -h".to_string()];
+        let mut idx = None;
+        assert_eq!(
+            super::broadcast_history_navigate(&history, &mut idx, -1).as_deref(),
+            Some("df -h")
+        );
+        assert_eq!(idx, Some(1));
+        assert_eq!(
+            super::broadcast_history_navigate(&history, &mut idx, -1).as_deref(),
+            Some("uptime")
+        );
+        assert_eq!(idx, Some(0));
+        // Clamps at oldest entry
+        assert_eq!(
+            super::broadcast_history_navigate(&history, &mut idx, -1).as_deref(),
+            Some("uptime")
+        );
+        assert_eq!(
+            super::broadcast_history_navigate(&history, &mut idx, 1).as_deref(),
+            Some("df -h")
+        );
+        // Stepping past newest clears back to empty draft
+        assert_eq!(
+            super::broadcast_history_navigate(&history, &mut idx, 1).as_deref(),
+            Some("")
+        );
+        assert_eq!(idx, None);
+    }
+
+    #[test]
+    fn sftp_editor_line_ending_preservation_and_meta_work() {
+        let (norm_lf, crlf_false) = super::normalize_editor_text("a=1\nb=2\n");
+        assert!(!crlf_false);
+        assert_eq!(norm_lf, "a=1\nb=2\n");
+        assert_eq!(super::restore_editor_line_endings(&norm_lf, crlf_false), "a=1\nb=2\n");
+        assert_eq!(super::format_editor_meta(&norm_lf, crlf_false), "UTF-8 · LF · 3 line(s) · 8 B");
+
+        let (norm_crlf, crlf_true) = super::normalize_editor_text("a=1\r\nb=2");
+        assert!(crlf_true);
+        assert_eq!(norm_crlf, "a=1\nb=2");
+        assert_eq!(super::restore_editor_line_endings(&norm_crlf, crlf_true), "a=1\r\nb=2");
+        assert_eq!(super::format_editor_meta(&norm_crlf, crlf_true), "UTF-8 · CRLF · 2 line(s) · 8 B");
     }
 }

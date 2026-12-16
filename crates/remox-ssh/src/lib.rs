@@ -19,8 +19,8 @@ pub use serial::{
 };
 pub use sftp::{
     build_elevated_sftp_command, join_remote_path, normalize_remote_dir, sanitize_entry_name,
-    validate_sudo_account, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle,
-    TransferDirection, TransferProgress,
+    validate_sudo_account, validate_text_file_bytes, SftpAccessMode, SftpEntry, SftpEvent,
+    SftpSessionHandle, TransferDirection, TransferProgress, MAX_QUICK_EDIT_BYTES,
 };
 pub use telnet::{TelnetConnectConfig, TelnetEvent, TelnetNegotiator, TelnetSessionHandle};
 pub use terminal::{
