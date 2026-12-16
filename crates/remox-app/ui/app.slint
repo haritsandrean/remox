@@ -1,6 +1,6 @@
 import { ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
-    Theme, RemoxButton, RemoxIconButton, RemoxInput, ThemeSwitch, KbdChip,
+    Theme, RemoxButton, RemoxIconButton, RemoxThemeToggle, RemoxInput, ThemeSwitch, KbdChip,
     SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
     SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow
 } from "theme.slint";
@@ -748,6 +748,10 @@ export component AppWindow inherits Window {
                     background: transparent;
                 }
 
+                RemoxThemeToggle {
+                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    clicked => { root.toggle-ui-theme(); }
+                }
                 RemoxIconButton {
                     width: 30px;
                     height: 28px;
@@ -851,41 +855,6 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
-                        Rectangle {
-                            width: theme-pill.preferred-width;
-                            height: 24px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 7px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            background: theme-ta.has-hover ? Theme.surface : transparent;
-                            animate background { duration: Theme.motion-fast; easing: ease-out; }
-                            theme-pill := HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 8px;
-                                spacing: 5px;
-                                Image {
-                                    width: 12px;
-                                    height: 12px;
-                                    y: (parent.height - self.height) / 2;
-                                    source: Theme.light-mode
-                                        ? @image-url("../assets/icons/moon.svg")
-                                        : @image-url("../assets/icons/sun.svg");
-                                    colorize: theme-ta.has-hover ? Theme.text : Theme.muted;
-                                }
-                                Text {
-                                    text: Theme.light-mode ? "Dark mode" : "Light mode";
-                                    color: theme-ta.has-hover ? Theme.text : Theme.muted;
-                                    font-size: 11px;
-                                    font-weight: 500;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            theme-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.toggle-ui-theme(); }
-                            }
-                        }
                         RemoxIconButton {
                             width: 26px;
                             height: 26px;
@@ -973,7 +942,7 @@ export component AppWindow inherits Window {
                         padding-top: 4px;
                         padding-bottom: 4px;
 
-                        Rectangle {
+                        filter-bar := Rectangle {
                             height: 30px;
                             horizontal-stretch: 1;
                             border-radius: 8px;
@@ -981,13 +950,15 @@ export component AppWindow inherits Window {
                             border-width: 1px;
                             border-color: Theme.line-soft;
 
+                            property <length> seg-w: (self.width - 4px) / 3;
+                            property <int> flt-idx: root.sidebar-filter == "favorites" ? 1
+                                : root.sidebar-filter == "recent" ? 2 : 0;
+
                             Rectangle {
-                                property <int> flt-idx: root.sidebar-filter == "favorites" ? 1
-                                    : root.sidebar-filter == "recent" ? 2 : 0;
-                                x: 2px + self.flt-idx * ((parent.width - 4px) / 3);
+                                x: 2px + filter-bar.flt-idx * filter-bar.seg-w;
                                 y: 2px;
-                                width: (parent.width - 4px) / 3;
-                                height: parent.height - 4px;
+                                width: filter-bar.seg-w;
+                                height: filter-bar.height - 4px;
                                 border-radius: 6px;
                                 background: Theme.accent-tint;
                                 border-width: 1px;
@@ -995,32 +966,36 @@ export component AppWindow inherits Window {
                                 animate x { duration: Theme.motion-normal; easing: ease-out; }
                             }
 
-                            HorizontalLayout {
-                                padding: 2px;
-                                spacing: 0px;
-
-                                for flt in [
-                                    { key: "all", label: "All" },
-                                    { key: "favorites", label: "Favorites" },
-                                    { key: "recent", label: "Recent" }
-                                ] : Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 6px;
-                                    background: (root.sidebar-filter != flt.key && flt-ta.has-hover) ? Theme.surface : transparent;
-                                    Text {
-                                        text: flt.label;
-                                        color: root.sidebar-filter == flt.key ? Theme.accent2 : Theme.muted;
-                                        font-size: 11px;
-                                        font-weight: root.sidebar-filter == flt.key ? 600 : 500;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    flt-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            root.sidebar-filter = flt.key;
-                                            root.filter-changed(flt.key);
-                                        }
+                            for flt[idx] in [
+                                { key: "all", label: "All" },
+                                { key: "favorites", label: "Favorites" },
+                                { key: "recent", label: "Recent" }
+                            ] : Rectangle {
+                                x: 2px + idx * filter-bar.seg-w;
+                                y: 2px;
+                                width: filter-bar.seg-w;
+                                height: filter-bar.height - 4px;
+                                border-radius: 6px;
+                                background: (root.sidebar-filter != flt.key && flt-ta.has-hover) ? Theme.surface : transparent;
+                                animate background { duration: Theme.motion-fast; easing: ease-out; }
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: flt.label;
+                                    color: root.sidebar-filter == flt.key ? Theme.accent2 : (flt-ta.has-hover ? Theme.text : Theme.muted);
+                                    font-size: 11px;
+                                    font-weight: root.sidebar-filter == flt.key ? 600 : 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    animate color { duration: Theme.motion-fast; easing: ease-out; }
+                                }
+                                flt-ta := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.sidebar-filter = flt.key;
+                                        root.filter-changed(flt.key);
                                     }
                                 }
                             }

@@ -313,6 +313,70 @@ export component RemoxIconButton inherits Rectangle {
     }
 }
 
+export component RemoxThemeToggle inherits Rectangle {
+    callback clicked();
+    callback hover-tip(bool, string, length, length);
+
+    width: 30px;
+    height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    clip: true;
+    background: ta.has-hover ? Theme.surface2 : transparent;
+    animate background { duration: Theme.motion-fast; easing: ease-out; }
+
+    property <duration> icon-dur: Theme.reduced-motion ? 0ms : 240ms;
+
+    // Sun icon shown in dark mode; animates out with rotation and slide when switching to light mode.
+    Image {
+        width: Theme.light-mode ? 9px : 15px;
+        height: Theme.light-mode ? 9px : 15px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (Theme.light-mode ? 10px : 0px) + (ta.pressed ? 1px : 0px);
+        opacity: Theme.light-mode ? 0.0 : 1.0;
+        transform-rotation: Theme.light-mode ? 90deg : 0deg;
+        source: @image-url("../assets/icons/sun.svg");
+        colorize: ta.has-hover ? #f6c453 : Theme.muted;
+        animate width, height, y, opacity, transform-rotation, colorize {
+            duration: root.icon-dur;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+    }
+
+    // Moon icon shown in light mode; animates in with counter-rotation and slide when switching to light mode.
+    Image {
+        width: Theme.light-mode ? 15px : 9px;
+        height: Theme.light-mode ? 15px : 9px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (Theme.light-mode ? 0px : -10px) + (ta.pressed ? 1px : 0px);
+        opacity: Theme.light-mode ? 1.0 : 0.0;
+        transform-rotation: Theme.light-mode ? 0deg : -90deg;
+        source: @image-url("../assets/icons/moon.svg");
+        colorize: ta.has-hover ? Theme.accent2 : Theme.muted;
+        animate width, height, y, opacity, transform-rotation, colorize {
+            duration: root.icon-dur;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+            root.hover-tip(false, "", 0px, 0px);
+        }
+        changed has-hover => {
+            root.hover-tip(
+                self.has-hover,
+                Theme.light-mode ? "Switch to dark mode" : "Switch to light mode",
+                self.absolute-position.x + self.width / 2,
+                self.absolute-position.y + self.height + 6px
+            );
+        }
+    }
+}
+
 export component RemoxInput inherits Rectangle {
     in-out property <string> text: "";
     in property <string> placeholder-text: "";

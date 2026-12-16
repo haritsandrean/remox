@@ -120,11 +120,13 @@ component ProtoSegBar inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
 
+    property <length> seg-w: (self.width - 6px) / 5;
+
     // Sliding active tab pill (beUI Tabs pattern)
     Rectangle {
-        x: 3px + root.active-idx * ((parent.width - 6px) / 5);
+        x: 3px + root.active-idx * root.seg-w;
         y: 3px;
-        width: (parent.width - 6px) / 5;
+        width: root.seg-w;
         height: parent.height - 6px;
         border-radius: 6px;
         background: Theme.grad;
@@ -133,34 +135,38 @@ component ProtoSegBar inherits Rectangle {
         animate x { duration: Theme.motion-normal; easing: ease-out; }
     }
 
-    HorizontalLayout {
-        padding: 3px;
-        spacing: 0px;
-
-        for p in [
-            { id: "ssh", label: "SSH" },
-            { id: "telnet", label: "Telnet" },
-            { id: "serial", label: "Serial" },
-            { id: "rdp", label: "RDP" },
-            { id: "vnc", label: "VNC" },
-        ] : Rectangle {
-            horizontal-stretch: 1;
-            background: transparent;
-            Text {
-                text: p.label;
-                color: root.value == p.id ? #ffffff : (seg-ta.has-hover ? Theme.text : Theme.muted);
-                font-size: 12px;
-                font-weight: root.value == p.id ? 600 : 500;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                animate color { duration: Theme.motion-fast; easing: ease-out; }
-            }
-            seg-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.value = p.id;
-                    root.changed(p.id);
-                }
+    for p[idx] in [
+        { id: "ssh", label: "SSH" },
+        { id: "telnet", label: "Telnet" },
+        { id: "serial", label: "Serial" },
+        { id: "rdp", label: "RDP" },
+        { id: "vnc", label: "VNC" },
+    ] : Rectangle {
+        x: 3px + idx * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: root.height - 6px;
+        border-radius: 6px;
+        background: (root.value != p.id && seg-ta.has-hover) ? Theme.surface2 : transparent;
+        animate background { duration: Theme.motion-fast; easing: ease-out; }
+        Text {
+            width: 100%;
+            height: 100%;
+            text: p.label;
+            color: root.value == p.id ? #ffffff : (seg-ta.has-hover ? Theme.text : Theme.muted);
+            font-size: 12px;
+            font-weight: root.value == p.id ? 600 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            animate color { duration: Theme.motion-fast; easing: ease-out; }
+        }
+        seg-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+            clicked => {
+                root.value = p.id;
+                root.changed(p.id);
             }
         }
     }
