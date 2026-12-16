@@ -50,7 +50,7 @@ png = "0.18"
 rand = "0.10"
 regex = "1"
 rsa = "0.10.0-rc.18"
-russh = { version = "=0.64.0", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh = { version = "=0.65.1", default-features = false, features = ["flate2", "ring", "rsa"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
