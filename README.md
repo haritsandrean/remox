@@ -27,12 +27,12 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 
 ## Features
 
-- **Session & Workspace Management:** Folder organization, Favorites, Recent sessions, live search, Quick Connect, Command Palette (`Ctrl+Shift+P`), dark and light themes, split terminal views, focus mode, and workspace tab recovery.
-- **SSH, Telnet & Serial/COM:** GPU/software terminal emulator powered by `alacritty_terminal`, optional session logging, root/device elevation (`sudo`, `su`, `enable`), Telnet/network device auto-login, per-session OpenSSH `-o` algorithm overrides (`KexAlgorithms`, `HostKeyAlgorithms`, `Ciphers`, `MACs`), keyboard-interactive/MFA prompts, and SSH agent forwarding (`-A`).
-- **Integrated Dual-Pane SFTP:** Side-by-side local (`This PC`) and remote panes over the active SSH connection, interactive breadcrumbs, recursive directory upload/download queue, Follow Terminal CWD, and privilege switching (`sudo`/`su`).
+- **Session & Workspace Management:** Folder organization, Favorites, Recent Connections on the Welcome Screen, live search, Quick Connect, Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), centralized Settings (`Ctrl+,` / `Cmd+,`), dark and light themes, split terminal views, focus mode, and workspace tab recovery.
+- **SSH, Telnet & Serial/COM:** GPU/software terminal emulator powered by `alacritty_terminal`, SSH ProxyJump / bastion chaining (`-J`, up to 3 hops), live SSH Port Forwarding (`-L`, `-R`, `-D` SOCKS5), multi-tab Broadcast Command, optional session logging, root/device elevation (`sudo`, `su`, `enable`), Telnet/network device auto-login, per-session OpenSSH `-o` algorithm overrides (`KexAlgorithms`, `HostKeyAlgorithms`, `Ciphers`, `MACs`), keyboard-interactive/MFA prompts, and SSH agent forwarding (`-A`).
+- **Integrated Dual-Pane SFTP:** Side-by-side local (`This PC`) and remote panes over the active SSH connection, interactive breadcrumbs, drag-and-drop and recursive directory upload/download queue, Quick View / Edit text editor (`Ctrl+S` / `Cmd+S`), Follow Terminal CWD, and privilege switching (`sudo`/`su`).
 - **Native RDP Client:** Embedded IronRDP tab with clipboard sync, dynamic display resizing, TOFU certificate pinning (`rdp_known_certs.json`), local `.\username` workgroup resolution, and local drive redirection (`RDPDR`).
 - **Native VNC Client:** RFB 3.3–5.0 (Raw, CopyRect, RRE, Tight, TightPNG, ZRLE), RealVNC `RA2`/`RA2_256` encryption with signature/fingerprint verification (`vnc_known_hosts.json`), `VeNCrypt`, Apple ARD, scaling modes (`Fit`, `Actual`, `Remote`), Send Keys, and two-way clipboard.
-- **Encrypted Credential Vault & Migration:** Master-password encrypted `vault.dat` and profile storage under `%USERPROFILE%\.netshell\` (Windows) or `~/.netshell/` (macOS/Linux), plus JSON import/export and SecureCRT / MobaXterm session import.
+- **Encrypted Credential Vault & Migration:** Master-password encrypted `vault.dat` with configurable inactivity auto-lock timeout, in-place credential editing, delete confirmation with session usage tracking, password visibility toggle, profile storage under `%USERPROFILE%\.netshell\` (Windows) or `~/.netshell/` (macOS/Linux), plus JSON import/export and SecureCRT / MobaXterm session import.
 
 ## Workspace Layout
 
@@ -84,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/
 Pin a specific release version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.1.4
+curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.1.5
 ```
 
 Install from an already-downloaded local DMG (or export `GITHUB_TOKEN` when pulling from a private repository):

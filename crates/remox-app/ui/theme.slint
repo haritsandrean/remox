@@ -18,6 +18,14 @@ export struct CredRow {
     id: string,
     name: string,
     subtitle: string,
+    usage-count: int,
+}
+
+export struct RecentSessionRow {
+    id: string,
+    name: string,
+    subtitle: string,
+    proto: string,
 }
 
 export struct SnippetRow {
@@ -315,6 +323,7 @@ export component RemoxInput inherits Rectangle {
     in property <image> icon;
     in property <string> font-family: "";
     out property <bool> has-text-focus: inp.has-focus;
+    private property <bool> reveal-secret: false;
     callback edited(string);
     callback accepted();
 
@@ -386,7 +395,7 @@ export component RemoxInput inherits Rectangle {
                     selection-foreground-color: Theme.text;
                     font-size: 12.5px;
                     font-family: root.font-family;
-                    input-type: root.input-type;
+                    input-type: (root.input-type == InputType.password && !root.reveal-secret) ? InputType.password : InputType.text;
                     single-line: true;
                     vertical-alignment: center;
                     cursor-position-changed(pos) => {
@@ -404,6 +413,27 @@ export component RemoxInput inherits Rectangle {
                     }
                     accepted => { root.accepted(); }
                 }
+            }
+        }
+
+        if root.input-type == InputType.password : Rectangle {
+            width: 24px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 5px;
+            background: eye-ta.has-hover ? Theme.surface2 : transparent;
+            animate background { duration: Theme.motion-fast; easing: ease-out; }
+            Image {
+                width: 14px;
+                height: 14px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.reveal-secret ? @image-url("../assets/icons/eye-off.svg") : @image-url("../assets/icons/eye.svg");
+                colorize: root.reveal-secret ? Theme.accent2 : Theme.faint;
+            }
+            eye-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.reveal-secret = !root.reveal-secret; }
             }
         }
     }

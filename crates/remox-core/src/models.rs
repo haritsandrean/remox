@@ -327,6 +327,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub credentials_collapsed: bool,
     #[serde(default)]
+    pub vault_auto_lock_mins: Option<u32>,
+    #[serde(default)]
     pub snippets: Vec<Snippet>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

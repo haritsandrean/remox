@@ -71,6 +71,7 @@ pub enum AppShortcut {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    Settings,
 }
 
 /// Keputusan apakah keystroke ditangani shell UI atau diteruskan ke sesi remote.
@@ -145,6 +146,7 @@ fn classify_terminal_shortcut_platform(
             (_, PhysicalKey::Digit(0) | PhysicalKey::Numpad(0)) => {
                 KeyDecision::App(AppShortcut::ZoomReset)
             }
+            (false, PhysicalKey::Comma) => KeyDecision::App(AppShortcut::Settings),
             _ => KeyDecision::PassToRemote,
         };
     }
@@ -176,6 +178,7 @@ fn classify_terminal_shortcut_platform(
         }
         (false, PhysicalKey::Tab) => KeyDecision::App(AppShortcut::NextTab),
         (true, PhysicalKey::Tab) => KeyDecision::App(AppShortcut::PrevTab),
+        (false, PhysicalKey::Comma) => KeyDecision::App(AppShortcut::Settings),
         _ => KeyDecision::PassToRemote,
     }
 }
@@ -494,6 +497,15 @@ mod tests {
         assert_eq!(
             classify_terminal_shortcut_platform(true, false, false, false, PhysicalKey::Char('w'), true),
             KeyDecision::PassToRemote
+        );
+        // Cmd+, di macOS dan Ctrl+, di non-macOS membuka Settings.
+        assert_eq!(
+            classify_terminal_shortcut_platform(false, false, false, true, PhysicalKey::Comma, true),
+            KeyDecision::App(AppShortcut::Settings)
+        );
+        assert_eq!(
+            classify_terminal_shortcut_platform(true, false, false, false, PhysicalKey::Comma, false),
+            KeyDecision::App(AppShortcut::Settings)
         );
     }
 }

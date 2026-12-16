@@ -9,7 +9,7 @@ on:
       version:
         description: 'Package version (without leading v)'
         required: false
-        default: '0.1.0-beta.1'
+        default: '0.1.5'
 
 permissions:
   contents: write
@@ -137,7 +137,7 @@ jobs:
 
           ### Downloads
           - **Windows (x64, tested):** Per-user NSIS installer (`*-Setup.exe`) and portable ZIP (`*-portable.zip`), verified with `SHA256SUMS.txt`.
-          - **macOS (arm64, Apple Silicon, ad-hoc signed):** Disk image (`*-macOS-arm64.dmg`), verified with `SHA256SUMS-macOS-arm64.txt`. Install in one command:
+          - **macOS (arm64, Apple Silicon, tested, ad-hoc signed):** Disk image (`*-macOS-arm64.dmg`), verified with `SHA256SUMS-macOS-arm64.txt`. Install in one command:
             ```bash
             curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash
             ```

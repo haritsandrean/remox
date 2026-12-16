@@ -2,12 +2,12 @@ import { ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
     Theme, RemoxButton, RemoxIconButton, RemoxInput, ThemeSwitch, KbdChip,
     SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
-    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow
+    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow
 } from "theme.slint";
-export { Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem, SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow }
+export { Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem, SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow }
 import {
     QuickConnectModal, SessionEditorModal, VaultUnlockModal, CredentialModal, HostKeyModal,
-    MfaModal, PasteReviewModal, ImportModal, AboutModal, FolderActionModal,
+    MfaModal, PasteReviewModal, ImportModal, AboutModal, SettingsModal, FolderActionModal,
     CommandPaletteModal, ContextMenuOverlay, QuitConfirmModal
 } from "modals.slint";
 import { SftpWorkspace, SftpAccessModal, SftpPromptModal, SftpFileEditorModal } from "sftp.slint";
@@ -66,6 +66,7 @@ export component AppWindow inherits Window {
     in-out property <string> selected-session-id: "";
     in-out property <[CredRow]> cred-rows: [];
     in-out property <[SnippetRow]> snippet-rows: [];
+    in-out property <[RecentSessionRow]> recent-sessions: [];
 
     // Workspace recovery
     in-out property <int> recovery-count: 0;
@@ -132,6 +133,13 @@ export component AppWindow inherits Window {
     in-out property <string> perf-badge: "UI p95: 0.0 ms";
     in-out property <string> term-theme-label: "Graphite";
     in-out property <string> data-dir-display: "";
+    in-out property <string> app-version: "v0.1.0";
+    in-out property <bool> cursor-blink-enabled: true;
+    in-out property <int> vault-auto-lock-mins: 0;
+    in-out property <bool> auto-log-enabled: false;
+    in-out property <bool> log-timestamps-enabled: true;
+    in-out property <string> log-dir-text: "";
+    in-out property <string> editing-cred-id: "";
 
     // Modal visibility
     in-out property <bool> show-quick-connect: false;
@@ -143,6 +151,8 @@ export component AppWindow inherits Window {
     in-out property <bool> show-paste-modal: false;
     in-out property <bool> show-import-modal: false;
     in-out property <bool> show-about-modal: false;
+    in-out property <bool> show-settings-modal: false;
+    in-out property <int> settings-active-tab: 0;
     in-out property <bool> show-folder-modal: false;
     in-out property <string> folder-modal-mode: "new";
     in-out property <string> folder-modal-target: "";
@@ -437,6 +447,15 @@ export component AppWindow inherits Window {
     callback vault-lock();
     callback vault-add-cred();
     callback vault-delete-cred(string);
+    callback vault-start-edit-cred(string);
+    callback vault-cancel-edit-cred();
+    callback vault-browse-cred-key-file();
+    callback set-cursor-blink(bool);
+    callback set-vault-auto-lock(int);
+    callback set-auto-log(bool);
+    callback set-log-timestamps(bool);
+    callback browse-log-dir();
+    callback reset-terminal-font();
     callback hostkey-decide(int); // 0 = reject, 1 = once, 2 = pin
     callback mfa-submit();
     callback mfa-cancel();
@@ -906,7 +925,7 @@ export component AppWindow inherits Window {
                                 bordered: true;
                                 icon: @image-url("../assets/icons/bolt.svg");
                                 icon-size: 16px;
-                                tooltip: "Quick connect (Ctrl+Shift+Q)";
+                                tooltip: root.is-macos ? "Quick connect (Cmd+Shift+Q)" : "Quick connect (Ctrl+Shift+Q)";
                                 hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                 clicked => { root.show-quick-connect = true; }
                             }
@@ -2076,19 +2095,88 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                if root.recent-sessions.length > 0 : Rectangle {
+                                    width: min(460px, parent.width - 48px);
+                                    background: Theme.panel;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: "RECENT CONNECTIONS";
+                                            color: Theme.faint;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.7px;
+                                        }
+                                        for rec in root.recent-sessions : Rectangle {
+                                            height: 34px;
+                                            border-radius: 7px;
+                                            background: rec-ta.has-hover ? Theme.surface2 : Theme.surface;
+                                            animate background { duration: Theme.motion-fast; easing: ease-out; }
+                                            rec-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.open-session(rec.id); }
+                                            }
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 8px;
+                                                Rectangle {
+                                                    width: 44px;
+                                                    height: 20px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 5px;
+                                                    background: Theme.accent-tint;
+                                                    Text {
+                                                        text: rec.proto;
+                                                        color: Theme.accent2;
+                                                        font-size: 10px;
+                                                        font-weight: 700;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: rec.name;
+                                                    color: Theme.text;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: rec.subtitle;
+                                                    color: Theme.muted;
+                                                    font-size: 11px;
+                                                    font-family: Theme.mono-font;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    horizontal-alignment: right;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 HorizontalLayout {
                                     alignment: center;
                                     spacing: 10px;
                                     Text { text: "Quick connect"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
-                                    KbdChip { text: "Ctrl+Shift+Q"; }
+                                    KbdChip { text: root.is-macos ? "Cmd+Shift+Q" : "Ctrl+Shift+Q"; }
                                     Text { text: "Find"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
-                                    KbdChip { text: "Ctrl+Shift+F"; }
+                                    KbdChip { text: root.is-macos ? "Cmd+F" : "Ctrl+Shift+F"; }
+                                    Text { text: "Settings"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
+                                    KbdChip { text: root.is-macos ? "Cmd+," : "Ctrl+,"; }
                                     Text { text: "Tabs"; color: Theme.faint; font-size: 12px; vertical-alignment: center; }
-                                    KbdChip { text: "Ctrl+Tab"; }
+                                    KbdChip { text: root.is-macos ? "Cmd+Shift+]" : "Ctrl+Tab"; }
                                 }
 
                                 Text {
-                                    text: "Remox Preview · Native Rust Desktop Client";
+                                    text: "Remox " + root.app-version + " · Native Rust Desktop Client";
                                     color: Theme.faint;
                                     font-size: 11px;
                                     horizontal-alignment: center;
@@ -2873,12 +2961,24 @@ export component AppWindow inherits Window {
                                     RemoxButton {
                                         width: 100%;
                                         height: 30px;
-                                        text: "Command palette (Ctrl+Shift+P)";
+                                        text: root.is-macos ? "Command palette (Cmd+Shift+P)" : "Command palette (Ctrl+Shift+P)";
                                         has-icon: true;
                                         icon: @image-url("../assets/icons/search.svg");
                                         clicked => {
                                             root.settings-open = false;
                                             root.open-command-palette();
+                                        }
+                                    }
+                                    RemoxButton {
+                                        width: 100%;
+                                        height: 30px;
+                                        text: root.is-macos ? "All settings... (Cmd+,)" : "All settings... (Ctrl+,)";
+                                        has-icon: true;
+                                        icon: @image-url("../assets/icons/settings.svg");
+                                        clicked => {
+                                            root.settings-open = false;
+                                            root.settings-active-tab = 0;
+                                            root.show-settings-modal = true;
                                         }
                                     }
                                 }
@@ -3376,6 +3476,7 @@ export component AppWindow inherits Window {
         open: root.show-cred-modal;
         status-msg: root.vault-status-msg;
         credentials: root.cred-rows;
+        editing-cred-id <=> root.editing-cred-id;
         new-cred-name <=> root.new-cred-name;
         new-cred-user <=> root.new-cred-user;
         new-cred-auth <=> root.new-cred-auth;
@@ -3386,6 +3487,9 @@ export component AppWindow inherits Window {
         lock-vault => { root.vault-lock(); }
         add-credential => { root.vault-add-cred(); }
         delete-credential(cid) => { root.vault-delete-cred(cid); }
+        start-edit-credential(cid) => { root.vault-start-edit-cred(cid); }
+        cancel-edit-credential => { root.vault-cancel-edit-cred(); }
+        browse-cred-key-file => { root.vault-browse-cred-key-file(); }
     }
 
     HostKeyModal {
@@ -3441,13 +3545,45 @@ export component AppWindow inherits Window {
 
     AboutModal {
         open: root.show-about-modal;
+        version-text: root.app-version;
         data-dir-text: root.data-dir-display;
         renderer-text: root.renderer-badge;
         dpi-text: root.dpi-badge;
         perf-text: root.perf-badge;
-        renderer-pref: root.renderer-pref;
-        set-renderer-pref(pref) => { root.set-renderer-pref(pref); }
+        open-settings => {
+            root.settings-active-tab = 0;
+            root.show-settings-modal = true;
+        }
         close-requested => { root.show-about-modal = false; }
+    }
+
+    SettingsModal {
+        open: root.show-settings-modal;
+        active-tab <=> root.settings-active-tab;
+        light-mode: Theme.light-mode;
+        term-theme-label: root.term-theme-label;
+        term-font-size-label: root.term-font-size-label;
+        cursor-blink: root.cursor-blink-enabled;
+        reduced-motion-enabled: root.reduced-motion-enabled;
+        vault-auto-lock-mins <=> root.vault-auto-lock-mins;
+        auto-log-enabled: root.auto-log-enabled;
+        log-timestamps-enabled: root.log-timestamps-enabled;
+        log-dir-text: root.log-dir-text;
+        renderer-text: root.renderer-badge;
+        renderer-pref <=> root.renderer-pref;
+        toggle-ui-theme => { root.toggle-ui-theme(); }
+        cycle-terminal-theme => { root.cycle-terminal-theme(); }
+        adjust-terminal-font(d) => { root.adjust-terminal-font(d); }
+        reset-terminal-font => { root.reset-terminal-font(); }
+        set-cursor-blink(v) => { root.set-cursor-blink(v); }
+        set-reduced-motion(v) => { root.apply-reduced-motion-changed(v); }
+        set-vault-auto-lock(m) => { root.set-vault-auto-lock(m); }
+        set-auto-log(v) => { root.set-auto-log(v); }
+        set-log-timestamps(v) => { root.set-log-timestamps(v); }
+        browse-log-dir => { root.browse-log-dir(); }
+        open-logs-dir => { root.open-session-logs(); }
+        set-renderer-pref(p) => { root.set-renderer-pref(p); }
+        close-requested => { root.show-settings-modal = false; }
     }
 
     pal-modal := CommandPaletteModal {

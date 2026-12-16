@@ -1,6 +1,6 @@
 import { ListView, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
-    Theme, RemoxButton, RemoxIconButton, RemoxInput, RemoxTextArea, ThemeCheckBox,
+    Theme, RemoxButton, RemoxIconButton, RemoxInput, RemoxTextArea, ThemeCheckBox, ThemeSwitch,
     CredRow, MfaPromptRow, PaletteRow, CtxMenuItem, KbdChip, QuitSessionRow,
     JumpHostOption, TunnelRuleRow
 } from "theme.slint";
@@ -2250,12 +2250,16 @@ export component VaultUnlockModal inherits ModalShell {
 
 export component CredentialModal inherits ModalShell {
     heading: "Credentials";
-    card-width: 500px;
+    card-width: 540px;
     has-icon: true;
     header-icon: @image-url("../assets/icons/key.svg");
 
     in property <string> status-msg: "";
     in property <[CredRow]> credentials: [];
+    in-out property <string> editing-cred-id: "";
+    in-out property <string> confirm-delete-id: "";
+    in-out property <string> confirm-delete-name: "";
+    in-out property <int> confirm-delete-usage: 0;
     in-out property <string> new-cred-name: "";
     in-out property <string> new-cred-user: "";
     in-out property <string> new-cred-auth: "password"; // password | key
@@ -2266,6 +2270,9 @@ export component CredentialModal inherits ModalShell {
     callback lock-vault();
     callback add-credential();
     callback delete-credential(string);
+    callback start-edit-credential(string);
+    callback cancel-edit-credential();
+    callback browse-cred-key-file();
 
     VerticalLayout {
         spacing: 10px;
@@ -2301,16 +2308,21 @@ export component CredentialModal inherits ModalShell {
                 height: 30px;
                 has-icon: true;
                 icon: @image-url("../assets/icons/lock.svg");
-                clicked => { root.lock-vault(); }
+                clicked => {
+                    root.confirm-delete-id = "";
+                    root.lock-vault();
+                }
             }
         }
 
         if root.credentials.length > 0 : ListView {
-            height: min(140px, root.credentials.length * 40px);
+            height: min(148px, root.credentials.length * 40px);
             for c in root.credentials : Rectangle {
                 height: 36px;
-                background: Theme.surface;
+                background: root.editing-cred-id == c.id ? Theme.accent-tint : Theme.surface;
                 border-radius: 7px;
+                border-width: root.editing-cred-id == c.id ? 1px : 0px;
+                border-color: Theme.accent;
                 HorizontalLayout {
                     padding-left: 10px;
                     padding-right: 8px;
@@ -2330,17 +2342,96 @@ export component CredentialModal inherits ModalShell {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
+                    if c.usage-count > 0 : Rectangle {
+                        width: usage-lbl.preferred-width + 12px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 5px;
+                        background: Theme.accent-tint;
+                        usage-lbl := Text {
+                            text: c.usage-count + (c.usage-count == 1 ? " session" : " sessions");
+                            color: Theme.accent2;
+                            font-size: 10.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    RemoxButton {
+                        text: "Edit";
+                        height: 26px;
+                        y: (parent.height - self.height) / 2;
+                        primary: root.editing-cred-id == c.id;
+                        clicked => {
+                            root.confirm-delete-id = "";
+                            root.start-edit-credential(c.id);
+                        }
+                    }
                     RemoxButton {
                         text: "Delete";
                         height: 26px;
                         y: (parent.height - self.height) / 2;
-                        clicked => { root.delete-credential(c.id); }
+                        clicked => {
+                            root.confirm-delete-id = c.id;
+                            root.confirm-delete-name = c.name;
+                            root.confirm-delete-usage = c.usage-count;
+                        }
                     }
                 }
             }
         }
 
-        SectionHeading { text: "NEW CREDENTIAL"; }
+        if root.confirm-delete-id != "" : Rectangle {
+            background: Theme.red-tint;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.red;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text {
+                    text: root.confirm-delete-usage > 0
+                        ? ("Delete credential '" + root.confirm-delete-name + "'? " + root.confirm-delete-usage + " saved session(s) reference this credential and will fail to authenticate until updated.")
+                        : ("Delete credential '" + root.confirm-delete-name + "' from encrypted vault?");
+                    color: Theme.text;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    height: 28px;
+                    alignment: end;
+                    spacing: 8px;
+                    RemoxButton {
+                        text: "Cancel";
+                        height: 28px;
+                        clicked => { root.confirm-delete-id = ""; }
+                    }
+                    RemoxButton {
+                        text: "Confirm delete";
+                        danger: true;
+                        height: 28px;
+                        clicked => {
+                            root.delete-credential(root.confirm-delete-id);
+                            root.confirm-delete-id = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 24px;
+            alignment: space-between;
+            SectionHeading {
+                text: root.editing-cred-id != "" ? "EDIT CREDENTIAL" : "NEW CREDENTIAL";
+                vertical-alignment: center;
+            }
+            if root.editing-cred-id != "" : RemoxButton {
+                text: "Cancel edit";
+                height: 24px;
+                clicked => { root.cancel-edit-credential(); }
+            }
+        }
 
         HorizontalLayout {
             height: 34px;
@@ -2367,22 +2458,30 @@ export component CredentialModal inherits ModalShell {
 
         if root.new-cred-auth != "key" : RemoxInput {
             text <=> root.new-cred-pass;
-            placeholder-text: "Password";
+            placeholder-text: root.editing-cred-id != "" ? "New password (leave blank to keep current)" : "Password";
             input-type: InputType.password;
             accepted => { root.add-credential(); }
         }
 
-        if root.new-cred-auth == "key" : HorizontalLayout {
-            height: 34px;
+        if root.new-cred-auth == "key" : VerticalLayout {
             spacing: 8px;
-            RemoxInput {
-                text <=> root.new-cred-key-file;
-                placeholder-text: "~/.ssh/id_ed25519";
-                font-family: Theme.mono-font;
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+                RemoxInput {
+                    text <=> root.new-cred-key-file;
+                    placeholder-text: "~/.ssh/id_ed25519";
+                    font-family: Theme.mono-font;
+                }
+                RemoxButton {
+                    text: "Browse...";
+                    height: 34px;
+                    clicked => { root.browse-cred-key-file(); }
+                }
             }
             RemoxInput {
                 text <=> root.new-cred-key-pass;
-                placeholder-text: "Passphrase (optional)";
+                placeholder-text: root.editing-cred-id != "" ? "New passphrase (leave blank to keep current)" : "Passphrase (optional)";
                 input-type: InputType.password;
                 accepted => { root.add-credential(); }
             }
@@ -2394,11 +2493,20 @@ export component CredentialModal inherits ModalShell {
             height: 34px;
             alignment: end;
             spacing: 8px;
-            RemoxButton { text: "Close"; clicked => { root.close-requested(); } }
             RemoxButton {
-                text: "Save credential";
+                text: "Close";
+                clicked => {
+                    root.confirm-delete-id = "";
+                    root.close-requested();
+                }
+            }
+            RemoxButton {
+                text: root.editing-cred-id != "" ? "Update credential" : "Save credential";
                 primary: true;
-                clicked => { root.add-credential(); }
+                clicked => {
+                    root.confirm-delete-id = "";
+                    root.add-credential();
+                }
             }
         }
     }
@@ -2775,7 +2883,7 @@ export component ImportModal inherits ModalShell {
                     clicked => { root.run-dry(); }
                 }
                 RemoxButton {
-                    text: root.format == "netshell" ? "Import to Remox Preview" : "Merge Imported Sessions";
+                    text: root.format == "netshell" ? "Import to Remox" : "Merge Imported Sessions";
                     primary: true;
                     clicked => { root.apply-import(); }
                 }
@@ -2857,12 +2965,12 @@ export component AboutModal inherits ModalShell {
     has-icon: true;
     header-icon: @image-url("../assets/icons/info.svg");
 
+    in property <string> version-text: "";
     in property <string> data-dir-text: "";
     in property <string> renderer-text: "";
     in property <string> dpi-text: "";
     in property <string> perf-text: "";
-    in-out property <string> renderer-pref: "software";
-    callback set-renderer-pref(string);
+    callback open-settings();
 
     VerticalLayout {
         spacing: 10px;
@@ -2880,7 +2988,8 @@ export component AboutModal inherits ModalShell {
             VerticalBox {
                 padding: 10px;
                 Text {
-                    text: "Data folder : " + root.data-dir-text
+                    text: "Version     : " + root.version-text
+                        + "\nData folder : " + root.data-dir-text
                         + "\nRenderer    : " + root.renderer-text
                         + "\nDisplay     : " + root.dpi-text
                         + "\nFrame p95   : " + root.perf-text
@@ -2892,32 +3001,319 @@ export component AboutModal inherits ModalShell {
                 }
             }
         }
-        HorizontalLayout {
-            height: 30px;
-            spacing: 8px;
-            FieldLabel { text: "Renderer (next launch):"; vertical-alignment: center; }
-            ChoiceChip {
-                label: "Software";
-                selected: root.renderer-pref != "gpu";
-                clicked => { root.set-renderer-pref("software"); }
-            }
-            ChoiceChip {
-                label: "GPU";
-                selected: root.renderer-pref == "gpu";
-                clicked => { root.set-renderer-pref("gpu"); }
-            }
-        }
-        Text {
-            text: "Software uses ~50 MB RAM and is forced automatically inside RDP sessions. GPU uses OpenGL (FemtoVG, higher RAM) with automatic fallback to Software if GPU init fails. Applies after restart.";
-            color: Theme.muted;
-            font-size: 11px;
-            wrap: word-wrap;
-        }
         Rectangle { height: 1px; background: Theme.line-soft; }
         HorizontalLayout {
             height: 34px;
             alignment: end;
+            spacing: 8px;
+            RemoxButton {
+                text: "Settings...";
+                has-icon: true;
+                icon: @image-url("../assets/icons/settings.svg");
+                clicked => {
+                    root.close-requested();
+                    root.open-settings();
+                }
+            }
             RemoxButton { text: "Close"; primary: true; clicked => { root.close-requested(); } }
+        }
+    }
+}
+
+export component SettingsModal inherits ModalShell {
+    heading: "Settings";
+    card-width: 580px;
+    has-icon: true;
+    header-icon: @image-url("../assets/icons/settings.svg");
+
+    in-out property <int> active-tab: 0; // 0=Appearance & Terminal, 1=Security & Logging, 2=Performance
+    in property <bool> light-mode: false;
+    in property <string> term-theme-label: "Graphite";
+    in property <string> term-font-size-label: "13 pt";
+    in property <bool> cursor-blink: true;
+    in property <bool> reduced-motion-enabled: false;
+    in-out property <int> vault-auto-lock-mins: 0;
+    in property <bool> auto-log-enabled: false;
+    in property <bool> log-timestamps-enabled: true;
+    in property <string> log-dir-text: "";
+    in property <string> renderer-text: "";
+    in-out property <string> renderer-pref: "software";
+
+    callback toggle-ui-theme();
+    callback cycle-terminal-theme();
+    callback adjust-terminal-font(int);
+    callback reset-terminal-font();
+    callback set-cursor-blink(bool);
+    callback set-reduced-motion(bool);
+    callback set-vault-auto-lock(int);
+    callback set-auto-log(bool);
+    callback set-log-timestamps(bool);
+    callback browse-log-dir();
+    callback open-logs-dir();
+    callback set-renderer-pref(string);
+
+    VerticalLayout {
+        spacing: 12px;
+
+        // Top segmented tabs
+        HorizontalLayout {
+            height: 32px;
+            spacing: 6px;
+            for item in [
+                { id: 0, label: "Appearance & Terminal" },
+                { id: 1, label: "Security & Logging" },
+                { id: 2, label: "Performance" },
+            ] : ChoiceChip {
+                horizontal-stretch: 1;
+                label: item.label;
+                selected: root.active-tab == item.id;
+                clicked => { root.active-tab = item.id; }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+
+        if root.active-tab == 0 : VerticalLayout {
+            spacing: 10px;
+            SectionHeading { text: "INTERFACE & TERMINAL"; }
+
+            HorizontalLayout {
+                height: 34px;
+                alignment: space-between;
+                FieldLabel { text: "UI Theme"; vertical-alignment: center; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ChoiceChip {
+                        label: "Dark";
+                        selected: !root.light-mode;
+                        clicked => {
+                            if (root.light-mode) { root.toggle-ui-theme(); }
+                        }
+                    }
+                    ChoiceChip {
+                        label: "Light";
+                        selected: root.light-mode;
+                        clicked => {
+                            if (!root.light-mode) { root.toggle-ui-theme(); }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                alignment: space-between;
+                FieldLabel { text: "Terminal color scheme"; vertical-alignment: center; }
+                RemoxButton {
+                    text: root.term-theme-label + " (Switch)";
+                    height: 30px;
+                    clicked => { root.cycle-terminal-theme(); }
+                }
+            }
+
+            HorizontalLayout {
+                height: 34px;
+                alignment: space-between;
+                FieldLabel { text: "Terminal font size"; vertical-alignment: center; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    RemoxButton { text: "A-"; height: 28px; clicked => { root.adjust-terminal-font(-1); } }
+                    Text {
+                        text: root.term-font-size-label;
+                        color: Theme.text;
+                        font-size: 12px;
+                        font-family: Theme.mono-font;
+                        vertical-alignment: center;
+                        width: 48px;
+                        horizontal-alignment: center;
+                    }
+                    RemoxButton { text: "A+"; height: 28px; clicked => { root.adjust-terminal-font(1); } }
+                    RemoxButton { text: "Reset"; height: 28px; ghost: true; clicked => { root.reset-terminal-font(); } }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                alignment: space-between;
+                Text {
+                    text: "Blinking terminal cursor";
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+                ThemeSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.cursor-blink;
+                    toggled(v) => { root.set-cursor-blink(v); }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                alignment: space-between;
+                Text {
+                    text: "Reduced motion (disable transitions)";
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+                ThemeSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.reduced-motion-enabled;
+                    toggled(v) => { root.set-reduced-motion(v); }
+                }
+            }
+        }
+
+        if root.active-tab == 1 : VerticalLayout {
+            spacing: 10px;
+            SectionHeading { text: "CREDENTIAL VAULT SECURITY"; }
+
+            VerticalLayout {
+                spacing: 6px;
+                FieldLabel { text: "Auto-lock Credential Vault after inactivity"; }
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 6px;
+                    for opt in [
+                        { mins: 0, label: "Off" },
+                        { mins: 5, label: "5 min" },
+                        { mins: 15, label: "15 min" },
+                        { mins: 30, label: "30 min" },
+                        { mins: 60, label: "60 min" },
+                    ] : ChoiceChip {
+                        label: opt.label;
+                        selected: root.vault-auto-lock-mins == opt.mins;
+                        clicked => {
+                            root.vault-auto-lock-mins = opt.mins;
+                            root.set-vault-auto-lock(opt.mins);
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+            SectionHeading { text: "SESSION TRANSCRIPT LOGGING"; }
+
+            HorizontalLayout {
+                height: 32px;
+                alignment: space-between;
+                Text {
+                    text: "Automatically record new terminal sessions";
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+                ThemeSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.auto-log-enabled;
+                    toggled(v) => { root.set-auto-log(v); }
+                }
+            }
+
+            HorizontalLayout {
+                height: 32px;
+                alignment: space-between;
+                Text {
+                    text: "Prepend ISO timestamps to log lines";
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+                ThemeSwitch {
+                    y: (parent.height - self.height) / 2;
+                    checked: root.log-timestamps-enabled;
+                    toggled(v) => { root.set-log-timestamps(v); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                FieldLabel { text: "Session logs directory"; }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 7px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: root.log-dir-text != "" ? root.log-dir-text : "Default data/logs folder";
+                            color: Theme.muted;
+                            font-size: 11.5px;
+                            font-family: Theme.mono-font;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 8px;
+                    RemoxButton {
+                        text: "Browse...";
+                        height: 30px;
+                        clicked => { root.browse-log-dir(); }
+                    }
+                    RemoxButton {
+                        text: "Open folder";
+                        height: 30px;
+                        has-icon: true;
+                        icon: @image-url("../assets/icons/folder.svg");
+                        clicked => { root.open-logs-dir(); }
+                    }
+                }
+            }
+        }
+
+        if root.active-tab == 2 : VerticalLayout {
+            spacing: 10px;
+            SectionHeading { text: "GRAPHICS RENDERER"; }
+
+            HorizontalLayout {
+                height: 32px;
+                alignment: space-between;
+                FieldLabel { text: "Active renderer"; vertical-alignment: center; }
+                Text {
+                    text: root.renderer-text;
+                    color: Theme.accent2;
+                    font-size: 12px;
+                    font-family: Theme.mono-font;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                FieldLabel { text: "Preferred mode (next launch):"; vertical-alignment: center; }
+                ChoiceChip {
+                    label: "Software";
+                    selected: root.renderer-pref != "gpu";
+                    clicked => { root.set-renderer-pref("software"); }
+                }
+                ChoiceChip {
+                    label: "GPU";
+                    selected: root.renderer-pref == "gpu";
+                    clicked => { root.set-renderer-pref("gpu"); }
+                }
+            }
+
+            Text {
+                text: "Software uses minimal RAM (~50 MB) and is enforced automatically inside RDP sessions. GPU uses FemtoVG (OpenGL on Windows/Linux, Metal via wgpu on macOS) with automatic fallback to Software if GPU initialization fails. Restart Remox to apply renderer changes.";
+                color: Theme.muted;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+        HorizontalLayout {
+            height: 34px;
+            alignment: end;
+            RemoxButton { text: "Done"; primary: true; clicked => { root.close-requested(); } }
         }
     }
 }

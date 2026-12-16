@@ -643,6 +643,7 @@ struct AppState {
     pending_resize_deadline: Option<Instant>,
     suppress_resize_until: Option<Instant>,
     last_tick: Instant,
+    last_activity_at: Instant,
     frame_times_ms: VecDeque<f64>,
     last_perf_badge_at: Instant,
     last_perf_badge_text: String,
@@ -730,6 +731,7 @@ fn init_app_runtime(
     initial_scale: f32,
 ) -> Rc<RefCell<AppState>> {
     app.set_is_macos(cfg!(target_os = "macos"));
+    app.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     app.set_renderer_badge(renderer_badge.into());
     let saved_pref = match store.settings.renderer.as_deref() {
         Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "femtovg" | "metal") => "gpu",
@@ -787,6 +789,11 @@ fn init_app_runtime(
     app.set_export_dest_path(default_export_dir.to_string_lossy().as_ref().into());
 
     let cursor_blink_enabled = store.settings.cursor_blink.unwrap_or(true);
+    app.set_cursor_blink_enabled(cursor_blink_enabled);
+    app.set_vault_auto_lock_mins(store.settings.vault_auto_lock_mins.unwrap_or(0) as i32);
+    app.set_auto_log_enabled(store.settings.auto_log.unwrap_or(true));
+    app.set_log_timestamps_enabled(store.settings.log_timestamps.unwrap_or(true));
+    app.set_log_dir_text(store.default_log_dir().to_string_lossy().as_ref().into());
     let (rdp_prefetch_tx, rdp_prefetch_rx) = mpsc::unbounded_channel();
     let startup_dot_hosts: Vec<String> = store
         .sessions
@@ -818,6 +825,7 @@ fn init_app_runtime(
         pending_resize_deadline: Some(Instant::now() + Duration::from_millis(80)),
         suppress_resize_until: None,
         last_tick: Instant::now(),
+        last_activity_at: Instant::now(),
         frame_times_ms: VecDeque::with_capacity(128),
         last_perf_badge_at: Instant::now(),
         last_perf_badge_text: String::new(),
@@ -882,7 +890,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(g) => g,
         None => {
             eprintln!(
-                "Remox Preview is already running on data directory {}.",
+                "Remox is already running on data directory {}.",
                 data_dir.display()
             );
             return Ok(());
@@ -1101,6 +1109,118 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
     {
         let app_weak = app.as_weak();
         let st = Rc::clone(state);
+        app.on_set_cursor_blink(move |enabled| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.cursor_blink_enabled = enabled;
+            s.cursor_blink_start = Instant::now();
+            s.last_cursor_blink_on = true;
+            s.force_ssh_redraw = true;
+            s.store.settings.cursor_blink = Some(enabled);
+            let _ = s.store.save_settings();
+            app.set_cursor_blink_enabled(enabled);
+            push_toast(
+                &app,
+                &mut s,
+                "info",
+                if enabled { "Cursor blink enabled." } else { "Cursor blink disabled." },
+            );
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_vault_auto_lock(move |mins| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let clamped = u32::try_from(mins).unwrap_or(0);
+            let mut s = st.borrow_mut();
+            s.store.settings.vault_auto_lock_mins = Some(clamped);
+            s.last_activity_at = Instant::now();
+            let _ = s.store.save_settings();
+            app.set_vault_auto_lock_mins(clamped as i32);
+            let msg = if clamped == 0 {
+                "Vault auto-lock disabled.".to_string()
+            } else {
+                format!("Vault auto-lock set to {clamped} min.")
+            };
+            push_toast(&app, &mut s, "info", msg);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_auto_log(move |enabled| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.store.settings.auto_log = Some(enabled);
+            let _ = s.store.save_settings();
+            app.set_auto_log_enabled(enabled);
+            push_toast(
+                &app,
+                &mut s,
+                "info",
+                if enabled {
+                    "Automatic session logging enabled for new tabs."
+                } else {
+                    "Automatic session logging disabled for new tabs."
+                },
+            );
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_log_timestamps(move |enabled| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.store.settings.log_timestamps = Some(enabled);
+            let _ = s.store.save_settings();
+            app.set_log_timestamps_enabled(enabled);
+            push_toast(
+                &app,
+                &mut s,
+                "info",
+                if enabled {
+                    "Log timestamps enabled."
+                } else {
+                    "Log timestamps disabled."
+                },
+            );
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_browse_log_dir(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            if let Some(dir) = pick_folder("Select Session Logs Directory") {
+                let mut s = st.borrow_mut();
+                let dir_str = dir.to_string_lossy().to_string();
+                s.store.settings.log_dir = Some(dir_str.clone());
+                let _ = s.store.save_settings();
+                app.set_log_dir_text(dir_str.as_str().into());
+                push_toast(&app, &mut s, "ok", "Session logs directory updated.");
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_reset_terminal_font(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            apply_terminal_font_zoom(&app, &mut s, 13.0);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
         app.on_open_vault_or_creds(move || {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
@@ -1176,6 +1296,9 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 app.set_show_import_modal(true);
             } else if id == "action:about" {
                 app.set_show_about_modal(true);
+            } else if id == "action:settings" {
+                app.set_settings_active_tab(0);
+                app.set_show_settings_modal(true);
             } else if id == "action:toggle_sidebar" {
                 app.invoke_toggle_sidebar();
             } else if id == "action:open_logs" {
@@ -1335,7 +1458,8 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     false,
                     false,
                 ),
-                ctx_item("app:palette", "Command palette", "settings", false, false),
+                ctx_item("app:palette", "Command palette", "search", false, false),
+                ctx_item("app:settings", "Settings...", "settings", false, false),
                 ctx_item("app:open_logs", "Open session logs folder", "folder", false, false),
                 ctx_item(
                     "app:theme",
@@ -1511,6 +1635,10 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     "app:quick_connect" => app.set_show_quick_connect(true),
                     "app:vault" => app.invoke_open_vault_or_creds(),
                     "app:palette" => app.invoke_open_command_palette(),
+                    "app:settings" => {
+                        app.set_settings_active_tab(0);
+                        app.set_show_settings_modal(true);
+                    }
                     "app:open_logs" => open_session_logs_for_app(&app, &mut st.borrow_mut(), false),
                     "app:theme" => app.invoke_toggle_ui_theme(),
                     "app:about" => app.set_show_about_modal(true),
@@ -3121,19 +3249,51 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_vault_lock(move || {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
-            if s.store.vault_exists {
-                s.store.vault = CredentialVault::open_from_path(&s.store.data_dir.join("vault.dat"))
-                    .unwrap_or_else(|_| CredentialVault::new());
-            } else {
-                s.store.vault = CredentialVault::new();
+            lock_vault_internal(&app, &mut s, None);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_vault_start_edit_cred(move |cid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let s = st.borrow();
+            if !s.store.vault.unlocked() {
+                return;
             }
-            s.pending_after_unlock = PendingAfterUnlock::None;
-            app.set_show_cred_modal(false);
-            app.set_vault_master_input("".into());
-            app.set_vault_confirm_input("".into());
-            refresh_vault_ui(&app, &s);
-            app.set_vault_status_msg("Vault locked and keys cleared from memory.".into());
-            push_toast(&app, &mut s, "info", "Vault locked.");
+            if let Some(c) = s.store.vault.get(cid.as_str()) {
+                app.set_editing_cred_id(c.id.as_str().into());
+                app.set_new_cred_name(c.name.as_str().into());
+                app.set_new_cred_user(c.username.as_str().into());
+                app.set_new_cred_auth(if c.auth_type == "key" { "key" } else { "password" }.into());
+                app.set_new_cred_pass("".into());
+                app.set_new_cred_key_file(c.key_file.as_str().into());
+                app.set_new_cred_key_pass("".into());
+                app.set_vault_status_msg(
+                    format!("Editing '{}'. Leave password blank to keep existing secret.", c.name).into(),
+                );
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_vault_cancel_edit_cred(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            clear_cred_form(&app);
+            app.set_vault_status_msg("".into());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_vault_browse_cred_key_file(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            if let Some(p) = pick_open_file("Select SSH Private Key", "Private Key Files (*)", "*") {
+                app.set_new_cred_key_file(p.to_string_lossy().as_ref().into());
+                app.set_new_cred_auth("key".into());
+            }
         });
     }
 
@@ -3144,9 +3304,10 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
             if !s.store.vault.unlocked() {
-                app.set_vault_status_msg("Unlock Vault before adding credentials.".into());
+                app.set_vault_status_msg("Unlock Vault before saving credentials.".into());
                 return;
             }
+            let editing_id = app.get_editing_cred_id().trim().to_string();
             let name = app.get_new_cred_name().trim().to_string();
             let user = app.get_new_cred_user().trim().to_string();
             let auth_type = if app.get_new_cred_auth().trim() == "key" {
@@ -3165,29 +3326,61 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 app.set_vault_status_msg("Private key path is required.".into());
                 return;
             }
-            let cred = remox_core::Credential {
-                id: Uuid::new_v4().to_string(),
-                name: name.clone(),
-                username: user,
-                auth_type,
-                password: pass.to_string(),
-                key_file,
-                key_pass: key_pass.to_string(),
-                notes: String::new(),
-                color: "#79c0ff".to_string(),
-            };
-            s.store.vault.credentials.push(cred);
+            let is_update = !editing_id.is_empty();
+            if is_update {
+                if let Some(existing) = s
+                    .store
+                    .vault
+                    .credentials
+                    .iter_mut()
+                    .find(|c| c.id == editing_id)
+                {
+                    existing.name = name.clone();
+                    existing.username = user;
+                    existing.auth_type = auth_type;
+                    if !pass.is_empty() {
+                        existing.password = pass.to_string();
+                    }
+                    existing.key_file = key_file;
+                    if !key_pass.is_empty() {
+                        existing.key_pass = key_pass.to_string();
+                    }
+                } else {
+                    app.set_vault_status_msg("Credential being edited was not found.".into());
+                    return;
+                }
+            } else {
+                let cred = remox_core::Credential {
+                    id: Uuid::new_v4().to_string(),
+                    name: name.clone(),
+                    username: user,
+                    auth_type,
+                    password: pass.to_string(),
+                    key_file,
+                    key_pass: key_pass.to_string(),
+                    notes: String::new(),
+                    color: "#79c0ff".to_string(),
+                };
+                s.store.vault.credentials.push(cred);
+            }
             match s.store.save_vault() {
                 Ok(()) => {
-                    app.set_new_cred_name("".into());
-                    app.set_new_cred_user("".into());
-                    app.set_new_cred_auth("password".into());
-                    app.set_new_cred_pass("".into());
-                    app.set_new_cred_key_file("".into());
-                    app.set_new_cred_key_pass("".into());
+                    clear_cred_form(&app);
                     refresh_vault_ui(&app, &s);
-                    app.set_vault_status_msg("Credential saved to encrypted vault.".into());
-                    push_toast(&app, &mut s, "ok", format!("Credential '{name}' saved."));
+                    let msg = if is_update {
+                        format!("Credential '{name}' updated.")
+                    } else {
+                        format!("Credential '{name}' saved.")
+                    };
+                    app.set_vault_status_msg(
+                        if is_update {
+                            "Credential updated in encrypted vault."
+                        } else {
+                            "Credential saved to encrypted vault."
+                        }
+                        .into(),
+                    );
+                    push_toast(&app, &mut s, "ok", msg);
                 }
                 Err(e) => app.set_vault_status_msg(e.into()),
             }
@@ -3203,12 +3396,16 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             if !s.store.vault.unlocked() {
                 return;
             }
+            if app.get_editing_cred_id().as_str() == cid.as_str() {
+                clear_cred_form(&app);
+            }
             s.store.vault.credentials.retain(|c| c.id != cid.as_str());
             if let Err(e) = s.store.save_vault() {
                 app.set_vault_status_msg(e.into());
             } else {
                 refresh_vault_ui(&app, &s);
                 app.set_vault_status_msg("Credential deleted from vault.".into());
+                push_toast(&app, &mut s, "info", "Credential deleted.");
             }
         });
     }
@@ -3604,7 +3801,7 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         app.set_recovery_dismissed(recovery_count == 0);
                         refresh_all_ui_models(&app, &s);
                         let summary_status = format!(
-                            "Import complete: {} profile(s) ready in Remox Preview.",
+                            "Import complete: {} profile(s) ready in Remox.",
                             summary.verified_sessions
                         );
                         app.set_status_text(summary_status.as_str().into());
@@ -3725,6 +3922,11 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         };
         let mut s = st.borrow_mut();
         match event {
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. }
+            | WindowEvent::MouseWheel { .. } => {
+                s.last_activity_at = Instant::now();
+                EventResult::Propagate
+            }
             WindowEvent::ModifiersChanged(mods) => {
                 s.modifiers = mods.state();
                 EventResult::Propagate
@@ -3830,6 +4032,9 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 let is_macos = cfg!(target_os = "macos");
                 let primary = is_primary_mod(ctrl, super_key, is_macos);
                 let pressed = key_ev.state == ElementState::Pressed;
+                if pressed {
+                    s.last_activity_at = Instant::now();
+                }
                 if *is_synthetic && pressed {
                     return EventResult::Propagate;
                 }
@@ -3901,6 +4106,11 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 if pressed && primary && shift && !alt && matches!(mapped, Some(PhysicalKey::Char('q' | 'Q'))) {
                     app.set_show_quick_connect(true);
+                    return EventResult::PreventDefault;
+                }
+                if pressed && primary && !shift && !alt && matches!(mapped, Some(PhysicalKey::Comma)) {
+                    app.set_settings_active_tab(0);
+                    app.set_show_settings_modal(true);
                     return EventResult::PreventDefault;
                 }
                 if pressed
@@ -4439,6 +4649,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                     s.store.vault = v;
                     s.store.vault_exists = true;
                     s.store.vault_damaged = false;
+                    s.last_activity_at = now;
                     app.set_vault_master_input("".into());
                     app.set_vault_confirm_input("".into());
                     app.set_se_error_msg("".into());
@@ -4454,6 +4665,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                     s.store.vault = v;
                     s.store.vault_exists = true;
                     s.store.vault_damaged = false;
+                    s.last_activity_at = now;
                     app.set_vault_master_input("".into());
                     app.set_vault_confirm_input("".into());
                     app.set_se_error_msg("".into());
@@ -4481,6 +4693,19 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     }
     for (host, netbios_name) in prefetched_names {
         let _ = s.store.record_rdp_server_name(&host, &netbios_name);
+    }
+
+    if should_auto_lock_vault(
+        s.store.vault.unlocked(),
+        s.store.settings.vault_auto_lock_mins,
+        now.duration_since(s.last_activity_at).as_secs(),
+    ) {
+        let mins = s.store.settings.vault_auto_lock_mins.unwrap_or(0);
+        lock_vault_internal(
+            app,
+            s,
+            Some(format!("Vault locked automatically after {mins} min inactivity.")),
+        );
     }
 
     // Drain event asinkron di seluruh tab (tab latar tetap memproses event status/log).
@@ -6765,6 +6990,10 @@ fn handle_ssh_app_shortcut(
         AppShortcut::ZoomReset => {
             apply_terminal_font_zoom(app, s, 14.0);
         }
+        AppShortcut::Settings => {
+            app.set_settings_active_tab(0);
+            app.set_show_settings_modal(true);
+        }
         _ => {}
     }
 }
@@ -7307,17 +7536,19 @@ fn sync_toast_model(app: &AppWindow, s: &AppState) {
 
 fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
     let q = query.trim().to_ascii_lowercase();
+    let is_macos = cfg!(target_os = "macos");
     let mut rows: Vec<PaletteRow> = Vec::new();
     let actions = [
-        ("action:new_session", "New session", "Session editor", "action"),
-        ("action:quick_connect", "Quick connect", "Ctrl+Shift+Q", "action"),
+        ("action:new_session", "New session", if is_macos { "Cmd+T" } else { "Ctrl+Shift+T" }, "action"),
+        ("action:quick_connect", "Quick connect", if is_macos { "Cmd+Shift+Q" } else { "Ctrl+Shift+Q" }, "action"),
+        ("action:settings", "Settings / Preferences", if is_macos { "Cmd+," } else { "Ctrl+," }, "action"),
         ("action:toggle_theme", "Toggle Light / Dark theme", "UI theme", "action"),
         ("action:toggle_motion", "Toggle Reduced motion", "Accessibility", "action"),
         ("action:renderer_software", "Renderer: Software (low RAM)", "Restart to apply", "action"),
         ("action:renderer_gpu", "Renderer: GPU (FemtoVG)", "Restart to apply", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
-        ("action:toggle_broadcast", "Toggle Broadcast Command", "Multi-server SSH", "action"),
+        ("action:toggle_broadcast", "Toggle Broadcast Command", if is_macos { "Cmd+Shift+B" } else { "Ctrl+Shift+B" }, "action"),
         ("action:open_logs", "Open session logs folder", "Session logs", "action"),
         ("action:import", "Import .netshell", "Migration", "action"),
         ("action:about", "About Remox", "Info", "action"),
@@ -7927,6 +8158,7 @@ fn any_modal_open(app: &AppWindow) -> bool {
         || app.get_show_paste_modal()
         || app.get_show_import_modal()
         || app.get_show_about_modal()
+        || app.get_show_settings_modal()
         || app.get_show_command_palette()
 }
 
@@ -7966,6 +8198,8 @@ fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
         app.set_show_quick_connect(false);
     } else if app.get_show_import_modal() {
         app.set_show_import_modal(false);
+    } else if app.get_show_settings_modal() {
+        app.set_show_settings_modal(false);
     } else if app.get_show_about_modal() {
         app.set_show_about_modal(false);
     }
@@ -8011,6 +8245,36 @@ fn refresh_sidebar_model(app: &AppWindow, s: &AppState) {
         .collect();
     app.set_sidebar_rows(ModelRc::new(VecModel::from(rows)));
     refresh_folder_options(app, s);
+    refresh_recent_sessions_model(app, s);
+}
+
+fn refresh_recent_sessions_model(app: &AppWindow, s: &AppState) {
+    let mut rows = Vec::new();
+    for rid in &s.store.settings.recent_sessions {
+        if rows.len() >= 5 {
+            break;
+        }
+        let Some(sess) = s.store.find_session(rid) else {
+            continue;
+        };
+        let subtitle = if sess.conn_type.eq_ignore_ascii_case("serial") {
+            format!("{} @ {}", sess.serial_port, sess.baud)
+        } else {
+            let user = s.store.resolve_username(sess);
+            if user.is_empty() {
+                format!("{}:{}", sess.host, sess.port)
+            } else {
+                format!("{user}@{}:{}", sess.host, sess.port)
+            }
+        };
+        rows.push(RecentSessionRow {
+            id: sess.id.as_str().into(),
+            name: sess.name.as_str().into(),
+            subtitle: subtitle.into(),
+            proto: sess.conn_type.to_ascii_uppercase().into(),
+        });
+    }
+    app.set_recent_sessions(ModelRc::new(VecModel::from(rows)));
 }
 
 fn refresh_folder_options(app: &AppWindow, s: &AppState) {
@@ -8415,6 +8679,48 @@ fn sync_active_tab_tunnels(app: &AppWindow, s: &AppState) {
     app.set_active_tab_tunnels(ModelRc::new(VecModel::from(rows)));
 }
 
+fn should_auto_lock_vault(unlocked: bool, timeout_mins: Option<u32>, idle_secs: u64) -> bool {
+    let Some(mins) = timeout_mins else {
+        return false;
+    };
+    unlocked && mins > 0 && idle_secs >= (u64::from(mins) * 60)
+}
+
+fn count_cred_usage(sessions: &[Session], cred_id: &str) -> usize {
+    sessions
+        .iter()
+        .filter(|sess| sess.credential_id.trim() == cred_id)
+        .count()
+}
+
+fn clear_cred_form(app: &AppWindow) {
+    app.set_editing_cred_id("".into());
+    app.set_new_cred_name("".into());
+    app.set_new_cred_user("".into());
+    app.set_new_cred_auth("password".into());
+    app.set_new_cred_pass("".into());
+    app.set_new_cred_key_file("".into());
+    app.set_new_cred_key_pass("".into());
+}
+
+fn lock_vault_internal(app: &AppWindow, s: &mut AppState, reason: Option<String>) {
+    if s.store.vault_exists {
+        s.store.vault = CredentialVault::open_from_path(&s.store.data_dir.join("vault.dat"))
+            .unwrap_or_else(|_| CredentialVault::new());
+    } else {
+        s.store.vault = CredentialVault::new();
+    }
+    s.pending_after_unlock = PendingAfterUnlock::None;
+    app.set_show_cred_modal(false);
+    app.set_vault_master_input("".into());
+    app.set_vault_confirm_input("".into());
+    clear_cred_form(app);
+    refresh_vault_ui(app, s);
+    let msg = reason.unwrap_or_else(|| "Vault locked.".to_string());
+    app.set_vault_status_msg("Vault locked and keys cleared from memory.".into());
+    push_toast(app, s, "info", msg);
+}
+
 fn refresh_vault_ui(app: &AppWindow, s: &AppState) {
     app.set_vault_exists(s.store.vault_exists);
     app.set_vault_damaged(s.store.vault_damaged);
@@ -8432,6 +8738,7 @@ fn refresh_vault_ui(app: &AppWindow, s: &AppState) {
                 } else {
                     c.username.as_str().into()
                 },
+                usage_count: count_cred_usage(&s.store.sessions, &c.id) as i32,
             })
             .collect()
     } else {
@@ -13247,5 +13554,25 @@ mod ui_tests {
         let hop_b = ccfg.jump_host.expect("cyc-a resolves hop cyc-b");
         assert_eq!(hop_b.host, "10.0.1.2");
         assert!(hop_b.jump_host.is_none(), "cycle back to cyc-a must be stopped");
+    }
+
+    #[test]
+    fn vault_auto_lock_and_cred_usage_helpers_work() {
+        assert!(!super::should_auto_lock_vault(false, Some(5), 600));
+        assert!(!super::should_auto_lock_vault(true, None, 600));
+        assert!(!super::should_auto_lock_vault(true, Some(0), 600));
+        assert!(!super::should_auto_lock_vault(true, Some(15), 899));
+        assert!(super::should_auto_lock_vault(true, Some(15), 900));
+
+        let mut s1 = AppDataStore::blank_session("ssh");
+        s1.credential_id = "cred-a".to_string();
+        let mut s2 = AppDataStore::blank_session("rdp");
+        s2.credential_id = " cred-a ".to_string();
+        let mut s3 = AppDataStore::blank_session("ssh");
+        s3.credential_id = "cred-b".to_string();
+        let list = vec![s1, s2, s3];
+        assert_eq!(super::count_cred_usage(&list, "cred-a"), 2);
+        assert_eq!(super::count_cred_usage(&list, "cred-b"), 1);
+        assert_eq!(super::count_cred_usage(&list, "cred-missing"), 0);
     }
 }
