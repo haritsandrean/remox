@@ -1536,6 +1536,7 @@ fn build_connector_config(config: &RdpConnectConfig) -> ConnectorConfig {
             lossy_compression: true,
             color_depth: 32,
             codecs: BitmapCodecs(Vec::new()),
+            drawing_orders: false,
         }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_string(),
@@ -1553,8 +1554,10 @@ fn build_connector_config(config: &RdpConnectConfig) -> ConnectorConfig {
         hardware_id: None,
         request_data: None,
         autologon: true,
+        #[allow(deprecated)]
         enable_audio_playback: false,
         enable_audio_capture: false,
+        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
         performance_flags: PerformanceFlags::default(),
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
@@ -1563,6 +1566,7 @@ fn build_connector_config(config: &RdpConnectConfig) -> ConnectorConfig {
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
     }
 }
 
