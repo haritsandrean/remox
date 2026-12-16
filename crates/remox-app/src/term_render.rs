@@ -299,7 +299,7 @@ impl TerminalRenderer {
         phys_w: u32,
         phys_h: u32,
         scale_factor: f32,
-        selection: Option<((usize, usize), (usize, usize))>,
+        selection: Option<((usize, i32), (usize, i32))>,
         find_matches: &[(usize, usize, usize)],
         cursor_blink_on: bool,
     ) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -332,6 +332,7 @@ impl TerminalRenderer {
         let max_cols = snap.cols.min((draw_w / cell_w) + 1);
 
         for r in 0..max_rows {
+            let grid_line = (r as i32) - (snap.display_offset as i32);
             let y0 = pad_y + r * cell_h;
             if y0 >= h {
                 break;
@@ -349,7 +350,7 @@ impl TerminalRenderer {
                 let base_bg = if cell.bg == DEFAULT_BG { pal.bg } else { cell.bg };
 
                 let is_selected = norm_sel
-                    .map(|(s, e)| is_cell_selected(c, r, s, e))
+                    .map(|(s, e)| is_cell_selected(c, grid_line, s, e))
                     .unwrap_or(false);
                 let is_find = !find_matches.is_empty()
                     && find_matches
@@ -400,15 +401,15 @@ impl TerminalRenderer {
     }
 }
 
-fn is_cell_selected(col: usize, row: usize, start: (usize, usize), end: (usize, usize)) -> bool {
-    if row < start.1 || row > end.1 {
+fn is_cell_selected(col: usize, line: i32, start: (usize, i32), end: (usize, i32)) -> bool {
+    if line < start.1 || line > end.1 {
         return false;
     }
     if start.1 == end.1 {
         col >= start.0 && col <= end.0
-    } else if row == start.1 {
+    } else if line == start.1 {
         col >= start.0
-    } else if row == end.1 {
+    } else if line == end.1 {
         col <= end.0
     } else {
         true
@@ -776,5 +777,14 @@ mod tests {
         assert!(dark_100 > light_100);
         assert!(light_100 > hi_dpi);
         assert!((hi_dpi - (128.0 / 255.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scrollback_line_selection_projects_onto_scrolled_viewport() {
+        assert!(super::is_cell_selected(3, -5, (2, -10), (5, 0)));
+        assert!(!super::is_cell_selected(1, -10, (2, -10), (5, 0)));
+        assert!(!super::is_cell_selected(6, 0, (2, -10), (5, 0)));
+        let vp_top_line = (0_i32) - (10_i32);
+        assert!(super::is_cell_selected(2, vp_top_line, (2, -10), (5, 0)));
     }
 }

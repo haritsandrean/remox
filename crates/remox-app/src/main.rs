@@ -27,7 +27,7 @@ use remox_ssh::{
     HostKeyDecision, MfaPromptItem, SerialConnectConfig, SerialEvent, SerialSessionHandle,
     SessionLogger, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle, SshAuth,
     SshConnectConfig, SshEvent, SshSessionHandle, SshState, TelnetConnectConfig, TelnetEvent,
-    TelnetSessionHandle, TerminalEngine, TransferProgress, TunnelStatusUpdate,
+    TelnetSessionHandle, TerminalEngine, TerminalSnapshot, TransferProgress, TunnelStatusUpdate,
     MAX_QUICK_EDIT_BYTES,
 };
 use remox_vault::CredentialVault;
@@ -294,10 +294,12 @@ struct SshTabState {
     events: Option<TerminalEventRx>,
     log_path: Option<PathBuf>,
     recording: bool,
-    selection: Option<((usize, usize), (usize, usize))>,
-    selection_anchor: Option<(usize, usize)>,
-    last_term_click: Option<((usize, usize), Instant, u8)>,
+    selection: Option<((usize, i32), (usize, i32))>,
+    selection_anchor: Option<(usize, i32)>,
+    last_term_click: Option<((usize, i32), Instant, u8)>,
     dragging: bool,
+    drag_pointer_norm: Option<(f32, f32)>,
+    last_auto_scroll_at: Instant,
     saved_password: Zeroizing<String>,
     reconnect_attempts: u32,
     next_reconnect_at: Option<Instant>,
@@ -1642,9 +1644,8 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             else {
                 return;
             };
-            let snap = ssh.engine.snapshot();
             let has_selection = ssh.selection.is_some_and(|(a, b)| {
-                a != b && !snap.extract_selection_text(a, b).trim().is_empty()
+                a != b && !ssh.engine.extract_selection_range(a, b).trim().is_empty()
             });
             s.ctx_target = CtxTarget::Terminal { tab_idx };
             let items = build_terminal_ctx_items(has_selection, cfg!(target_os = "macos"));
@@ -1822,11 +1823,9 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 Some(TabRuntime {
                                     backend: TabBackend::Ssh(ssh),
                                     ..
-                                }) => {
-                                    let snap = ssh.engine.snapshot();
-                                    ssh.selection
-                                        .map(|(a, b)| snap.extract_selection_text(a, b).trim_end().to_string())
-                                }
+                                }) => ssh
+                                    .selection
+                                    .map(|(a, b)| ssh.engine.extract_selection_range(a, b).trim_end().to_string()),
                                 _ => None,
                             };
                             if let Some(trimmed) = copied {
@@ -1862,12 +1861,17 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                             }) = s.tabs.get_mut(tab_idx)
                             {
                                 let snap = ssh.engine.snapshot();
-                                if let Some(bounds) = terminal_select_all_bounds(snap.cols, snap.rows)
+                                if let Some(((_, r0), (c1, r1))) =
+                                    terminal_select_all_bounds(snap.cols, snap.rows)
                                 {
-                                    ssh.selection = Some(bounds);
+                                    let top_line = -(snap.history_size as i32) + (r0 as i32);
+                                    let bot_line = r1 as i32;
+                                    ssh.selection = Some(((0, top_line), (c1, bot_line)));
+                                    ssh.selection_anchor = Some((0, top_line));
                                     ssh.dragging = false;
+                                    ssh.drag_pointer_norm = None;
                                     s.force_ssh_redraw = true;
-                                    app.set_status_text("Selected terminal viewport.".into());
+                                    app.set_status_text("Selected entire terminal buffer.".into());
                                 }
                             }
                         }
@@ -1889,6 +1893,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 ssh.selection_anchor = None;
                                 ssh.last_term_click = None;
                                 ssh.dragging = false;
+                                ssh.drag_pointer_norm = None;
                             }
                             s.find_matches_cache.clear();
                             app.set_find_count_text("0 matches".into());
@@ -2562,7 +2567,16 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
             let Some(tab) = s.tabs.get(idx) else { return; };
             let TabBackend::Ssh(ssh) = &tab.backend else { return; };
             let snap = ssh.engine.snapshot();
-            let cell = s.term_renderer.pixel_to_cell(
+            let pt = pointer_to_grid_point(
+                &mut s.term_renderer,
+                nx,
+                ny,
+                pw,
+                ph,
+                scale,
+                &snap,
+            );
+            let vp_cell = s.term_renderer.pixel_to_cell(
                 nx * (pw as f32) / scale,
                 ny * (ph as f32) / scale,
                 scale,
@@ -2578,37 +2592,51 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
                         .selection
                         .map(|(a, _)| a)
                         .or(ssh_mut.selection_anchor)
-                        .unwrap_or(cell);
+                        .unwrap_or(pt);
                     ssh_mut.selection_anchor = Some(anchor);
-                    ssh_mut.selection = Some((anchor, cell));
+                    ssh_mut.selection = Some((anchor, pt));
                     ssh_mut.dragging = true;
+                    ssh_mut.drag_pointer_norm = Some((nx, ny));
                     ssh_mut.last_term_click = None;
                 } else {
                     let click_count = match ssh_mut.last_term_click {
                         Some((prev, ts, cnt))
                             if ts.elapsed() <= Duration::from_millis(450)
-                                && prev.1 == cell.1
-                                && prev.0.abs_diff(cell.0) <= 1 =>
+                                && prev.1 == pt.1
+                                && prev.0.abs_diff(pt.0) <= 1 =>
                         {
                             if cnt >= 3 { 1 } else { cnt + 1 }
                         }
                         _ => 1,
                     };
-                    ssh_mut.last_term_click = Some((cell, Instant::now(), click_count));
+                    ssh_mut.last_term_click = Some((pt, Instant::now(), click_count));
                     if click_count == 2 {
-                        let bounds = terminal_word_bounds(&snap, cell.0, cell.1);
+                        let bounds = terminal_word_bounds(&snap, vp_cell.0, vp_cell.1).map(|(a, b)| {
+                            (
+                                (a.0, viewport_to_grid_line(a.1, snap.display_offset)),
+                                (b.0, viewport_to_grid_line(b.1, snap.display_offset)),
+                            )
+                        });
                         ssh_mut.selection = bounds;
                         ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
                         ssh_mut.dragging = false;
+                        ssh_mut.drag_pointer_norm = None;
                     } else if click_count == 3 {
-                        let bounds = terminal_line_bounds(&snap, cell.1);
+                        let bounds = terminal_line_bounds(&snap, vp_cell.1).map(|(a, b)| {
+                            (
+                                (a.0, viewport_to_grid_line(a.1, snap.display_offset)),
+                                (b.0, viewport_to_grid_line(b.1, snap.display_offset)),
+                            )
+                        });
                         ssh_mut.selection = bounds;
                         ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
                         ssh_mut.dragging = false;
+                        ssh_mut.drag_pointer_norm = None;
                     } else {
-                        ssh_mut.selection_anchor = Some(cell);
-                        ssh_mut.selection = Some((cell, cell));
+                        ssh_mut.selection_anchor = Some(pt);
+                        ssh_mut.selection = Some((pt, pt));
                         ssh_mut.dragging = true;
+                        ssh_mut.drag_pointer_norm = Some((nx, ny));
                     }
                 }
             }
@@ -2629,9 +2657,12 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
                 return;
             }
             let snap = ssh.engine.snapshot();
-            let cell = s.term_renderer.pixel_to_cell(
-                nx * (pw as f32) / scale,
-                ny * (ph as f32) / scale,
+            let pt = pointer_to_grid_point(
+                &mut s.term_renderer,
+                nx,
+                ny,
+                pw,
+                ph,
                 scale,
                 &snap,
             );
@@ -2640,8 +2671,9 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
                 ..
             }) = s.tabs.get_mut(idx)
             {
+                ssh_mut.drag_pointer_norm = Some((nx, ny));
                 if let Some((start, _)) = ssh_mut.selection {
-                    ssh_mut.selection = Some((start, cell));
+                    ssh_mut.selection = Some((start, pt));
                 }
             }
             s.force_ssh_redraw = true;
@@ -2659,9 +2691,12 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
             let Some(tab) = s.tabs.get(idx) else { return; };
             let TabBackend::Ssh(ssh) = &tab.backend else { return; };
             let snap = ssh.engine.snapshot();
-            let cell = s.term_renderer.pixel_to_cell(
-                nx * (pw as f32) / scale,
-                ny * (ph as f32) / scale,
+            let pt = pointer_to_grid_point(
+                &mut s.term_renderer,
+                nx,
+                ny,
+                pw,
+                ph,
                 scale,
                 &snap,
             );
@@ -2672,12 +2707,13 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
             {
                 let was_dragging = ssh_mut.dragging;
                 ssh_mut.dragging = false;
+                ssh_mut.drag_pointer_norm = None;
                 if was_dragging {
                     if let Some((start, _)) = ssh_mut.selection {
-                        if start == cell {
+                        if start == pt {
                             ssh_mut.selection = None;
                         } else {
-                            ssh_mut.selection = Some((start, cell));
+                            ssh_mut.selection = Some((start, pt));
                         }
                     }
                 }
@@ -2687,7 +2723,15 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
             };
             s.force_ssh_redraw = true;
             if let Some((a, b)) = sel_final {
-                let text = snap.extract_selection_text(a, b);
+                let text = if let Some(TabRuntime {
+                    backend: TabBackend::Ssh(ssh),
+                    ..
+                }) = s.tabs.get(idx)
+                {
+                    ssh.engine.extract_selection_range(a, b)
+                } else {
+                    String::new()
+                };
                 if !text.is_empty() {
                     if let Some(app) = app_weak.upgrade() {
                         copy_terminal_text_with_toast(&app, &mut s, &text);
@@ -5678,8 +5722,38 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
             let dirty = ssh.engine.take_dirty();
             let snap = ssh.engine.snapshot();
             let gen_changed = snap.generation != s.last_rendered_ssh_gen;
+            let mut drag_extended = false;
+            if ssh.dragging {
+                if let Some((nx, ny)) = ssh.drag_pointer_norm {
+                    let delta = drag_autoscroll_delta(ny);
+                    if delta != 0
+                        && now.duration_since(ssh.last_auto_scroll_at) >= Duration::from_millis(45)
+                        && ((delta > 0 && snap.display_offset < snap.history_size)
+                            || (delta < 0 && snap.display_offset > 0))
+                    {
+                        ssh.engine.scroll_lines(delta);
+                        ssh.last_auto_scroll_at = now;
+                        drag_extended = true;
+                    } else if dirty || gen_changed {
+                        let pt = pointer_to_grid_point(
+                            &mut s.term_renderer,
+                            nx,
+                            ny,
+                            live_w,
+                            live_h,
+                            scale,
+                            &snap,
+                        );
+                        if let Some((start, _)) = ssh.selection {
+                            ssh.selection = Some((start, pt));
+                            drag_extended = true;
+                        }
+                    }
+                }
+            }
             if dirty
                 || gen_changed
+                || drag_extended
                 || tab_switched
                 || blink_changed
                 || size_changed
@@ -6079,6 +6153,8 @@ fn open_session_in_new_tab(
                 selection_anchor: None,
                 last_term_click: None,
                 dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                 saved_password: Zeroizing::new(String::new()),
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
@@ -6123,6 +6199,8 @@ fn open_session_in_new_tab(
                 selection_anchor: None,
                 last_term_click: None,
                 dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                 saved_password: pw,
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
@@ -6245,6 +6323,8 @@ fn open_session_in_new_tab(
                 selection_anchor: None,
                 last_term_click: None,
                 dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                 saved_password: pw,
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
@@ -6954,11 +7034,10 @@ fn handle_ssh_app_shortcut(
                     backend: TabBackend::Ssh(ssh),
                     ..
                 }) => {
-                    let snap = ssh.engine.snapshot();
                     let text = if let Some((a, b)) = ssh.selection {
-                        snap.extract_selection_text(a, b)
+                        ssh.engine.extract_selection_range(a, b)
                     } else {
-                        snap.visible_text()
+                        ssh.engine.extract_visible_text()
                     };
                     Some(text.trim_end().to_string())
                 }
@@ -7904,6 +7983,55 @@ fn open_session_logs_for_app(
 fn is_term_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric()
         || matches!(ch, '_' | '-' | '.' | '/' | ':' | '@' | '~' | '+')
+}
+
+fn viewport_to_grid_line(row: usize, display_offset: usize) -> i32 {
+    (row as i32) - (display_offset as i32)
+}
+
+fn drag_autoscroll_delta(ny: f32) -> i32 {
+    if ny < -0.20 {
+        4
+    } else if ny < -0.08 {
+        2
+    } else if ny < 0.0 {
+        1
+    } else if ny > 1.20 {
+        -4
+    } else if ny > 1.08 {
+        -2
+    } else if ny > 1.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn pointer_to_grid_point(
+    renderer: &mut TerminalRenderer,
+    nx: f32,
+    ny: f32,
+    pw: u32,
+    ph: u32,
+    scale: f32,
+    snap: &TerminalSnapshot,
+) -> (usize, i32) {
+    if snap.cols == 0 || snap.rows == 0 {
+        return (0, 0);
+    }
+    if ny > 1.0 && snap.display_offset == 0 {
+        return (snap.cols.saturating_sub(1), (snap.rows.saturating_sub(1)) as i32);
+    }
+    if ny < 0.0 && snap.display_offset >= snap.history_size {
+        return (0, -(snap.history_size as i32));
+    }
+    let cell = renderer.pixel_to_cell(
+        nx * (pw as f32) / scale,
+        ny * (ph as f32) / scale,
+        scale,
+        snap,
+    );
+    (cell.0, viewport_to_grid_line(cell.1, snap.display_offset))
 }
 
 fn terminal_word_bounds(
@@ -12562,6 +12690,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 selection_anchor: None,
                 last_term_click: None,
                 dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                 saved_password: Zeroizing::new(String::new()),
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
@@ -12961,6 +13091,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     selection_anchor: None,
                     last_term_click: None,
                     dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                     saved_password: Zeroizing::new(String::new()),
                     reconnect_attempts: 0,
                     next_reconnect_at: None,
@@ -13076,6 +13208,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         selection_anchor: None,
                         last_term_click: None,
                         dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                         saved_password: Zeroizing::new(String::new()),
                         reconnect_attempts: 0,
                         next_reconnect_at: None,
@@ -13178,6 +13312,8 @@ mod ui_tests {
                 selection_anchor: None,
                 last_term_click: None,
                 dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                 saved_password: Zeroizing::new(String::new()),
                 reconnect_attempts: 0,
                 next_reconnect_at: None,
@@ -13322,6 +13458,8 @@ mod ui_tests {
                     selection_anchor: None,
                     last_term_click: None,
                     dragging: false,
+                drag_pointer_norm: None,
+                last_auto_scroll_at: std::time::Instant::now(),
                     saved_password: Zeroizing::new(String::new()),
                     reconnect_attempts: 0,
                     next_reconnect_at: None,
@@ -13652,5 +13790,43 @@ mod ui_tests {
             t0.elapsed() < std::time::Duration::from_secs(1),
             "runtime shutdown harus selesai sesuai batas timeout"
         );
+    }
+
+    #[test]
+    fn pointer_to_grid_point_and_drag_autoscroll_work_across_edges() {
+        assert_eq!(super::drag_autoscroll_delta(0.5), 0);
+        assert_eq!(super::drag_autoscroll_delta(-0.02), 1);
+        assert_eq!(super::drag_autoscroll_delta(-0.12), 2);
+        assert_eq!(super::drag_autoscroll_delta(-0.35), 4);
+        assert_eq!(super::drag_autoscroll_delta(1.02), -1);
+        assert_eq!(super::drag_autoscroll_delta(1.12), -2);
+        assert_eq!(super::drag_autoscroll_delta(1.35), -4);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = TerminalEngine::new(rt.handle(), 40, 10);
+        rt.block_on(async {
+            for i in 1..=25 {
+                let line = format!("LINE_{i:02}\r\n");
+                engine.feed_bytes_async(line.as_bytes()).await;
+            }
+            engine.flush().await;
+        });
+        let snap_bottom = engine.snapshot();
+        assert_eq!(snap_bottom.display_offset, 0);
+        let mut renderer = super::TerminalRenderer::new();
+
+        // Menyeret melewati tepi bawah saat sudah di dasar memilih sampai kolom akhir baris terakhir
+        let edge_bottom = super::pointer_to_grid_point(&mut renderer, 0.2, 1.05, 640, 320, 1.0, &snap_bottom);
+        assert_eq!(edge_bottom, (39, 9));
+
+        // Menggulir ke riwayat paling atas dan menyeret melewati tepi atas memilih awal riwayat
+        engine.scroll_lines(snap_bottom.history_size as i32);
+        rt.block_on(engine.flush());
+        let snap_top = engine.snapshot();
+        let edge_top = super::pointer_to_grid_point(&mut renderer, 0.7, -0.05, 640, 320, 1.0, &snap_top);
+        assert_eq!(edge_top, (0, -(snap_top.history_size as i32)));
     }
 }

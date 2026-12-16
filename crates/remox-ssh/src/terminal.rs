@@ -2,6 +2,7 @@
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{point_to_viewport, Config, Term};
@@ -123,6 +124,34 @@ impl TerminalSnapshot {
         lines.join("\n")
     }
 
+    /// Ekstrak teks pada viewport saat ini dari koordinat berbasis grid `(col, grid_line)`.
+    pub fn extract_selection_range(&self, a: (usize, i32), b: (usize, i32)) -> String {
+        if self.cols == 0 || self.rows == 0 {
+            return String::new();
+        }
+        let (start, end) = if (a.1, a.0) <= (b.1, b.0) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let off = self.display_offset as i32;
+        let vp_start_raw = start.1 + off;
+        let vp_end_raw = end.1 + off;
+        let max_vp_row = (self.rows as i32) - 1;
+        if vp_end_raw < 0 || vp_start_raw > max_vp_row {
+            return String::new();
+        }
+        let c1 = if vp_start_raw < 0 { 0 } else { start.0.min(self.cols - 1) };
+        let r1 = vp_start_raw.clamp(0, max_vp_row) as usize;
+        let c2 = if vp_end_raw > max_vp_row {
+            self.cols - 1
+        } else {
+            end.0.min(self.cols - 1)
+        };
+        let r2 = vp_end_raw.clamp(0, max_vp_row) as usize;
+        self.extract_selection_text((c1, r1), (c2, r2))
+    }
+
     /// Cari seluruh kecocokan teks di viewport (`(row, col_start, len)`), case-insensitive.
     pub fn find_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
         let q = query.trim().to_ascii_lowercase();
@@ -165,6 +194,11 @@ enum TermControl {
     Scroll(i32),
     ScrollBottom,
     Flush(oneshot::Sender<()>),
+    ExtractSelection {
+        a: (usize, i32),
+        b: (usize, i32),
+        reply: std::sync::mpsc::SyncSender<String>,
+    },
     Reset,
 }
 
@@ -262,6 +296,21 @@ impl TerminalEngine {
         if self.ctrl_tx.send(TermControl::Flush(tx)).is_ok() {
             let _ = rx.await;
         }
+    }
+
+    /// Ekstrak teks antara dua titik grid `(col, grid_line)` termasuk riwayat scrollback penuh.
+    pub fn extract_selection_range(&self, a: (usize, i32), b: (usize, i32)) -> String {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .ctrl_tx
+            .send(TermControl::ExtractSelection { a, b, reply: tx })
+            .is_ok()
+        {
+            if let Ok(text) = rx.recv_timeout(Duration::from_millis(120)) {
+                return text;
+            }
+        }
+        self.snapshot().extract_selection_range(a, b)
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
@@ -699,7 +748,56 @@ fn apply_term_control(
             );
             let _ = tx.send(());
         }
+        TermControl::ExtractSelection { a, b, reply } => {
+            let _ = reply.send(extract_grid_selection(term, a, b));
+        }
     }
+}
+
+fn extract_grid_selection(term: &Term<VoidListener>, a: (usize, i32), b: (usize, i32)) -> String {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let rows = grid.screen_lines();
+    let history = grid.history_size();
+    if cols == 0 || rows == 0 {
+        return String::new();
+    }
+    let min_line = -(history as i32);
+    let max_line = (rows as i32) - 1;
+    let clamp = |(c, l): (usize, i32)| (c.min(cols - 1), l.clamp(min_line, max_line));
+    let p1 = clamp(a);
+    let p2 = clamp(b);
+    let (start, end) = if (p1.1, p1.0) <= (p2.1, p2.0) {
+        (p1, p2)
+    } else {
+        (p2, p1)
+    };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line_idx in start.1..=end.1 {
+        let c_start = if line_idx == start.1 { start.0 } else { 0 };
+        let c_end = if line_idx == end.1 { end.0 } else { cols - 1 };
+        let row = &grid[Line(line_idx)];
+        for col in c_start..=c_end {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            current.push(cell.c);
+        }
+        let wrapped = c_end == cols - 1
+            && line_idx < end.1
+            && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        if !wrapped {
+            out_lines.push(current.trim_end().to_string());
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        out_lines.push(current.trim_end().to_string());
+    }
+    out_lines.join("\n")
 }
 
 async fn run_terminal_worker(
@@ -1083,5 +1181,31 @@ mod tests {
         assert_eq!(rhel_cwd.path, "/var/log");
         assert_eq!(rhel_cwd.user_hint.as_deref(), Some("root"));
         assert!(rhel_cwd.generation > colon_cwd.generation);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scrollback_selection_extracts_across_history_and_viewport() {
+        let handle = tokio::runtime::Handle::current();
+        let engine = TerminalEngine::new(&handle, 40, 10);
+        let mut payload = String::new();
+        for i in 1..=80 {
+            use std::fmt::Write as _;
+            let _ = writeln!(payload, "ACL_LINE_{i:03} permit 10.10.0.1\r");
+        }
+        engine.feed_bytes_async(payload.as_bytes()).await;
+        engine.flush().await;
+
+        let bottom = engine.snapshot();
+        assert!(bottom.history_size >= 60);
+
+        engine.scroll_lines(25);
+        engine.flush().await;
+
+        // Pilih lintas riwayat scrollback (-50) sampai baris layar aktif (5)
+        let extracted = engine.extract_selection_range((0, -50), (39, 5));
+        let lines: Vec<&str> = extracted.lines().collect();
+        assert_eq!(lines.len(), 56, "seleksi lintas scrollback tidak boleh terpotong 1 layar");
+        assert!(lines.first().is_some_and(|l| l.starts_with("ACL_LINE_022")));
+        assert!(lines.last().is_some_and(|l| l.starts_with("ACL_LINE_077")));
     }
 }
