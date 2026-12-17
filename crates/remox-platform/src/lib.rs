@@ -19,6 +19,6 @@ pub use keyboard::{
 pub use single_instance::{data_dir_lock_id, SingleInstanceGuard};
 pub use windows_env::{
     attach_parent_console_if_needed, enumerate_local_drives, is_remote_session,
-    resolve_renderer_mode, select_renderer_mode, suppress_critical_error_dialogs, LocalDriveInfo,
-    RendererMode,
+    parse_renderer_pref, resolve_renderer_mode, select_renderer_mode,
+    suppress_critical_error_dialogs, LocalDriveInfo, RendererMode,
 };

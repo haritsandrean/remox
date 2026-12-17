@@ -3,28 +3,55 @@
 /// Mode renderer grafis yang dipilih saat startup aplikasi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RendererMode {
-    Gpu,
+    /// Skia software surface (`skia-software`): tajam dengan DirectWrite/CoreText, hemat RAM (~60-120 MB).
+    SkiaBalanced,
+    /// Akselerasi GPU Skia (`skia-opengl` di Windows/Linux, Metal di macOS).
+    SkiaGpu,
+    /// Renderer software minimal (~45-60 MB) atau mode paksa di dalam sesi RDP.
     Software,
 }
 
 impl RendererMode {
     pub fn as_badge(&self) -> &'static str {
         match self {
-            Self::Gpu => {
+            Self::SkiaBalanced => "Balanced (Skia)",
+            Self::SkiaGpu => {
                 if cfg!(target_os = "macos") {
                     "GPU (Skia Metal)"
                 } else {
-                    "GPU (Skia)"
+                    "GPU (Skia OpenGL)"
                 }
             }
             Self::Software => {
                 if is_remote_session() {
                     "SOFTWARE-RDP"
                 } else {
-                    "Software"
+                    "Low RAM (Software)"
                 }
             }
         }
+    }
+
+    pub fn as_pref_str(&self) -> &'static str {
+        match self {
+            Self::SkiaBalanced => "balanced",
+            Self::SkiaGpu => "gpu",
+            Self::Software => "software",
+        }
+    }
+}
+
+/// Normalisasi nilai konfigurasi atau variabel lingkungan `REMOX_RENDERER` menjadi `RendererMode`.
+pub fn parse_renderer_pref(raw: &str) -> Option<RendererMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "balanced" | "skia-software" | "skia-cpu" | "skia-balanced" => {
+            Some(RendererMode::SkiaBalanced)
+        }
+        "gpu" | "skia" | "skia-opengl" | "opengl" | "femtovg" | "metal" => {
+            Some(RendererMode::SkiaGpu)
+        }
+        "software" | "sw" | "low-ram" | "lowram" => Some(RendererMode::Software),
+        _ => None,
     }
 }
 
@@ -93,42 +120,30 @@ pub fn resolve_renderer_mode_with_remote(
         env_override,
         saved_pref,
         remote_session,
-        true,
+        cfg!(target_os = "macos"),
     )
 }
 
-/// Pilih renderer dengan parameter eksplisit untuk platform default (`default_gpu = true` untuk desktop lokal).
+/// Pilih renderer dengan parameter eksplisit untuk platform default (`default_gpu = true` untuk macOS Metal; `false` untuk Windows/Linux Skia Balanced).
 pub fn resolve_renderer_mode_with_platform(
     env_override: Option<&str>,
     saved_pref: Option<&str>,
     remote_session: bool,
     default_gpu: bool,
 ) -> RendererMode {
-    if let Some(val) = env_override {
-        let norm = val.trim().to_ascii_lowercase();
-        if matches!(norm.as_str(), "gpu" | "skia" | "femtovg" | "metal") {
-            return RendererMode::Gpu;
-        }
-        if norm == "software" || norm == "sw" {
-            return RendererMode::Software;
-        }
+    if let Some(mode) = env_override.and_then(parse_renderer_pref) {
+        return mode;
     }
     if remote_session {
         return RendererMode::Software;
     }
-    if let Some(val) = saved_pref {
-        let norm = val.trim().to_ascii_lowercase();
-        if matches!(norm.as_str(), "gpu" | "skia" | "femtovg" | "metal") {
-            return RendererMode::Gpu;
-        }
-        if norm == "software" || norm == "sw" {
-            return RendererMode::Software;
-        }
+    if let Some(mode) = saved_pref.and_then(parse_renderer_pref) {
+        return mode;
     }
     if default_gpu {
-        RendererMode::Gpu
+        RendererMode::SkiaGpu
     } else {
-        RendererMode::Software
+        RendererMode::SkiaBalanced
     }
 }
 
@@ -201,22 +216,35 @@ pub fn enumerate_local_drives() -> Vec<LocalDriveInfo> {
 #[cfg(test)]
 mod tests {
     use super::{
-        enumerate_local_drives, resolve_renderer_mode_with_platform,
+        enumerate_local_drives, parse_renderer_pref, resolve_renderer_mode_with_platform,
         resolve_renderer_mode_with_remote, select_renderer_mode_with_remote, RendererMode,
     };
 
     #[test]
-    fn select_renderer_defaults_to_gpu_locally_and_software_over_rdp() {
+    fn select_renderer_defaults_per_platform_and_forces_software_over_rdp() {
         assert_eq!(select_renderer_mode_with_remote(None, true), RendererMode::Software);
-        assert_eq!(select_renderer_mode_with_remote(None, false), RendererMode::Gpu);
+        let expected_local = if cfg!(target_os = "macos") {
+            RendererMode::SkiaGpu
+        } else {
+            RendererMode::SkiaBalanced
+        };
+        assert_eq!(select_renderer_mode_with_remote(None, false), expected_local);
 
         assert_eq!(
             resolve_renderer_mode_with_platform(None, None, false, false),
-            RendererMode::Software
+            RendererMode::SkiaBalanced
         );
         assert_eq!(
             resolve_renderer_mode_with_platform(None, None, false, true),
-            RendererMode::Gpu
+            RendererMode::SkiaGpu
+        );
+        assert_eq!(
+            resolve_renderer_mode_with_platform(None, Some("balanced"), false, true),
+            RendererMode::SkiaBalanced
+        );
+        assert_eq!(
+            resolve_renderer_mode_with_platform(None, Some("gpu"), false, false),
+            RendererMode::SkiaGpu
         );
         assert_eq!(
             resolve_renderer_mode_with_platform(None, Some("software"), false, true),
@@ -232,33 +260,57 @@ mod tests {
     }
 
     #[test]
-    fn select_renderer_respects_explicit_override() {
+    fn select_renderer_respects_explicit_override_and_aliases() {
+        assert_eq!(
+            parse_renderer_pref("balanced"),
+            Some(RendererMode::SkiaBalanced)
+        );
+        assert_eq!(
+            parse_renderer_pref("skia-software"),
+            Some(RendererMode::SkiaBalanced)
+        );
+        assert_eq!(parse_renderer_pref("skia-opengl"), Some(RendererMode::SkiaGpu));
+        assert_eq!(parse_renderer_pref("low-ram"), Some(RendererMode::Software));
+        assert_eq!(parse_renderer_pref("unknown"), None);
+
         assert_eq!(
             select_renderer_mode_with_remote(Some("software"), false),
             RendererMode::Software
         );
         assert_eq!(
+            select_renderer_mode_with_remote(Some("balanced"), false),
+            RendererMode::SkiaBalanced
+        );
+        assert_eq!(
             select_renderer_mode_with_remote(Some("gpu"), true),
-            RendererMode::Gpu
+            RendererMode::SkiaGpu
         );
         assert_eq!(
             select_renderer_mode_with_remote(Some("skia"), false),
-            RendererMode::Gpu
+            RendererMode::SkiaGpu
         );
         assert_eq!(
             select_renderer_mode_with_remote(Some("femtovg"), false),
-            RendererMode::Gpu
+            RendererMode::SkiaGpu
         );
     }
 
     #[test]
-    fn resolve_renderer_honors_saved_gpu_locally_and_forces_software_over_rdp() {
+    fn resolve_renderer_honors_saved_prefs_locally_and_forces_software_over_rdp() {
         assert_eq!(
             resolve_renderer_mode_with_remote(None, Some("gpu"), false),
-            RendererMode::Gpu
+            RendererMode::SkiaGpu
+        );
+        assert_eq!(
+            resolve_renderer_mode_with_remote(None, Some("balanced"), false),
+            RendererMode::SkiaBalanced
         );
         assert_eq!(
             resolve_renderer_mode_with_remote(None, Some("gpu"), true),
+            RendererMode::Software
+        );
+        assert_eq!(
+            resolve_renderer_mode_with_remote(None, Some("balanced"), true),
             RendererMode::Software
         );
         assert_eq!(
@@ -266,8 +318,12 @@ mod tests {
             RendererMode::Software
         );
         assert_eq!(
+            resolve_renderer_mode_with_remote(Some("balanced"), Some("software"), true),
+            RendererMode::SkiaBalanced
+        );
+        assert_eq!(
             resolve_renderer_mode_with_remote(Some("gpu"), Some("software"), true),
-            RendererMode::Gpu
+            RendererMode::SkiaGpu
         );
     }
 }

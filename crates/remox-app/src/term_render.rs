@@ -92,6 +92,20 @@ impl TerminalThemeKind {
             },
         }
     }
+
+    pub fn cursor_accent_rgb(self) -> [u8; 3] {
+        self.palette().cursor_bg
+    }
+}
+
+/// Posisi dan ukuran overlay kursor terminal dalam koordinat logis (`dp`) agar blink tidak memicu re-render bitmap penuh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorOverlayRect {
+    pub visible: bool,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 #[derive(Clone)]
@@ -219,6 +233,43 @@ impl TerminalRenderer {
         let cell_h = (font_px * 1.38).round().max(12.0) as usize;
         let baseline = (font_px * 1.06).round() as i32;
         (font_px, cell_w, cell_h, baseline)
+    }
+
+    /// Hitung geometri overlay kursor terminal dalam koordinat logis (`dp`).
+    pub fn cursor_overlay_rect(
+        &mut self,
+        snap: &TerminalSnapshot,
+        scale_factor: f32,
+        cursor_blink_on: bool,
+    ) -> CursorOverlayRect {
+        if !cursor_blink_on
+            || !snap.cursor_visible
+            || snap.display_offset != 0
+            || snap.cursor_row >= snap.rows
+            || snap.cursor_col >= snap.cols
+        {
+            return CursorOverlayRect {
+                visible: false,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            };
+        }
+        let scale = if scale_factor.is_finite() && scale_factor > 0.25 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let (_, cell_w, cell_h, _) = self.metrics_for_scale(scale);
+        let (pad_x, pad_y) = padding_for_scale(scale);
+        CursorOverlayRect {
+            visible: true,
+            x: (pad_x + snap.cursor_col * cell_w) as f32 / scale,
+            y: (pad_y + snap.cursor_row * cell_h) as f32 / scale,
+            w: cell_w as f32 / scale,
+            h: cell_h as f32 / scale,
+        }
     }
 
     /// Hitung dimensi kolom & baris yang pas di ukuran piksel fisik viewport.
@@ -943,6 +994,46 @@ mod tests {
                 px[..3] != bg && (px[0] != px[1] || px[1] != px[2])
             });
             assert!(has_subpixel_tint, "theme {:?} wajib merasterisasi subpixel RGB", theme);
+        }
+    }
+
+    #[test]
+    fn cursor_overlay_rect_tracks_cell_geometry_and_visibility() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = TerminalEngine::new(rt.handle(), 40, 12);
+        rt.block_on(async {
+            engine.feed_bytes_async(b"AB\r\nC").await;
+            engine.flush().await;
+        });
+        let mut snap = engine.snapshot();
+        let mut renderer = TerminalRenderer::new();
+
+        // Blink off -> tersembunyi.
+        assert!(!renderer.cursor_overlay_rect(&snap, 1.0, false).visible);
+
+        // Sedang scrollback -> tersembunyi.
+        snap.display_offset = 1;
+        assert!(!renderer.cursor_overlay_rect(&snap, 1.0, true).visible);
+
+        // cursor_visible = false -> tersembunyi.
+        snap.display_offset = 0;
+        snap.cursor_visible = false;
+        assert!(!renderer.cursor_overlay_rect(&snap, 1.0, true).visible);
+
+        // Aktif pada 1.0 dan 1.25 DPI: posisi logis tepat di (pad_x + col*cell_w)/scale.
+        snap.cursor_visible = true;
+        for scale in [1.0_f32, 1.25_f32] {
+            let (_, cw, ch, _) = renderer.metrics_for_scale(scale);
+            let (px, py) = padding_for_scale(scale);
+            let rect = renderer.cursor_overlay_rect(&snap, scale, true);
+            assert!(rect.visible);
+            assert!((rect.x - (px + snap.cursor_col * cw) as f32 / scale).abs() < 1e-4);
+            assert!((rect.y - (py + snap.cursor_row * ch) as f32 / scale).abs() < 1e-4);
+            assert!((rect.w - cw as f32 / scale).abs() < 1e-4);
+            assert!((rect.h - ch as f32 / scale).abs() < 1e-4);
         }
     }
 }

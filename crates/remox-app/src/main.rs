@@ -14,7 +14,7 @@ use remox_core::{
 };
 use remox_migrate::{dry_run_migration, DryRunStatus};
 use remox_platform::{
-    attach_parent_console_if_needed, classify_terminal_shortcut_with_super,
+    attach_parent_console_if_needed, classify_terminal_shortcut_with_super, parse_renderer_pref,
     physical_key_to_rdp_scancode, pick_folder, pick_open_file, pick_save_file,
     resolve_preview_data_dir, resolve_renderer_mode, suppress_critical_error_dialogs,
     terminal_key_to_bytes, AppShortcut, ClipboardContent, ClipboardService, KeyDecision,
@@ -701,7 +701,7 @@ struct AppState {
     last_perf_badge_text: String,
     cursor_blink_start: Instant,
     cursor_blink_enabled: bool,
-    last_cursor_blink_on: bool,
+    last_cursor_overlay: (bool, i32, i32, i32, i32, [u8; 3]),
     last_rendered_tab_id: String,
     last_rendered_ssh_gen: u64,
     hostkey_queue: VecDeque<PendingHostKey>,
@@ -813,12 +813,21 @@ fn init_app_runtime(
     app.set_is_macos(cfg!(target_os = "macos"));
     app.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     app.set_renderer_badge(renderer_badge.into());
-    let saved_pref = match store.settings.renderer.as_deref() {
-        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "skia" | "femtovg" | "metal") => "gpu",
-        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "software" | "sw") => "software",
-        _ if renderer_badge.starts_with("GPU") => "gpu",
-        _ => "software",
-    };
+    let saved_pref = store
+        .settings
+        .renderer
+        .as_deref()
+        .and_then(parse_renderer_pref)
+        .map(|m| m.as_pref_str())
+        .unwrap_or_else(|| {
+            if renderer_badge.starts_with("GPU") {
+                "gpu"
+            } else if renderer_badge.starts_with("Balanced") {
+                "balanced"
+            } else {
+                "software"
+            }
+        });
     app.set_renderer_pref(saved_pref.into());
     app.set_dpi_badge(format!("DPI: {:.0}%", initial_scale * 100.0).into());
     app.set_data_dir_display(data_dir.to_string_lossy().as_ref().into());
@@ -911,7 +920,7 @@ fn init_app_runtime(
         last_perf_badge_text: String::new(),
         cursor_blink_start: Instant::now(),
         cursor_blink_enabled,
-        last_cursor_blink_on: true,
+        last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
         last_rendered_tab_id: String::new(),
         last_rendered_ssh_gen: u64::MAX,
         hostkey_queue: VecDeque::new(),
@@ -995,26 +1004,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             format!("Custom ({raw})")
         }
-    } else if requested_mode == RendererMode::Software {
-        let _ = slint::BackendSelector::new()
-            .backend_name("winit".into())
-            .renderer_name("software".into())
-            .select();
-        RendererMode::Software.as_badge().to_string()
     } else {
-        if slint::BackendSelector::new()
-            .backend_name("winit".into())
-            .renderer_name("skia".into())
-            .select()
-            .is_ok()
-        {
-            RendererMode::Gpu.as_badge().to_string()
-        } else {
-            let _ = slint::BackendSelector::new()
-                .backend_name("winit".into())
-                .renderer_name("software".into())
-                .select();
-            RendererMode::Software.as_badge().to_string()
+        match requested_mode {
+            RendererMode::Software => {
+                let _ = slint::BackendSelector::new()
+                    .backend_name("winit".into())
+                    .renderer_name("software".into())
+                    .select();
+                RendererMode::Software.as_badge().to_string()
+            }
+            RendererMode::SkiaBalanced => {
+                if slint::BackendSelector::new()
+                    .backend_name("winit".into())
+                    .renderer_name("skia-software".into())
+                    .select()
+                    .is_ok()
+                {
+                    RendererMode::SkiaBalanced.as_badge().to_string()
+                } else {
+                    let _ = slint::BackendSelector::new()
+                        .backend_name("winit".into())
+                        .renderer_name("software".into())
+                        .select();
+                    RendererMode::Software.as_badge().to_string()
+                }
+            }
+            RendererMode::SkiaGpu => {
+                let primary = if cfg!(target_os = "macos") {
+                    "skia"
+                } else {
+                    "skia-opengl"
+                };
+                if slint::BackendSelector::new()
+                    .backend_name("winit".into())
+                    .renderer_name(primary.into())
+                    .select()
+                    .is_ok()
+                {
+                    RendererMode::SkiaGpu.as_badge().to_string()
+                } else if slint::BackendSelector::new()
+                    .backend_name("winit".into())
+                    .renderer_name("skia-software".into())
+                    .select()
+                    .is_ok()
+                {
+                    RendererMode::SkiaBalanced.as_badge().to_string()
+                } else {
+                    let _ = slint::BackendSelector::new()
+                        .backend_name("winit".into())
+                        .renderer_name("software".into())
+                        .select();
+                    RendererMode::Software.as_badge().to_string()
+                }
+            }
         }
     };
 
@@ -1160,19 +1202,20 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         app.on_set_renderer_pref(move |pref| {
             let Some(app) = app_weak.upgrade() else { return; };
-            let norm = if matches!(pref.trim().to_ascii_lowercase().as_str(), "gpu" | "skia" | "femtovg" | "metal") {
-                "gpu"
-            } else {
-                "software"
-            };
+            let mode = parse_renderer_pref(&pref).unwrap_or(RendererMode::SkiaBalanced);
+            let norm = mode.as_pref_str();
             app.set_renderer_pref(norm.into());
             let mut s = st.borrow_mut();
             s.store.settings.renderer = Some(norm.to_string());
             let _ = s.store.save_settings();
-            let msg = if norm == "gpu" {
-                "Renderer set to GPU (Skia). Restart Remox to apply."
-            } else {
-                "Renderer set to Software (low RAM). Restart Remox to apply."
+            let msg = match mode {
+                RendererMode::SkiaBalanced => {
+                    "Renderer set to Balanced (Skia). Restart Remox to apply."
+                }
+                RendererMode::SkiaGpu => "Renderer set to GPU (Skia). Restart Remox to apply.",
+                RendererMode::Software => {
+                    "Renderer set to Low RAM (Software). Restart Remox to apply."
+                }
             };
             app.set_status_text(msg.into());
             push_toast(&app, &mut s, "info", msg);
@@ -1187,8 +1230,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             s.cursor_blink_enabled = enabled;
             s.cursor_blink_start = Instant::now();
-            s.last_cursor_blink_on = true;
-            s.force_ssh_redraw = true;
+            s.last_cursor_overlay = (false, -1, -1, 0, 0, [0, 0, 0]);
             s.store.settings.cursor_blink = Some(enabled);
             let _ = s.store.save_settings();
             app.set_cursor_blink_enabled(enabled);
@@ -1359,6 +1401,8 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             } else if id == "action:toggle_motion" {
                 let next = !app.get_reduced_motion_enabled();
                 app.invoke_apply_reduced_motion_changed(next);
+            } else if id == "action:renderer_balanced" {
+                app.invoke_set_renderer_pref("balanced".into());
             } else if id == "action:renderer_software" {
                 app.invoke_set_renderer_pref("software".into());
             } else if id == "action:renderer_gpu" {
@@ -5733,6 +5777,10 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
 
     // Render ulang viewport aktif saja (maksimal 1 frame per 16 ms tick).
     let Some(active_idx) = s.active_tab_idx else {
+        if s.last_cursor_overlay.0 {
+            app.set_ssh_cursor_visible(false);
+            s.last_cursor_overlay.0 = false;
+        }
         return;
     };
     let cursor_blink_on = if s.cursor_blink_enabled && s.window_focused {
@@ -5740,8 +5788,6 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     } else {
         true
     };
-    let blink_changed = cursor_blink_on != s.last_cursor_blink_on;
-    s.last_cursor_blink_on = cursor_blink_on;
 
     let active_tab_id = s.tabs[active_idx].tab_id.clone();
     let tab_switched = active_tab_id != s.last_rendered_tab_id;
@@ -5796,7 +5842,6 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                 || gen_changed
                 || drag_extended
                 || tab_switched
-                || blink_changed
                 || size_changed
                 || s.force_ssh_redraw
             {
@@ -5816,12 +5861,40 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                     scale,
                     ssh.selection,
                     &s.find_matches_cache,
-                    cursor_blink_on,
+                    false,
                 );
                 app.set_ssh_image(Image::from_rgba8(pix));
             }
+
+            let overlay = s
+                .term_renderer
+                .cursor_overlay_rect(&snap, scale, cursor_blink_on);
+            let rgb = s.term_renderer.theme.cursor_accent_rgb();
+            let key = (
+                overlay.visible,
+                (overlay.x * 10.0).round() as i32,
+                (overlay.y * 10.0).round() as i32,
+                (overlay.w * 10.0).round() as i32,
+                (overlay.h * 10.0).round() as i32,
+                rgb,
+            );
+            if key != s.last_cursor_overlay {
+                s.last_cursor_overlay = key;
+                app.set_ssh_cursor_visible(overlay.visible);
+                if overlay.visible {
+                    app.set_ssh_cursor_x(overlay.x);
+                    app.set_ssh_cursor_y(overlay.y);
+                    app.set_ssh_cursor_w(overlay.w);
+                    app.set_ssh_cursor_h(overlay.h);
+                    app.set_ssh_cursor_color(slint::Color::from_rgb_u8(rgb[0], rgb[1], rgb[2]));
+                }
+            }
         }
         TabBackend::Rdp(rdp) => {
+            if s.last_cursor_overlay.0 {
+                app.set_ssh_cursor_visible(false);
+                s.last_cursor_overlay.0 = false;
+            }
             let gen = rdp.framebuffer.generation();
             if gen != rdp.last_gen || tab_switched || scale_changed || size_changed {
                 rdp.last_gen = gen;
@@ -5841,6 +5914,10 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
             }
         }
         TabBackend::Vnc(vnc) => {
+            if s.last_cursor_overlay.0 {
+                app.set_ssh_cursor_visible(false);
+                s.last_cursor_overlay.0 = false;
+            }
             let gen = vnc.framebuffer.generation();
             if gen != vnc.last_gen || tab_switched || scale_changed || size_changed {
                 vnc.last_gen = gen;
@@ -7722,8 +7799,9 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:settings", "Settings / Preferences", if is_macos { "Cmd+," } else { "Ctrl+," }, "action"),
         ("action:toggle_theme", "Toggle Light / Dark theme", "UI theme", "action"),
         ("action:toggle_motion", "Toggle Reduced motion", "Accessibility", "action"),
-        ("action:renderer_software", "Renderer: Software (low RAM)", "Restart to apply", "action"),
-        ("action:renderer_gpu", "Renderer: GPU (Skia)", "Restart to apply", "action"),
+        ("action:renderer_balanced", "Renderer: Balanced (Skia)", "Sharp fonts, low RAM (~60-120 MB) · Restart to apply", "action"),
+        ("action:renderer_gpu", "Renderer: GPU (Skia)", "Hardware accelerated (OpenGL / Metal) · Restart to apply", "action"),
+        ("action:renderer_software", "Renderer: Low RAM (Software)", "Minimal RAM / RDP fallback · Restart to apply", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
         ("action:toggle_broadcast", "Toggle Broadcast Command", if is_macos { "Cmd+Shift+B" } else { "Ctrl+Shift+B" }, "action"),

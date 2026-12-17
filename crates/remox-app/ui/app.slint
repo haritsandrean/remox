@@ -127,8 +127,14 @@ export component AppWindow inherits Window {
 
     // Bottom status telemetry
     in-out property <string> status-text: "Ready. Select a profile in the sidebar or click Quick Connect.";
-    in-out property <string> renderer-badge: "Software";
-    in-out property <string> renderer-pref: "software";
+    in-out property <string> renderer-badge: "Balanced (Skia)";
+    in-out property <string> renderer-pref: "balanced";
+    in-out property <bool> ssh-cursor-visible: false;
+    in-out property <length> ssh-cursor-x: 0px;
+    in-out property <length> ssh-cursor-y: 0px;
+    in-out property <length> ssh-cursor-w: 8px;
+    in-out property <length> ssh-cursor-h: 16px;
+    in-out property <color> ssh-cursor-color: #6b8fff;
     in-out property <string> dpi-badge: "DPI: 100%";
     in-out property <string> perf-badge: "UI p95: 0.0 ms";
     in-out property <string> term-theme-label: "Graphite";
@@ -2209,6 +2215,27 @@ export component AppWindow inherits Window {
                                         source: root.ssh-image;
                                         image-fit: fill;
                                         image-rendering: pixelated;
+                                    }
+
+                                    // Overlay kursor ringan agar blink tidak perlu render ulang & unggah bitmap penuh.
+                                    Rectangle {
+                                        visible: root.ssh-cursor-visible;
+                                        x: root.ssh-cursor-x;
+                                        y: root.ssh-cursor-y;
+                                        width: max(2px, root.ssh-cursor-w);
+                                        height: max(4px, root.ssh-cursor-h);
+                                        background: root.ssh-cursor-color.transparentize(0.74);
+                                        border-width: 1px;
+                                        border-color: root.ssh-cursor-color.transparentize(0.25);
+                                        border-radius: 1px;
+
+                                        Rectangle {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: 2px;
+                                            height: 100%;
+                                            background: root.ssh-cursor-color;
+                                        }
                                     }
 
                                     TouchArea {

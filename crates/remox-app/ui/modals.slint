@@ -3296,19 +3296,24 @@ export component SettingsModal inherits ModalShell {
                 spacing: 8px;
                 FieldLabel { text: "Preferred mode (next launch):"; vertical-alignment: center; }
                 ChoiceChip {
-                    label: "Software";
-                    selected: root.renderer-pref != "gpu";
-                    clicked => { root.set-renderer-pref("software"); }
+                    label: "Balanced (Skia)";
+                    selected: root.renderer-pref == "balanced";
+                    clicked => { root.set-renderer-pref("balanced"); }
                 }
                 ChoiceChip {
-                    label: "GPU";
+                    label: "GPU (Skia)";
                     selected: root.renderer-pref == "gpu";
                     clicked => { root.set-renderer-pref("gpu"); }
+                }
+                ChoiceChip {
+                    label: "Low RAM";
+                    selected: root.renderer-pref == "software";
+                    clicked => { root.set-renderer-pref("software"); }
                 }
             }
 
             Text {
-                text: "GPU (default) uses Skia (DirectWrite + D3D/OpenGL on Windows, Metal + CoreText on macOS) for sharp text and icons, with automatic fallback to Software if GPU init fails. Software uses minimal RAM (~50 MB) and is enforced automatically inside RDP sessions. Restart Remox to apply renderer changes.";
+                text: "Balanced (Skia) is the Windows default: sharp DirectWrite/CoreText fonts with low RAM (~60-120 MB). GPU (Skia) uses OpenGL on Windows/Linux and Metal on macOS. Low RAM uses the minimal software renderer (auto-selected inside RDP sessions). Restart Remox to apply changes.";
                 color: Theme.muted;
                 font-size: 11.5px;
                 wrap: word-wrap;
