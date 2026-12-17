@@ -2566,22 +2566,47 @@ export component SftpFileEditorModal inherits Rectangle {
     in property <string> file-name: "";
     in property <string> remote-path: "";
     in property <string> mode-label: "";
-    in-out property <string> content: "";
+    in property <string> lang-label: "Plain text";
+    in property <image> canvas-image;
     in property <bool> dirty: false;
     in property <bool> loading: false;
     in property <bool> saving: false;
     in-out property <bool> word-wrap: true;
+    in-out property <bool> fullscreen: false;
+    in-out property <bool> find-open: false;
+    in-out property <string> find-query: "";
+    in property <string> find-count-text: "";
     in-out property <bool> confirm-discard: false;
     in property <string> error-msg: "";
     in property <string> meta-text: "";
+    in property <string> cursor-text: "Ln 1, Col 1";
+    out property <float> canvas-logical-w: ed-canvas.width / 1px;
+    out property <float> canvas-logical-h: ed-canvas.height / 1px;
+    out property <bool> editor-focused: ed-focus.has-focus;
+    out property <bool> find-focused: root.find-open && ed-find-inp.has-text-focus;
     callback close-requested();
     callback discard-and-close();
     callback save-requested();
     callback reload-requested();
-    callback content-edited(string);
+    callback toggle-word-wrap();
+    callback toggle-fullscreen();
+    callback toggle-find();
+    callback find-query-changed(string);
+    callback find-next();
+    callback find-prev();
+    callback find-close();
+    callback canvas-pointer-down(float, float, int);
+    callback canvas-pointer-move(float, float);
+    callback canvas-pointer-up();
+    callback canvas-scroll(float, float);
+    callback hover-tip(bool, string, length, length);
 
     public function focus-editor() {
-        ed-inp.focus();
+        ed-focus.focus();
+    }
+
+    public function focus-find() {
+        ed-find-inp.focus-input();
     }
 
     width: 100%;
@@ -2597,17 +2622,17 @@ export component SftpFileEditorModal inherits Rectangle {
     }
 
     Rectangle {
-        width: min(880px, parent.width - 48px);
-        height: min(640px, parent.height - 48px);
-        x: (parent.width - self.width) / 2;
-        y: max(24px, (parent.height - self.height) / 2 + (root.open ? 0px : 10px));
-        animate y { duration: Theme.motion-modal; easing: ease-out; }
+        width: root.fullscreen ? parent.width : min(980px, parent.width - 48px);
+        height: root.fullscreen ? parent.height : min(680px, parent.height - 48px);
+        x: root.fullscreen ? 0px : (parent.width - self.width) / 2;
+        y: root.fullscreen ? 0px : max(24px, (parent.height - self.height) / 2 + (root.open ? 0px : 10px));
+        animate y, width, height, border-radius { duration: Theme.motion-modal; easing: ease-out; }
         background: Theme.panel;
-        border-radius: 14px;
-        border-width: 1px;
+        border-radius: root.fullscreen ? 0px : 14px;
+        border-width: root.fullscreen ? 0px : 1px;
         border-color: Theme.border;
-        drop-shadow-blur: 14px;
-        drop-shadow-offset-y: 6px;
+        drop-shadow-blur: root.fullscreen ? 0px : 14px;
+        drop-shadow-offset-y: root.fullscreen ? 0px : 6px;
         drop-shadow-color: Theme.light-mode ? #19233326 : #00000080;
         clip: true;
 
@@ -2623,7 +2648,7 @@ export component SftpFileEditorModal inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 18px;
                     padding-right: 14px;
-                    spacing: 10px;
+                    spacing: 8px;
 
                     Image {
                         width: 18px;
@@ -2679,6 +2704,24 @@ export component SftpFileEditorModal inherits Rectangle {
                         }
                     }
 
+                    if root.lang-label != "" : Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: lang-txt.preferred-width + 14px;
+                        height: 24px;
+                        border-radius: 6px;
+                        background: Theme.accent-tint;
+                        border-width: 1px;
+                        border-color: Theme.accent-glow-soft;
+                        lang-txt := Text {
+                            text: root.lang-label;
+                            color: Theme.accent2;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
                     if root.mode-label != "" : Rectangle {
                         y: (parent.height - self.height) / 2;
                         width: mode-txt.preferred-width + 14px;
@@ -2697,6 +2740,18 @@ export component SftpFileEditorModal inherits Rectangle {
                         }
                     }
 
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        icon: @image-url("../assets/icons/search.svg");
+                        icon-size: 14px;
+                        bordered: true;
+                        active: root.find-open;
+                        enabled: !root.loading;
+                        tooltip: root.is-macos ? "Find (Cmd+F)" : "Find (Ctrl+F)";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                        clicked => { root.toggle-find(); }
+                    }
+
                     Rectangle {
                         y: (parent.height - self.height) / 2;
                         width: wrap-txt.preferred-width + 16px;
@@ -2707,7 +2762,7 @@ export component SftpFileEditorModal inherits Rectangle {
                         background: root.word-wrap ? Theme.accent-tint : (wrap-ta.has-hover ? Theme.surface2 : Theme.surface);
                         wrap-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.word-wrap = !root.word-wrap; }
+                            clicked => { root.toggle-word-wrap(); }
                         }
                         wrap-txt := Text {
                             text: "Wrap";
@@ -2721,10 +2776,25 @@ export component SftpFileEditorModal inherits Rectangle {
 
                     RemoxIconButton {
                         y: (parent.height - self.height) / 2;
+                        icon: root.fullscreen
+                            ? @image-url("../assets/icons/restore-win.svg")
+                            : @image-url("../assets/icons/maximize.svg");
+                        icon-size: 13px;
+                        bordered: true;
+                        active: root.fullscreen;
+                        tooltip: root.fullscreen ? "Exit full screen (F11)" : "Full screen (F11)";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                        clicked => { root.toggle-fullscreen(); }
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
                         icon: @image-url("../assets/icons/refresh.svg");
                         icon-size: 14px;
                         bordered: true;
                         enabled: !root.loading && !root.saving;
+                        tooltip: "Reload file";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
                         clicked => { root.reload-requested(); }
                     }
 
@@ -2732,12 +2802,87 @@ export component SftpFileEditorModal inherits Rectangle {
                         y: (parent.height - self.height) / 2;
                         icon: @image-url("../assets/icons/close.svg");
                         icon-size: 15px;
+                        tooltip: "Close";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
                         clicked => { root.close-requested(); }
                     }
                 }
             }
 
             Rectangle { height: 1px; background: Theme.line-soft; }
+
+            // Find bar (Ctrl/Cmd+F) — tetap di tree agar ed-find-inp ID selalu dapat diakses
+            Rectangle {
+                height: root.find-open ? 44px : 0px;
+                visible: self.height > 1px;
+                clip: true;
+                background: Theme.surface;
+                animate height { duration: Theme.motion-fast; easing: ease-out; }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 14px;
+                    spacing: 8px;
+
+                    ed-find-inp := RemoxInput {
+                        y: (parent.height - self.height) / 2;
+                        width: 260px;
+                        height: 30px;
+                        use-bg: true;
+                        has-icon: true;
+                        icon: @image-url("../assets/icons/search.svg");
+                        text <=> root.find-query;
+                        placeholder-text: "Find in file...";
+                        edited(txt) => { root.find-query-changed(txt); }
+                        accepted => { root.find-next(); }
+                    }
+
+                    Text {
+                        text: root.find-count-text != "" ? root.find-count-text : "";
+                        color: Theme.muted;
+                        font-size: 11.5px;
+                        font-family: Theme.mono-font;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        bordered: true;
+                        icon: @image-url("../assets/icons/chevron-left.svg");
+                        icon-size: 14px;
+                        tooltip: "Previous match (Shift+Enter)";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                        clicked => { root.find-prev(); }
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        bordered: true;
+                        icon: @image-url("../assets/icons/chevron-right.svg");
+                        icon-size: 14px;
+                        tooltip: "Next match (Enter)";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                        clicked => { root.find-next(); }
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        icon: @image-url("../assets/icons/close.svg");
+                        icon-size: 14px;
+                        tooltip: "Close find (Esc)";
+                        hover-tip(s, t, tx, ty) => { root.hover-tip(s, t, tx, ty); }
+                        clicked => { root.find-close(); }
+                    }
+                }
+            }
+
+            if root.find-open : Rectangle { height: 1px; background: Theme.line-soft; }
 
             // Unsaved-changes confirmation bar
             if root.confirm-discard : Rectangle {
@@ -2805,47 +2950,46 @@ export component SftpFileEditorModal inherits Rectangle {
                 }
             }
 
-            // Editor Body
-            Rectangle {
+            // Live Syntax-Highlighted Code Canvas
+            ed-canvas := Rectangle {
                 vertical-stretch: 1;
                 background: Theme.term;
                 clip: true;
 
-                ed-scroll := ScrollView {
-                    visible: !root.loading;
+                ed-focus := FocusScope {
                     width: 100%;
                     height: 100%;
-                    content-width: root.word-wrap ? ed-scroll.visible-width : max(ed-scroll.visible-width, ed-inp.preferred-width + 28px);
-                    content-height: max(ed-scroll.visible-height, ed-inp.preferred-height + 24px);
+                }
 
-                    TouchArea {
-                        enabled: !root.loading;
-                        x: 0px;
-                        y: 0px;
-                        width: max(ed-scroll.visible-width, ed-inp.preferred-width + 28px);
-                        height: max(ed-scroll.visible-height, ed-inp.preferred-height + 24px);
-                        mouse-cursor: MouseCursor.text;
-                        clicked => { ed-inp.focus(); }
+                Image {
+                    visible: !root.loading;
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+                    source: root.canvas-image;
+                    image-fit: fill;
+                    image-rendering: pixelated;
+                }
+
+                TouchArea {
+                    enabled: !root.loading;
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: MouseCursor.text;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            ed-focus.focus();
+                            root.canvas-pointer-down(self.mouse-x / 1px, self.mouse-y / 1px, 0);
+                        } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                            root.canvas-pointer-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                        } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                            root.canvas-pointer-up();
+                        }
                     }
-
-                    ed-inp := TextInput {
-                        enabled: !root.loading;
-                        x: 14px;
-                        y: 12px;
-                        width: root.word-wrap
-                            ? max(200px, ed-scroll.visible-width - 28px)
-                            : max(ed-scroll.visible-width - 28px, self.preferred-width + 24px);
-                        height: max(ed-scroll.visible-height - 24px, self.preferred-height);
-                        text <=> root.content;
-                        color: Theme.text;
-                        selection-background-color: Theme.accent-tint;
-                        selection-foreground-color: Theme.text;
-                        font-family: Theme.mono-font;
-                        font-size: 12.5px;
-                        single-line: false;
-                        wrap: root.word-wrap ? TextWrap.word-wrap : TextWrap.no-wrap;
-                        read-only: root.saving;
-                        edited => { root.content-edited(self.text); }
+                    scroll-event(ev) => {
+                        root.canvas-scroll(ev.delta-x / 1px, ev.delta-y / 1px);
+                        accept
                     }
                 }
 
@@ -2875,6 +3019,14 @@ export component SftpFileEditorModal inherits Rectangle {
                         horizontal-stretch: 1;
                         spacing: 10px;
                         Text {
+                            text: root.cursor-text;
+                            color: Theme.text;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            font-family: Theme.mono-font;
+                            vertical-alignment: center;
+                        }
+                        Text {
                             text: root.meta-text;
                             color: Theme.muted;
                             font-size: 11.5px;
@@ -2889,6 +3041,28 @@ export component SftpFileEditorModal inherits Rectangle {
                         }
                         Text {
                             text: "save";
+                            color: Theme.faint;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        KbdChip {
+                            y: (parent.height - self.height) / 2;
+                            height: 20px;
+                            text: root.is-macos ? "Cmd+F" : "Ctrl+F";
+                        }
+                        Text {
+                            text: "find";
+                            color: Theme.faint;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        KbdChip {
+                            y: (parent.height - self.height) / 2;
+                            height: 20px;
+                            text: "F11";
+                        }
+                        Text {
+                            text: "full";
                             color: Theme.faint;
                             font-size: 11px;
                             vertical-alignment: center;

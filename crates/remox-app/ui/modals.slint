@@ -3308,7 +3308,7 @@ export component SettingsModal inherits ModalShell {
             }
 
             Text {
-                text: "Software uses minimal RAM (~50 MB) and is enforced automatically inside RDP sessions. GPU uses FemtoVG (OpenGL on Windows/Linux, Metal via wgpu on macOS) with automatic fallback to Software if GPU initialization fails. Restart Remox to apply renderer changes.";
+                text: "GPU (default) uses Skia (DirectWrite + D3D/OpenGL on Windows, Metal + CoreText on macOS) for sharp text and icons, with automatic fallback to Software if GPU init fails. Software uses minimal RAM (~50 MB) and is enforced automatically inside RDP sessions. Restart Remox to apply renderer changes.";
                 color: Theme.muted;
                 font-size: 11.5px;
                 wrap: word-wrap;

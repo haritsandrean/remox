@@ -21,6 +21,7 @@ remox-vault = { path = "../remox-vault" }
 remox-vnc = { path = "../remox-vnc" }
 serde_json = { workspace = true }
 slint = { workspace = true }
+swash = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
@@ -33,6 +34,3 @@ slint-build = { workspace = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-slint = { workspace = true, features = ["renderer-femtovg-wgpu"] }

@@ -10,7 +10,13 @@ pub enum RendererMode {
 impl RendererMode {
     pub fn as_badge(&self) -> &'static str {
         match self {
-            Self::Gpu => "GPU (FemtoVG)",
+            Self::Gpu => {
+                if cfg!(target_os = "macos") {
+                    "GPU (Skia Metal)"
+                } else {
+                    "GPU (Skia)"
+                }
+            }
             Self::Software => {
                 if is_remote_session() {
                     "SOFTWARE-RDP"
@@ -87,11 +93,11 @@ pub fn resolve_renderer_mode_with_remote(
         env_override,
         saved_pref,
         remote_session,
-        cfg!(target_os = "macos"),
+        true,
     )
 }
 
-/// Pilih renderer dengan parameter eksplisit untuk platform default (`default_gpu = true` pada macOS).
+/// Pilih renderer dengan parameter eksplisit untuk platform default (`default_gpu = true` untuk desktop lokal).
 pub fn resolve_renderer_mode_with_platform(
     env_override: Option<&str>,
     saved_pref: Option<&str>,
@@ -100,7 +106,7 @@ pub fn resolve_renderer_mode_with_platform(
 ) -> RendererMode {
     if let Some(val) = env_override {
         let norm = val.trim().to_ascii_lowercase();
-        if norm == "gpu" || norm == "femtovg" || norm == "metal" {
+        if matches!(norm.as_str(), "gpu" | "skia" | "femtovg" | "metal") {
             return RendererMode::Gpu;
         }
         if norm == "software" || norm == "sw" {
@@ -112,7 +118,7 @@ pub fn resolve_renderer_mode_with_platform(
     }
     if let Some(val) = saved_pref {
         let norm = val.trim().to_ascii_lowercase();
-        if norm == "gpu" || norm == "femtovg" || norm == "metal" {
+        if matches!(norm.as_str(), "gpu" | "skia" | "femtovg" | "metal") {
             return RendererMode::Gpu;
         }
         if norm == "software" || norm == "sw" {
@@ -200,14 +206,9 @@ mod tests {
     };
 
     #[test]
-    fn select_renderer_defaults_to_software_for_low_memory() {
+    fn select_renderer_defaults_to_gpu_locally_and_software_over_rdp() {
         assert_eq!(select_renderer_mode_with_remote(None, true), RendererMode::Software);
-        let expected_local = if cfg!(target_os = "macos") {
-            RendererMode::Gpu
-        } else {
-            RendererMode::Software
-        };
-        assert_eq!(select_renderer_mode_with_remote(None, false), expected_local);
+        assert_eq!(select_renderer_mode_with_remote(None, false), RendererMode::Gpu);
 
         assert_eq!(
             resolve_renderer_mode_with_platform(None, None, false, false),
@@ -238,6 +239,10 @@ mod tests {
         );
         assert_eq!(
             select_renderer_mode_with_remote(Some("gpu"), true),
+            RendererMode::Gpu
+        );
+        assert_eq!(
+            select_renderer_mode_with_remote(Some("skia"), false),
             RendererMode::Gpu
         );
         assert_eq!(

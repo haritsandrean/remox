@@ -1,12 +1,15 @@
 //! Rasterizer terminal `cosmic-text` dengan tema, highlight seleksi, highlight find, dan zoom font.
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Hinting, Metrics, Shaping, SwashCache, SwashContent, Weight,
+    Attrs, Buffer, CacheKeyFlags, Family, FontSystem, Hinting, Metrics, Shaping, SwashCache,
+    SwashContent, Weight,
 };
 use remox_ssh::{TerminalSnapshot, DEFAULT_BG, DEFAULT_FG};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Format, Vector};
 
 const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/JetBrainsMono.ttf");
 
@@ -101,11 +104,12 @@ struct CachedGlyph {
     data: Vec<u8>,
 }
 
-/// Renderer terminal CPU ber-cache glyph dengan dukungan zoom font, seleksi teks, dan highlight find.
+/// Renderer terminal CPU ber-cache glyph dengan dukungan zoom font, subpixel LCD 100% DPI, seleksi teks, dan highlight find.
 pub struct TerminalRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
-    glyph_cache: HashMap<(char, bool, u32), Option<CachedGlyph>>,
+    swash_scale_ctx: ScaleContext,
+    glyph_cache: HashMap<(char, bool, u32, bool), Option<CachedGlyph>>,
     advance_cache: HashMap<u32, usize>,
     last_scale_px: u32,
     pub font_size_pt: f32,
@@ -116,6 +120,12 @@ impl Default for TerminalRenderer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Gunakan rasterisasi subpixel RGB LCD hanya pada monitor DPI rendah (mis. 1080p 100%) agar tidak fringing di HiDPI/Retina.
+#[inline]
+pub fn uses_subpixel_lcd(scale_factor: f32) -> bool {
+    !scale_factor.is_finite() || scale_factor <= 1.15
 }
 
 pub fn padding_for_scale(scale_factor: f32) -> (usize, usize) {
@@ -159,6 +169,7 @@ impl TerminalRenderer {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            swash_scale_ctx: ScaleContext::new(),
             glyph_cache: HashMap::with_capacity(256),
             advance_cache: HashMap::with_capacity(8),
             last_scale_px: 0,
@@ -248,14 +259,21 @@ impl TerminalRenderer {
         (col, row)
     }
 
-    fn get_or_rasterize(&mut self, ch: char, bold: bool, font_px: f32) -> Option<CachedGlyph> {
+    fn get_or_rasterize(
+        &mut self,
+        ch: char,
+        bold: bool,
+        font_px: f32,
+        subpixel_lcd: bool,
+    ) -> Option<CachedGlyph> {
         let size_key = font_px.round() as u32;
         if self.last_scale_px != size_key || self.glyph_cache.len() > 2048 {
             self.glyph_cache.clear();
             self.swash_cache = SwashCache::new();
+            self.swash_scale_ctx = ScaleContext::new();
             self.last_scale_px = size_key;
         }
-        let key = (ch, bold, size_key);
+        let key = (ch, bold, size_key, subpixel_lcd);
         if let Some(cached) = self.glyph_cache.get(&key) {
             return cached.clone();
         }
@@ -275,7 +293,58 @@ impl TerminalRenderer {
         if let Some(run) = buf.layout_runs().next() {
             if let Some(glyph) = run.glyphs.first() {
                 let phys = glyph.physical((0.0, 0.0), 1.0);
-                if let Some(img) = self.swash_cache.get_image(&mut self.font_system, phys.cache_key) {
+                let img = if subpixel_lcd {
+                    self.font_system
+                        .get_font(phys.cache_key.font_id, phys.cache_key.font_weight)
+                        .and_then(|font| {
+                            let swash_font = font.as_swash();
+                            let wght_var = swash_font
+                                .variations()
+                                .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
+                            let mut scaler = self
+                                .swash_scale_ctx
+                                .builder(swash_font)
+                                .size(f32::from_bits(phys.cache_key.font_size_bits))
+                                .hint(!phys.cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
+                            if let Some(variation) = wght_var {
+                                scaler = scaler.normalized_coords(
+                                    swash_font.variations().normalized_coords([(
+                                        swash::Tag::from_be_bytes(*b"wght"),
+                                        f32::from(phys.cache_key.font_weight.0)
+                                            .clamp(variation.min_value(), variation.max_value()),
+                                    )]),
+                                );
+                            }
+                            let mut scaler = scaler.build();
+                            let offset = Vector::new(
+                                phys.cache_key.x_bin.as_float(),
+                                phys.cache_key.y_bin.as_float(),
+                            );
+                            Render::new(&[
+                                Source::ColorOutline(0),
+                                Source::ColorBitmap(StrikeWith::BestFit),
+                                Source::Outline,
+                            ])
+                            .format(Format::Subpixel)
+                            .offset(offset)
+                            .render(&mut scaler, phys.cache_key.glyph_id)
+                        })
+                } else {
+                    None
+                };
+
+                if let Some(img) = img {
+                    out = Some(CachedGlyph {
+                        left: img.placement.left + phys.x,
+                        top: img.placement.top - phys.y,
+                        width: img.placement.width as usize,
+                        height: img.placement.height as usize,
+                        content: img.content,
+                        data: img.data,
+                    });
+                } else if let Some(img) =
+                    self.swash_cache.get_image(&mut self.font_system, phys.cache_key)
+                {
                     out = Some(CachedGlyph {
                         left: img.placement.left + phys.x,
                         top: img.placement.top - phys.y,
@@ -326,6 +395,7 @@ impl TerminalRenderer {
 
         let (font_px, cell_w, cell_h, baseline) = self.metrics_for_scale(scale_factor);
         let (pad_x, pad_y) = padding_for_scale(scale_factor);
+        let subpixel_lcd = uses_subpixel_lcd(scale_factor);
         let draw_w = w.saturating_sub(pad_x);
         let draw_h = h.saturating_sub(pad_y);
         let max_rows = snap.rows.min((draw_h / cell_h) + 1);
@@ -380,7 +450,9 @@ impl TerminalRenderer {
                     fill_rect(bytes, w, x0, uy, x1, y1.saturating_sub(1), fg);
                 }
                 if cell.ch != ' ' && cell.ch != '\0' {
-                    if let Some(glyph) = self.get_or_rasterize(cell.ch, cell.bold, font_px) {
+                    if let Some(glyph) =
+                        self.get_or_rasterize(cell.ch, cell.bold, font_px, subpixel_lcd)
+                    {
                         blend_glyph(
                             bytes,
                             w,
@@ -498,7 +570,53 @@ fn blend_glyph(
                 }
             }
         }
-        SwashContent::SubpixelMask | SwashContent::Color => {
+        SwashContent::SubpixelMask => {
+            let tbl = srgb_tables();
+            let fg_r = tbl.to_lin[usize::from(fg[0])];
+            let fg_g = tbl.to_lin[usize::from(fg[1])];
+            let fg_b = tbl.to_lin[usize::from(fg[2])];
+            for gy in 0..glyph.height {
+                let dy = dst_y0 + gy as i32;
+                if dy < 0 || dy >= max_h as i32 {
+                    continue;
+                }
+                let row_off = (dy as usize) * stride_w;
+                for gx in 0..glyph.width {
+                    let dx = dst_x0 + gx as i32;
+                    if dx < 0 || dx >= stride_w as i32 {
+                        continue;
+                    }
+                    let s_idx = (gy * glyph.width + gx) * 4;
+                    if s_idx + 3 >= glyph.data.len() {
+                        continue;
+                    }
+                    let cov_r = glyph.data[s_idx];
+                    let cov_g = glyph.data[s_idx + 1];
+                    let cov_b = glyph.data[s_idx + 2];
+                    if cov_r == 0 && cov_g == 0 && cov_b == 0 {
+                        continue;
+                    }
+                    let idx = (row_off + (dx as usize)) * 4;
+                    if cov_r == 255 && cov_g == 255 && cov_b == 255 {
+                        buf[idx] = fg[0];
+                        buf[idx + 1] = fg[1];
+                        buf[idx + 2] = fg[2];
+                    } else {
+                        let ar = boost_glyph_alpha(cov_r, font_px, is_dark_bg);
+                        let ag = boost_glyph_alpha(cov_g, font_px, is_dark_bg);
+                        let ab = boost_glyph_alpha(cov_b, font_px, is_dark_bg);
+                        let bg_r = tbl.to_lin[usize::from(buf[idx])];
+                        let bg_g = tbl.to_lin[usize::from(buf[idx + 1])];
+                        let bg_b = tbl.to_lin[usize::from(buf[idx + 2])];
+                        buf[idx] = lin_to_srgb_u8(fg_r * ar + bg_r * (1.0 - ar));
+                        buf[idx + 1] = lin_to_srgb_u8(fg_g * ag + bg_g * (1.0 - ag));
+                        buf[idx + 2] = lin_to_srgb_u8(fg_b * ab + bg_b * (1.0 - ab));
+                    }
+                    buf[idx + 3] = 255;
+                }
+            }
+        }
+        SwashContent::Color => {
             for gy in 0..glyph.height {
                 let dy = dst_y0 + gy as i32;
                 if dy < 0 || dy >= max_h as i32 {
@@ -587,7 +705,8 @@ mod tests {
                 .any(|(name, _)| name.eq_ignore_ascii_case("JetBrains Mono"))
         });
         assert!(loaded, "JetBrains Mono wajib dimuat ke FontSystem");
-        assert!(renderer.get_or_rasterize('A', false, 14.0).is_some());
+        assert!(renderer.get_or_rasterize('A', false, 14.0, true).is_some());
+        assert!(renderer.get_or_rasterize('A', false, 14.0, false).is_some());
     }
 
     #[test]
@@ -685,7 +804,7 @@ mod tests {
 
             // Pastikan batang horizontal atas huruf 'P' pada "Password:" (row 3, col 21) tidak terpotong
             let p_glyph = renderer
-                .get_or_rasterize('P', false, font_px)
+                .get_or_rasterize('P', false, font_px, uses_subpixel_lcd(scale))
                 .expect("'P' wajib ter-rasterize");
             assert!(p_glyph.width > 0 && p_glyph.height >= 7, "pt={pt}");
             let p_x0 = (pad_x + 21 * cell_w) as i32 + p_glyph.left;
@@ -748,7 +867,7 @@ mod tests {
             }
 
             let p_glyph = renderer
-                .get_or_rasterize('P', false, font_px)
+                .get_or_rasterize('P', false, font_px, uses_subpixel_lcd(scale))
                 .expect("'P' wajib ter-rasterize pada 100% DPI");
             assert!(p_glyph.width > 0 && p_glyph.height >= 7, "pt={pt}");
             let p_x0 = pad_x as i32 + p_glyph.left;
@@ -786,5 +905,44 @@ mod tests {
         assert!(!super::is_cell_selected(6, 0, (2, -10), (5, 0)));
         let vp_top_line = (0_i32) - (10_i32);
         assert!(super::is_cell_selected(2, vp_top_line, (2, -10), (5, 0)));
+    }
+
+    #[test]
+    fn subpixel_lcd_active_at_100_dpi_and_disabled_at_hidpi() {
+        assert!(uses_subpixel_lcd(1.0));
+        assert!(uses_subpixel_lcd(1.1));
+        assert!(!uses_subpixel_lcd(1.25));
+        assert!(!uses_subpixel_lcd(2.0));
+
+        let mut renderer = TerminalRenderer::new();
+        let sub_glyph = renderer
+            .get_or_rasterize('M', false, 14.0, true)
+            .expect("glyph 'M' subpixel wajib tersedia pada 100% DPI");
+        assert_eq!(sub_glyph.content, SwashContent::SubpixelMask);
+
+        let gray_glyph = renderer
+            .get_or_rasterize('M', false, 18.0, false)
+            .expect("glyph 'M' mask wajib tersedia pada HiDPI");
+        assert_eq!(gray_glyph.content, SwashContent::Mask);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = TerminalEngine::new(rt.handle(), 20, 4);
+        rt.block_on(async {
+            engine.feed_bytes_async(b"Subpixel100%\r\n").await;
+            engine.flush().await;
+        });
+        let snap = engine.snapshot();
+        for theme in [TerminalThemeKind::GraphiteDark, TerminalThemeKind::Light] {
+            renderer.theme = theme;
+            let buf = renderer.render_to_pixel_buffer(&snap, 320, 120, 1.0, None, &[], false);
+            let bg = theme.palette().bg;
+            let has_subpixel_tint = buf.as_bytes().chunks_exact(4).any(|px| {
+                px[..3] != bg && (px[0] != px[1] || px[1] != px[2])
+            });
+            assert!(has_subpixel_tint, "theme {:?} wajib merasterisasi subpixel RGB", theme);
+        }
     }
 }

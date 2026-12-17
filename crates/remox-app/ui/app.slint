@@ -224,14 +224,24 @@ export component AppWindow inherits Window {
     in-out property <string> sftp-editor-file-name: "";
     in-out property <string> sftp-editor-remote-path: "";
     in-out property <string> sftp-editor-mode-label: "";
-    in-out property <string> sftp-editor-content: "";
+    in-out property <string> sftp-editor-lang-label: "Plain text";
+    in-out property <image> sftp-editor-canvas-image;
     in-out property <bool> sftp-editor-dirty: false;
     in-out property <bool> sftp-editor-loading: false;
     in-out property <bool> sftp-editor-saving: false;
     in-out property <bool> sftp-editor-word-wrap: true;
+    in-out property <bool> sftp-editor-fullscreen: false;
+    in-out property <bool> sftp-editor-find-open: false;
+    in-out property <string> sftp-editor-find-query: "";
+    in-out property <string> sftp-editor-find-count: "";
     in-out property <bool> sftp-editor-confirm-discard: false;
     in-out property <string> sftp-editor-error-msg: "";
     in-out property <string> sftp-editor-meta-text: "";
+    in-out property <string> sftp-editor-cursor-text: "Ln 1, Col 1";
+    out property <float> sftp-editor-canvas-w: sftp-ed-modal.canvas-logical-w;
+    out property <float> sftp-editor-canvas-h: sftp-ed-modal.canvas-logical-h;
+    out property <bool> sftp-editor-focused: sftp-ed-modal.editor-focused;
+    out property <bool> sftp-editor-find-focused: sftp-ed-modal.find-focused;
 
     // Properti konfirmasi keluar saat sesi/transfer masih aktif
     in-out property <bool> show-quit-modal: false;
@@ -498,7 +508,17 @@ export component AppWindow inherits Window {
     callback sftp-editor-discard();
     callback sftp-editor-save();
     callback sftp-editor-reload();
-    callback sftp-editor-edited(string);
+    callback sftp-editor-toggle-wrap();
+    callback sftp-editor-toggle-fullscreen();
+    callback sftp-editor-toggle-find();
+    callback sftp-editor-find-changed(string);
+    callback sftp-editor-find-next();
+    callback sftp-editor-find-prev();
+    callback sftp-editor-find-close();
+    callback sftp-editor-pointer-down(float, float, int);
+    callback sftp-editor-pointer-move(float, float);
+    callback sftp-editor-pointer-up();
+    callback sftp-editor-scroll(float, float);
     callback paste-confirm();
     callback paste-cancel();
     callback import-format-changed(string);
@@ -530,6 +550,10 @@ export component AppWindow inherits Window {
 
     public function focus-sftp-editor() {
         sftp-ed-modal.focus-editor();
+    }
+
+    public function focus-sftp-editor-find() {
+        sftp-ed-modal.focus-find();
     }
 
     public function ensure-tab-visible(idx: int) {
@@ -2184,6 +2208,7 @@ export component AppWindow inherits Window {
                                         height: 100%;
                                         source: root.ssh-image;
                                         image-fit: fill;
+                                        image-rendering: pixelated;
                                     }
 
                                     TouchArea {
@@ -3601,19 +3626,36 @@ export component AppWindow inherits Window {
         file-name: root.sftp-editor-file-name;
         remote-path: root.sftp-editor-remote-path;
         mode-label: root.sftp-editor-mode-label;
-        content <=> root.sftp-editor-content;
+        lang-label: root.sftp-editor-lang-label;
+        canvas-image: root.sftp-editor-canvas-image;
         dirty: root.sftp-editor-dirty;
         loading: root.sftp-editor-loading;
         saving: root.sftp-editor-saving;
         word-wrap <=> root.sftp-editor-word-wrap;
+        fullscreen <=> root.sftp-editor-fullscreen;
+        find-open <=> root.sftp-editor-find-open;
+        find-query <=> root.sftp-editor-find-query;
+        find-count-text: root.sftp-editor-find-count;
         confirm-discard <=> root.sftp-editor-confirm-discard;
         error-msg: root.sftp-editor-error-msg;
         meta-text: root.sftp-editor-meta-text;
+        cursor-text: root.sftp-editor-cursor-text;
         close-requested => { root.sftp-editor-close(); }
         discard-and-close => { root.sftp-editor-discard(); }
         save-requested => { root.sftp-editor-save(); }
         reload-requested => { root.sftp-editor-reload(); }
-        content-edited(txt) => { root.sftp-editor-edited(txt); }
+        toggle-word-wrap => { root.sftp-editor-toggle-wrap(); }
+        toggle-fullscreen => { root.sftp-editor-toggle-fullscreen(); }
+        toggle-find => { root.sftp-editor-toggle-find(); }
+        find-query-changed(txt) => { root.sftp-editor-find-changed(txt); }
+        find-next => { root.sftp-editor-find-next(); }
+        find-prev => { root.sftp-editor-find-prev(); }
+        find-close => { root.sftp-editor-find-close(); }
+        canvas-pointer-down(px, py, btn) => { root.sftp-editor-pointer-down(px, py, btn); }
+        canvas-pointer-move(px, py) => { root.sftp-editor-pointer-move(px, py); }
+        canvas-pointer-up => { root.sftp-editor-pointer-up(); }
+        canvas-scroll(dx, dy) => { root.sftp-editor-scroll(dx, dy); }
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
     }
 
     // FLOATING BROADCAST TARGETS POPOVER

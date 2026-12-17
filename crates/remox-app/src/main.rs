@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Remox Desktop App: Multi-tab SSH Terminal, Encrypted Vault, RDP, dan VNC.
 
+mod code_editor;
 mod session_mgr;
 mod sftp_mgr;
 mod term_render;
+
+use code_editor::{CodeEditorDoc, CodeEditorRenderer, EditorPos};
 
 use remox_core::{
     format_port_forward_spec, parse_jump_spec, validate_port_forward, PortForwardKind,
@@ -512,6 +515,53 @@ struct SftpEditorState {
     loading: bool,
     saving: bool,
     pending_reload: bool,
+    doc: CodeEditorDoc,
+    renderer: CodeEditorRenderer,
+    needs_redraw: bool,
+    dragging_selection: bool,
+    dragging_scrollbar: bool,
+    drag_pointer: Option<(f32, f32)>,
+    last_auto_scroll_at: Option<Instant>,
+    last_click_at: Option<Instant>,
+    last_click_pos: (f32, f32),
+    click_streak: u8,
+    last_canvas_phys: (u32, u32),
+    last_scale: f32,
+    last_light_mode: bool,
+    last_blink_on: bool,
+    blink_start: Option<Instant>,
+}
+
+impl SftpEditorState {
+    fn layout(&mut self, pw: u32, ph: u32, scale: f32) -> code_editor::EditorLayout {
+        self.renderer
+            .layout_metrics(pw, ph, scale, self.doc.line_count())
+    }
+
+    fn pixel_to_pos(&mut self, lx: f32, ly: f32, pw: u32, ph: u32, scale: f32) -> EditorPos {
+        self.renderer
+            .pixel_to_pos(&self.doc, lx, ly, pw, ph, scale)
+    }
+
+    fn render_buffer(
+        &mut self,
+        pw: u32,
+        ph: u32,
+        scale: f32,
+        light_mode: bool,
+        blink_on: bool,
+        focused: bool,
+    ) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+        self.renderer.render_to_pixel_buffer(
+            &self.doc,
+            pw,
+            ph,
+            scale,
+            light_mode,
+            blink_on,
+            focused,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -764,9 +814,9 @@ fn init_app_runtime(
     app.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     app.set_renderer_badge(renderer_badge.into());
     let saved_pref = match store.settings.renderer.as_deref() {
-        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "femtovg" | "metal") => "gpu",
+        Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "gpu" | "skia" | "femtovg" | "metal") => "gpu",
         Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "software" | "sw") => "software",
-        _ if cfg!(target_os = "macos") => "gpu",
+        _ if renderer_badge.starts_with("GPU") => "gpu",
         _ => "software",
     };
     app.set_renderer_pref(saved_pref.into());
@@ -952,29 +1002,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .select();
         RendererMode::Software.as_badge().to_string()
     } else {
-        let mut selected_badge: Option<&'static str> = None;
-        #[cfg(target_os = "macos")]
+        if slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("skia".into())
+            .select()
+            .is_ok()
         {
-            if slint::BackendSelector::new()
-                .backend_name("winit".into())
-                .renderer_name("femtovg-wgpu".into())
-                .select()
-                .is_ok()
-            {
-                selected_badge = Some("GPU (Metal)");
-            }
-        }
-        if selected_badge.is_none()
-            && slint::BackendSelector::new()
-                .backend_name("winit".into())
-                .renderer_name("femtovg".into())
-                .select()
-                .is_ok()
-        {
-            selected_badge = Some("GPU (FemtoVG)");
-        }
-        if let Some(badge) = selected_badge {
-            badge.to_string()
+            RendererMode::Gpu.as_badge().to_string()
         } else {
             let _ = slint::BackendSelector::new()
                 .backend_name("winit".into())
@@ -1013,7 +1047,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && s.active_mfa.is_none()
                 && s.mfa_queue.is_empty()
                 && s.pending_resize_deadline.is_none()
-                && s.os_drop_flush_at.is_none();
+                && s.os_drop_flush_at.is_none()
+                && !app.get_show_sftp_editor_modal();
             s.tick_is_idle = idle_now;
             !idle_now
         };
@@ -1125,7 +1160,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         app.on_set_renderer_pref(move |pref| {
             let Some(app) = app_weak.upgrade() else { return; };
-            let norm = if matches!(pref.trim().to_ascii_lowercase().as_str(), "gpu" | "femtovg") {
+            let norm = if matches!(pref.trim().to_ascii_lowercase().as_str(), "gpu" | "skia" | "femtovg" | "metal") {
                 "gpu"
             } else {
                 "software"
@@ -1135,7 +1170,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             s.store.settings.renderer = Some(norm.to_string());
             let _ = s.store.save_settings();
             let msg = if norm == "gpu" {
-                "Renderer set to GPU (FemtoVG). Restart Remox to apply."
+                "Renderer set to GPU (Skia). Restart Remox to apply."
             } else {
                 "Renderer set to Software (low RAM). Restart Remox to apply."
             };
@@ -4128,16 +4163,22 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 
                 let mapped = map_winit_physical_key(key_ev.physical_key);
 
-                // Shortcut Simpan (Ctrl+S / Cmd+S) di modal Quick View / Edit SFTP
-                if pressed
-                    && app.get_show_sftp_editor_modal()
-                    && primary
-                    && !shift
-                    && !alt
-                    && matches!(mapped, Some(PhysicalKey::Char('s' | 'S')))
-                {
-                    sftp_editor_save_requested(&app, &mut s);
-                    return EventResult::PreventDefault;
+                // Shortcut & input lengkap untuk SFTP Code Editor (Full Screen, Find, Edit, Zoom, Copy/Paste)
+                if pressed && app.get_show_sftp_editor_modal() {
+                    if let Some(res) = handle_sftp_editor_key_event(
+                        &app,
+                        &mut s,
+                        key_ev,
+                        mapped,
+                        ctrl,
+                        shift,
+                        alt,
+                        super_key,
+                        primary,
+                        is_macos,
+                    ) {
+                        return res;
+                    }
                 }
 
                 // Tangani Cmd+Q di macOS bahkan saat modal non-quit terbuka agar konfirmasi tutup selalu konsisten.
@@ -5819,6 +5860,8 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
             }
         }
     }
+
+    render_sftp_editor_if_needed(app, s, now);
 }
 
 fn build_stage_rgba_image(
@@ -7680,7 +7723,7 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:toggle_theme", "Toggle Light / Dark theme", "UI theme", "action"),
         ("action:toggle_motion", "Toggle Reduced motion", "Accessibility", "action"),
         ("action:renderer_software", "Renderer: Software (low RAM)", "Restart to apply", "action"),
-        ("action:renderer_gpu", "Renderer: GPU (FemtoVG)", "Restart to apply", "action"),
+        ("action:renderer_gpu", "Renderer: GPU (Skia)", "Restart to apply", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
         ("action:toggle_broadcast", "Toggle Broadcast Command", if is_macos { "Cmd+Shift+B" } else { "Ctrl+Shift+B" }, "action"),
@@ -11470,23 +11513,6 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
     {
         let app_weak = app.as_weak();
         let st = Rc::clone(state);
-        app.on_sftp_editor_edited(move |txt| {
-            let Some(app) = app_weak.upgrade() else { return; };
-            let mut s = st.borrow_mut();
-            let raw = txt.as_str();
-            let dirty = raw != s.sftp_editor.original_text;
-            let uses_crlf = s.sftp_editor.uses_crlf;
-            s.sftp_editor.dirty = dirty;
-            app.set_sftp_editor_dirty(dirty);
-            app.set_sftp_editor_confirm_discard(false);
-            app.set_sftp_editor_error_msg("".into());
-            app.set_sftp_editor_meta_text(format_editor_meta(raw, uses_crlf).into());
-        });
-    }
-
-    {
-        let app_weak = app.as_weak();
-        let st = Rc::clone(state);
         app.on_sftp_editor_save(move || {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
@@ -11521,6 +11547,275 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
             sftp_editor_confirm_discard(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_toggle_wrap(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let next = !app.get_sftp_editor_word_wrap();
+            app.set_sftp_editor_word_wrap(next);
+            s.sftp_editor.doc.word_wrap = next;
+            let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+            let lay = s.sftp_editor.layout(pw, ph, scale);
+            s.sftp_editor
+                .doc
+                .ensure_cursor_visible(lay.visible_rows, lay.text_cols);
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_toggle_fullscreen(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let next = !app.get_sftp_editor_fullscreen();
+            app.set_sftp_editor_fullscreen(next);
+            s.sftp_editor.needs_redraw = true;
+            drop(s);
+            app.invoke_focus_sftp_editor();
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_toggle_find(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if app.get_sftp_editor_find_open() {
+                app.set_sftp_editor_find_open(false);
+                s.sftp_editor.doc.set_find_query("");
+                app.set_sftp_editor_find_count("".into());
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+                drop(s);
+                app.invoke_focus_sftp_editor();
+            } else {
+                sftp_editor_open_find(&app, &mut s);
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_find_changed(move |q| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.sftp_editor.doc.set_find_query(q.as_str());
+            if let Some(&(l, c, len)) = s
+                .sftp_editor
+                .doc
+                .active_match_idx
+                .and_then(|i| s.sftp_editor.doc.find_matches.get(i))
+            {
+                s.sftp_editor.doc.anchor = Some(EditorPos { line: l, col: c });
+                s.sftp_editor.doc.cursor = EditorPos { line: l, col: c + len };
+                let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                s.sftp_editor
+                    .doc
+                    .ensure_cursor_visible(lay.visible_rows, lay.text_cols);
+            }
+            app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_find_next(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if s.sftp_editor.doc.find_next() {
+                let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                s.sftp_editor
+                    .doc
+                    .ensure_cursor_visible(lay.visible_rows, lay.text_cols);
+            }
+            app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_find_prev(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if s.sftp_editor.doc.find_prev() {
+                let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                s.sftp_editor
+                    .doc
+                    .ensure_cursor_visible(lay.visible_rows, lay.text_cols);
+            }
+            app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_find_close(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            app.set_sftp_editor_find_open(false);
+            s.sftp_editor.doc.set_find_query("");
+            app.set_sftp_editor_find_count("".into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+            drop(s);
+            app.invoke_focus_sftp_editor();
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_pointer_down(move |lx, ly, _btn| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if s.sftp_editor.loading {
+                return;
+            }
+            let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+            if s.sftp_editor.renderer.is_on_vertical_scrollbar(lx, pw, scale) {
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                let ratio = (ly * scale) / (ph.max(1) as f32);
+                s.sftp_editor
+                    .doc
+                    .scroll_to_ratio(ratio, lay.visible_rows, lay.text_cols);
+                s.sftp_editor.dragging_scrollbar = true;
+                s.sftp_editor.dragging_selection = false;
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+                return;
+            }
+
+            let now = Instant::now();
+            let same_spot = (lx - s.sftp_editor.last_click_pos.0).abs() <= 6.0
+                && (ly - s.sftp_editor.last_click_pos.1).abs() <= 6.0;
+            let rapid = s
+                .sftp_editor
+                .last_click_at
+                .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(420));
+            let streak = if same_spot && rapid {
+                (s.sftp_editor.click_streak % 3) + 1
+            } else {
+                1
+            };
+            s.sftp_editor.click_streak = streak;
+            s.sftp_editor.last_click_at = Some(now);
+            s.sftp_editor.last_click_pos = (lx, ly);
+
+            let pos = s.sftp_editor.pixel_to_pos(lx, ly, pw, ph, scale);
+            let shift = s.modifiers.shift_key();
+            if streak == 2 {
+                s.sftp_editor.doc.select_word_at(pos);
+            } else if streak == 3 {
+                s.sftp_editor.doc.select_line_at(pos.line);
+            } else {
+                s.sftp_editor.doc.set_cursor(pos, shift);
+            }
+            s.sftp_editor.dragging_selection = streak == 1;
+            s.sftp_editor.dragging_scrollbar = false;
+            s.sftp_editor.drag_pointer = Some((lx, ly));
+            s.sftp_editor.blink_start = Some(now);
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, now);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_pointer_move(move |lx, ly| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if s.sftp_editor.loading {
+                return;
+            }
+            let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+            if s.sftp_editor.dragging_scrollbar {
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                let ratio = (ly * scale) / (ph.max(1) as f32);
+                s.sftp_editor
+                    .doc
+                    .scroll_to_ratio(ratio, lay.visible_rows, lay.text_cols);
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+                return;
+            }
+            if !s.sftp_editor.dragging_selection {
+                return;
+            }
+            s.sftp_editor.drag_pointer = Some((lx, ly));
+            let clamped_y = ly.clamp(0.0, app.get_sftp_editor_canvas_h().max(1.0));
+            let clamped_x = lx.max(0.0);
+            let pos = s.sftp_editor.pixel_to_pos(clamped_x, clamped_y, pw, ph, scale);
+            s.sftp_editor.doc.set_cursor(pos, true);
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
+        });
+    }
+
+    {
+        let st = Rc::clone(state);
+        app.on_sftp_editor_pointer_up(move || {
+            let mut s = st.borrow_mut();
+            s.sftp_editor.dragging_selection = false;
+            s.sftp_editor.dragging_scrollbar = false;
+            s.sftp_editor.drag_pointer = None;
+            s.sftp_editor.last_auto_scroll_at = None;
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_sftp_editor_scroll(move |dx, dy| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if s.sftp_editor.loading {
+                return;
+            }
+            let (pw, ph, scale) = sftp_editor_canvas_phys(&app, &s);
+            let lay = s.sftp_editor.layout(pw, ph, scale);
+            let d_rows: isize = if dy.abs() > 0.1 {
+                if dy > 0.0 { -3 } else { 3 }
+            } else {
+                0
+            };
+            let d_cols: isize = if dx.abs() > 0.1 {
+                if dx > 0.0 { -4 } else { 4 }
+            } else {
+                0
+            };
+            s.sftp_editor
+                .doc
+                .scroll_by(d_rows, d_cols, lay.visible_rows, lay.text_cols);
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(&app, &mut s, Instant::now());
         });
     }
 }
@@ -11837,6 +12132,8 @@ fn open_sftp_quick_editor(
     let mode_label = ssh.sftp.mode_label.clone();
     handle.request_read_text_file(&remote_path, MAX_QUICK_EDIT_BYTES);
 
+    let initial_lang = code_editor::SyntaxLang::detect(&file_name, "").label();
+    let keep_font_pt = s.sftp_editor.renderer.font_size_pt.clamp(10.0, 24.0);
     s.sftp_editor = SftpEditorState {
         tab_id,
         remote_path: remote_path.clone(),
@@ -11848,18 +12145,448 @@ fn open_sftp_quick_editor(
         loading: true,
         saving: false,
         pending_reload: false,
+        doc: CodeEditorDoc::from_text(&file_name, "", app.get_sftp_editor_word_wrap()),
+        renderer: {
+            let mut r = CodeEditorRenderer::new();
+            r.set_font_size_pt(keep_font_pt);
+            r
+        },
+        needs_redraw: true,
+        blink_start: Some(Instant::now()),
+        ..Default::default()
     };
     app.set_sftp_editor_file_name(file_name.into());
     app.set_sftp_editor_remote_path(remote_path.into());
     app.set_sftp_editor_mode_label(mode_label.into());
-    app.set_sftp_editor_content("".into());
+    app.set_sftp_editor_lang_label(initial_lang.into());
     app.set_sftp_editor_dirty(false);
     app.set_sftp_editor_loading(true);
     app.set_sftp_editor_saving(false);
+    app.set_sftp_editor_find_open(false);
+    app.set_sftp_editor_find_query("".into());
+    app.set_sftp_editor_find_count("".into());
     app.set_sftp_editor_confirm_discard(false);
     app.set_sftp_editor_error_msg("".into());
     app.set_sftp_editor_meta_text("Loading...".into());
+    app.set_sftp_editor_cursor_text("Ln 1, Col 1".into());
     app.set_show_sftp_editor_modal(true);
+}
+
+fn sftp_editor_canvas_phys(app: &AppWindow, s: &AppState) -> (u32, u32, f32) {
+    let scale = if s.scale_factor.is_finite() && s.scale_factor > 0.25 {
+        s.scale_factor
+    } else {
+        1.0
+    };
+    let lw = app.get_sftp_editor_canvas_w().max(320.0);
+    let lh = app.get_sftp_editor_canvas_h().max(200.0);
+    let pw = ((lw * scale).round() as u32).max(160);
+    let ph = ((lh * scale).round() as u32).max(120);
+    (pw, ph, scale)
+}
+
+fn sync_sftp_editor_meta(app: &AppWindow, s: &mut AppState) {
+    let text = s.sftp_editor.doc.text();
+    let dirty = text != s.sftp_editor.original_text;
+    let uses_crlf = s.sftp_editor.uses_crlf;
+    s.sftp_editor.dirty = dirty;
+    s.sftp_editor.needs_redraw = true;
+    s.sftp_editor.blink_start = Some(Instant::now());
+    app.set_sftp_editor_dirty(dirty);
+    app.set_sftp_editor_confirm_discard(false);
+    app.set_sftp_editor_error_msg("".into());
+    app.set_sftp_editor_lang_label(s.sftp_editor.doc.lang.label().into());
+    app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+    app.set_sftp_editor_meta_text(format_editor_meta(&text, uses_crlf).into());
+    app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
+}
+
+fn sftp_editor_open_find(app: &AppWindow, s: &mut AppState) {
+    if let Some(sel) = s.sftp_editor.doc.selected_text() {
+        if !sel.contains('\n') && sel.chars().count() <= 120 {
+            app.set_sftp_editor_find_query(sel.as_str().into());
+            s.sftp_editor.doc.set_find_query(&sel);
+        }
+    }
+    app.set_sftp_editor_find_open(true);
+    app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
+    s.sftp_editor.needs_redraw = true;
+    render_sftp_editor_if_needed(app, s, Instant::now());
+    app.invoke_focus_sftp_editor_find();
+}
+
+fn render_sftp_editor_if_needed(app: &AppWindow, s: &mut AppState, now: Instant) {
+    if !app.get_show_sftp_editor_modal() || s.sftp_editor.loading {
+        return;
+    }
+    let (pw, ph, scale) = sftp_editor_canvas_phys(app, s);
+
+    if s.sftp_editor.dragging_selection {
+        if let Some((lx, ly)) = s.sftp_editor.drag_pointer {
+            let canvas_h = app.get_sftp_editor_canvas_h().max(1.0);
+            let delta_rows: isize = if ly < 0.0 {
+                -2
+            } else if ly > canvas_h {
+                2
+            } else {
+                0
+            };
+            let due = s
+                .sftp_editor
+                .last_auto_scroll_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(45));
+            if delta_rows != 0 && due {
+                s.sftp_editor.last_auto_scroll_at = Some(now);
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                s.sftp_editor
+                    .doc
+                    .scroll_by(delta_rows, 0, lay.visible_rows, lay.text_cols);
+                let cy = ly.clamp(0.0, canvas_h);
+                let pos = s.sftp_editor.pixel_to_pos(lx.max(0.0), cy, pw, ph, scale);
+                s.sftp_editor.doc.set_cursor(pos, true);
+                app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+                s.sftp_editor.needs_redraw = true;
+            }
+        }
+    }
+
+    let focused = app.get_sftp_editor_focused() && !app.get_sftp_editor_find_focused();
+    let elapsed_ms = s
+        .sftp_editor
+        .blink_start
+        .map(|t| now.duration_since(t).as_millis())
+        .unwrap_or(0);
+    let blink_on = if !focused {
+        false
+    } else if elapsed_ms < 400 {
+        true
+    } else {
+        ((elapsed_ms - 400) / 530) % 2 == 0
+    };
+    let light_mode = s.store.settings.ui_theme.as_deref() == Some("light");
+
+    let changed = s.sftp_editor.needs_redraw
+        || s.sftp_editor.last_canvas_phys != (pw, ph)
+        || (s.sftp_editor.last_scale - scale).abs() > 0.01
+        || s.sftp_editor.last_light_mode != light_mode
+        || s.sftp_editor.last_blink_on != blink_on;
+
+    if !changed {
+        return;
+    }
+
+    s.sftp_editor.needs_redraw = false;
+    s.sftp_editor.last_canvas_phys = (pw, ph);
+    s.sftp_editor.last_scale = scale;
+    s.sftp_editor.last_light_mode = light_mode;
+    s.sftp_editor.last_blink_on = blink_on;
+
+    let pix = s
+        .sftp_editor
+        .render_buffer(pw, ph, scale, light_mode, blink_on, focused);
+    app.set_sftp_editor_canvas_image(Image::from_rgba8(pix));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sftp_editor_key_event(
+    app: &AppWindow,
+    s: &mut AppState,
+    key_ev: &slint::winit_030::winit::event::KeyEvent,
+    mapped: Option<PhysicalKey>,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+    primary: bool,
+    is_macos: bool,
+) -> Option<EventResult> {
+    if primary && !shift && !alt && matches!(mapped, Some(PhysicalKey::Char('s' | 'S'))) {
+        sftp_editor_save_requested(app, s);
+        return Some(EventResult::PreventDefault);
+    }
+
+    if matches!(mapped, Some(PhysicalKey::F(11)))
+        || (is_macos && super_key && ctrl && !alt && !shift && matches!(mapped, Some(PhysicalKey::Char('f' | 'F'))))
+    {
+        let next = !app.get_sftp_editor_fullscreen();
+        app.set_sftp_editor_fullscreen(next);
+        s.sftp_editor.needs_redraw = true;
+        return Some(EventResult::PreventDefault);
+    }
+
+    if app.get_sftp_editor_find_focused() {
+        if matches!(mapped, Some(PhysicalKey::Escape)) {
+            app.set_sftp_editor_find_open(false);
+            s.sftp_editor.doc.set_find_query("");
+            app.set_sftp_editor_find_count("".into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(app, s, Instant::now());
+            app.invoke_focus_sftp_editor();
+            return Some(EventResult::PreventDefault);
+        }
+        if matches!(mapped, Some(PhysicalKey::Enter | PhysicalKey::NumpadEnter)) {
+            let moved = if shift {
+                s.sftp_editor.doc.find_prev()
+            } else {
+                s.sftp_editor.doc.find_next()
+            };
+            if moved {
+                let (pw, ph, scale) = sftp_editor_canvas_phys(app, s);
+                let lay = s.sftp_editor.layout(pw, ph, scale);
+                s.sftp_editor
+                    .doc
+                    .ensure_cursor_visible(lay.visible_rows, lay.text_cols);
+            }
+            app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(app, s, Instant::now());
+            return Some(EventResult::PreventDefault);
+        }
+        return None;
+    }
+
+    if s.sftp_editor.loading {
+        if matches!(mapped, Some(PhysicalKey::Escape)) {
+            sftp_editor_request_close(app, s);
+            return Some(EventResult::PreventDefault);
+        }
+        return None;
+    }
+
+    if primary && !shift && !alt && matches!(mapped, Some(PhysicalKey::Char('f' | 'F'))) {
+        sftp_editor_open_find(app, s);
+        return Some(EventResult::PreventDefault);
+    }
+
+    if matches!(mapped, Some(PhysicalKey::Escape)) {
+        if app.get_sftp_editor_find_open() {
+            app.set_sftp_editor_find_open(false);
+            s.sftp_editor.doc.set_find_query("");
+            app.set_sftp_editor_find_count("".into());
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(app, s, Instant::now());
+        } else if s.sftp_editor.doc.selection_range().is_some() {
+            s.sftp_editor.doc.clear_selection();
+            s.sftp_editor.needs_redraw = true;
+            render_sftp_editor_if_needed(app, s, Instant::now());
+        } else {
+            sftp_editor_request_close(app, s);
+        }
+        return Some(EventResult::PreventDefault);
+    }
+
+    let (pw, ph, scale) = sftp_editor_canvas_phys(app, s);
+    let lay = s.sftp_editor.layout(pw, ph, scale);
+    let word_mod = if is_macos { alt } else { ctrl };
+    let line_cmd = is_macos && super_key && !ctrl;
+    let doc_mod = if is_macos { super_key && !ctrl } else { ctrl };
+
+    if primary && !alt {
+        match mapped {
+            Some(PhysicalKey::Char('a' | 'A')) if !shift => {
+                s.sftp_editor.doc.select_all();
+                app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(app, s, Instant::now());
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Char('c' | 'C')) if !shift => {
+                if let Some(sel) = s.sftp_editor.doc.selected_text() {
+                    let _ = s.clipboard.set_text(&sel);
+                    push_toast(app, s, "ok", format_copy_toast_message(&sel));
+                }
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Char('x' | 'X')) if !shift => {
+                if !s.sftp_editor.saving {
+                    if let Some(cut) = s.sftp_editor.doc.cut_selection() {
+                        let _ = s.clipboard.set_text(&cut);
+                        s.sftp_editor
+                            .doc
+                            .ensure_cursor_visible(lay.visible_rows, lay.text_cols);
+                        sync_sftp_editor_meta(app, s);
+                        render_sftp_editor_if_needed(app, s, Instant::now());
+                    }
+                }
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Char('v' | 'V')) if !shift => {
+                if !s.sftp_editor.saving {
+                    if let Ok(Some(ClipboardContent::Text(paste))) = s.clipboard.get_content() {
+                        s.sftp_editor.doc.insert_text(&paste);
+                        let new_lay = s.sftp_editor.layout(pw, ph, scale);
+                        s.sftp_editor
+                            .doc
+                            .ensure_cursor_visible(new_lay.visible_rows, new_lay.text_cols);
+                        sync_sftp_editor_meta(app, s);
+                        render_sftp_editor_if_needed(app, s, Instant::now());
+                    }
+                }
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Char('z' | 'Z')) => {
+                if !s.sftp_editor.saving {
+                    let changed = if shift {
+                        s.sftp_editor.doc.redo()
+                    } else {
+                        s.sftp_editor.doc.undo()
+                    };
+                    if changed {
+                        let new_lay = s.sftp_editor.layout(pw, ph, scale);
+                        s.sftp_editor
+                            .doc
+                            .ensure_cursor_visible(new_lay.visible_rows, new_lay.text_cols);
+                        sync_sftp_editor_meta(app, s);
+                        render_sftp_editor_if_needed(app, s, Instant::now());
+                    }
+                }
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Char('y' | 'Y')) if !shift => {
+                if !s.sftp_editor.saving && s.sftp_editor.doc.redo() {
+                    let new_lay = s.sftp_editor.layout(pw, ph, scale);
+                    s.sftp_editor
+                        .doc
+                        .ensure_cursor_visible(new_lay.visible_rows, new_lay.text_cols);
+                    sync_sftp_editor_meta(app, s);
+                    render_sftp_editor_if_needed(app, s, Instant::now());
+                }
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Equal | PhysicalKey::NumpadAdd) => {
+                let next = s.sftp_editor.renderer.font_size_pt + 1.0;
+                s.sftp_editor.renderer.set_font_size_pt(next);
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(app, s, Instant::now());
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Minus | PhysicalKey::NumpadSubtract) => {
+                let next = s.sftp_editor.renderer.font_size_pt - 1.0;
+                s.sftp_editor.renderer.set_font_size_pt(next);
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(app, s, Instant::now());
+                return Some(EventResult::PreventDefault);
+            }
+            Some(PhysicalKey::Digit(0)) => {
+                s.sftp_editor.renderer.set_font_size_pt(13.0);
+                s.sftp_editor.needs_redraw = true;
+                render_sftp_editor_if_needed(app, s, Instant::now());
+                return Some(EventResult::PreventDefault);
+            }
+            _ => {}
+        }
+    }
+
+    let mut handled_nav_or_edit = true;
+    let mut edited = false;
+
+    match mapped {
+        Some(PhysicalKey::ArrowLeft) => {
+            if line_cmd {
+                s.sftp_editor.doc.move_home(shift, false);
+            } else {
+                s.sftp_editor.doc.move_left(shift, word_mod);
+            }
+        }
+        Some(PhysicalKey::ArrowRight) => {
+            if line_cmd {
+                s.sftp_editor.doc.move_end(shift, false);
+            } else {
+                s.sftp_editor.doc.move_right(shift, word_mod);
+            }
+        }
+        Some(PhysicalKey::ArrowUp) => {
+            if line_cmd {
+                s.sftp_editor.doc.move_home(shift, true);
+            } else {
+                s.sftp_editor.doc.move_up(shift, lay.text_cols);
+            }
+        }
+        Some(PhysicalKey::ArrowDown) => {
+            if line_cmd {
+                s.sftp_editor.doc.move_end(shift, true);
+            } else {
+                s.sftp_editor.doc.move_down(shift, lay.text_cols);
+            }
+        }
+        Some(PhysicalKey::Home) => {
+            s.sftp_editor.doc.move_home(shift, doc_mod);
+        }
+        Some(PhysicalKey::End) => {
+            s.sftp_editor.doc.move_end(shift, doc_mod);
+        }
+        Some(PhysicalKey::PageUp) => {
+            let step = (lay.visible_rows as isize).saturating_sub(2).max(1);
+            s.sftp_editor.doc.move_page(-step, shift, lay.text_cols);
+        }
+        Some(PhysicalKey::PageDown) => {
+            let step = (lay.visible_rows as isize).saturating_sub(2).max(1);
+            s.sftp_editor.doc.move_page(step, shift, lay.text_cols);
+        }
+        Some(PhysicalKey::Enter | PhysicalKey::NumpadEnter) => {
+            if !s.sftp_editor.saving {
+                s.sftp_editor.doc.insert_newline();
+                edited = true;
+            }
+        }
+        Some(PhysicalKey::Tab) => {
+            if !s.sftp_editor.saving {
+                s.sftp_editor.doc.insert_tab(shift);
+                edited = true;
+            }
+        }
+        Some(PhysicalKey::Backspace) => {
+            if !s.sftp_editor.saving {
+                s.sftp_editor.doc.backspace(word_mod);
+                edited = true;
+            }
+        }
+        Some(PhysicalKey::Delete) => {
+            if !s.sftp_editor.saving {
+                s.sftp_editor.doc.delete_forward(word_mod);
+                edited = true;
+            }
+        }
+        _ => {
+            let has_text = key_ev
+                .text
+                .as_ref()
+                .map(|t| t.as_str())
+                .filter(|t| !t.is_empty() && !t.chars().all(char::is_control));
+            if let (false, false, false, Some(txt)) = (ctrl, alt, super_key, has_text) {
+                if !s.sftp_editor.saving {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        s.sftp_editor.doc.insert_text(&clean);
+                        edited = true;
+                    } else {
+                        handled_nav_or_edit = false;
+                    }
+                }
+            } else {
+                handled_nav_or_edit = false;
+            }
+        }
+    }
+
+    if handled_nav_or_edit {
+        let new_lay = s.sftp_editor.layout(pw, ph, scale);
+        s.sftp_editor
+            .doc
+            .ensure_cursor_visible(new_lay.visible_rows, new_lay.text_cols);
+        if edited {
+            sync_sftp_editor_meta(app, s);
+        } else {
+            s.sftp_editor.blink_start = Some(Instant::now());
+            s.sftp_editor.needs_redraw = true;
+            app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+        }
+        render_sftp_editor_if_needed(app, s, Instant::now());
+        return Some(EventResult::PreventDefault);
+    }
+
+    None
 }
 
 fn handle_sftp_editor_loaded(
@@ -11877,20 +12604,32 @@ fn handle_sftp_editor_loaded(
     }
     let (normalized, uses_crlf) = normalize_editor_text(&content);
     let meta = format_editor_meta(&normalized, uses_crlf);
-    s.sftp_editor.original_text = normalized.clone();
+    let fname = s.sftp_editor.file_name.clone();
+    let wrap = app.get_sftp_editor_word_wrap();
+    s.sftp_editor.doc = CodeEditorDoc::from_text(&fname, &normalized, wrap);
+    let cur_find = app.get_sftp_editor_find_query().to_string();
+    if app.get_sftp_editor_find_open() && !cur_find.is_empty() {
+        s.sftp_editor.doc.set_find_query(&cur_find);
+    }
+    s.sftp_editor.original_text = normalized;
     s.sftp_editor.uses_crlf = uses_crlf;
     s.sftp_editor.dirty = false;
     s.sftp_editor.loading = false;
     s.sftp_editor.saving = false;
     s.sftp_editor.pending_reload = false;
-    app.set_sftp_editor_content(normalized.into());
+    s.sftp_editor.needs_redraw = true;
+    s.sftp_editor.blink_start = Some(Instant::now());
+    app.set_sftp_editor_lang_label(s.sftp_editor.doc.lang.label().into());
     app.set_sftp_editor_dirty(false);
     app.set_sftp_editor_loading(false);
     app.set_sftp_editor_saving(false);
     app.set_sftp_editor_confirm_discard(false);
     app.set_sftp_editor_error_msg("".into());
     app.set_sftp_editor_meta_text(meta.into());
+    app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
+    app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
     app.invoke_focus_sftp_editor();
+    render_sftp_editor_if_needed(app, s, Instant::now());
 }
 
 fn handle_sftp_editor_load_error(
@@ -11931,7 +12670,7 @@ fn handle_sftp_editor_saved(
         && s.sftp_editor.tab_id == tab_id
         && s.sftp_editor.remote_path == remote_path
     {
-        let current = app.get_sftp_editor_content().to_string();
+        let current = s.sftp_editor.doc.text();
         let meta = format_editor_meta(&current, s.sftp_editor.uses_crlf);
         s.sftp_editor.original_text = current;
         s.sftp_editor.dirty = false;
@@ -11969,7 +12708,7 @@ fn sftp_editor_save_requested(app: &AppWindow, s: &mut AppState) {
     if !app.get_show_sftp_editor_modal() || s.sftp_editor.loading || s.sftp_editor.saving || !s.sftp_editor.dirty {
         return;
     }
-    let text = app.get_sftp_editor_content().to_string();
+    let text = s.sftp_editor.doc.text();
     let encoded = restore_editor_line_endings(&text, s.sftp_editor.uses_crlf).into_bytes();
     let tab_id = s.sftp_editor.tab_id.clone();
     let remote_path = s.sftp_editor.remote_path.clone();
@@ -12028,12 +12767,16 @@ fn sftp_editor_reload_requested(app: &AppWindow, s: &mut AppState) {
 }
 
 fn sftp_editor_close_now(app: &AppWindow, s: &mut AppState) {
+    let keep_font_pt = s.sftp_editor.renderer.font_size_pt.clamp(10.0, 24.0);
     s.sftp_editor = SftpEditorState::default();
+    s.sftp_editor.renderer.set_font_size_pt(keep_font_pt);
     app.set_sftp_editor_confirm_discard(false);
     app.set_sftp_editor_dirty(false);
     app.set_sftp_editor_loading(false);
     app.set_sftp_editor_saving(false);
-    app.set_sftp_editor_content("".into());
+    app.set_sftp_editor_find_open(false);
+    app.set_sftp_editor_find_query("".into());
+    app.set_sftp_editor_find_count("".into());
     app.set_sftp_editor_error_msg("".into());
     app.set_show_sftp_editor_modal(false);
 }
