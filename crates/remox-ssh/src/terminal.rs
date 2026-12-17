@@ -121,6 +121,9 @@ impl TerminalSnapshot {
                 .collect();
             lines.push(slice.trim_end().to_string());
         }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
         lines.join("\n")
     }
 
@@ -797,6 +800,9 @@ fn extract_grid_selection(term: &Term<VoidListener>, a: (usize, i32), b: (usize,
     if !current.is_empty() {
         out_lines.push(current.trim_end().to_string());
     }
+    while out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
     out_lines.join("\n")
 }
 
@@ -1207,5 +1213,21 @@ mod tests {
         assert_eq!(lines.len(), 56, "seleksi lintas scrollback tidak boleh terpotong 1 layar");
         assert!(lines.first().is_some_and(|l| l.starts_with("ACL_LINE_022")));
         assert!(lines.last().is_some_and(|l| l.starts_with("ACL_LINE_077")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selection_trims_trailing_empty_lines_but_keeps_internal_blanks() {
+        let handle = tokio::runtime::Handle::current();
+        let engine = TerminalEngine::new(&handle, 40, 12);
+        engine.feed_bytes_async(b"LINE_A\r\n\r\nLINE_B\r\n").await;
+        engine.flush().await;
+
+        // Drag dari baris 0 sampai baris kosong paling bawah (11): baris kosong internal terjaga, baris kosong akhir dibuang.
+        let extracted = engine.extract_selection_range((0, 0), (39, 11));
+        assert_eq!(extracted, "LINE_A\n\nLINE_B");
+
+        // Seleksi khusus area kosong di bawah teks menghasilkan string kosong.
+        let empty_only = engine.extract_selection_range((0, 4), (39, 11));
+        assert_eq!(empty_only, "");
     }
 }

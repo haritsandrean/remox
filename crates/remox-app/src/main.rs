@@ -2811,10 +2811,16 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
                 } else {
                     String::new()
                 };
-                if !text.is_empty() {
-                    if let Some(app) = app_weak.upgrade() {
-                        copy_terminal_text_with_toast(&app, &mut s, &text);
+                if text.is_empty() {
+                    if let Some(TabRuntime {
+                        backend: TabBackend::Ssh(ssh_mut),
+                        ..
+                    }) = s.tabs.get_mut(idx)
+                    {
+                        ssh_mut.selection = None;
                     }
+                } else if let Some(app) = app_weak.upgrade() {
+                    copy_terminal_text_with_toast(&app, &mut s, &text);
                 }
             }
         });

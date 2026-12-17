@@ -68,7 +68,7 @@ impl TerminalThemeKind {
                 fg: [230, 237, 243],
                 cursor_bg: [107, 143, 255],
                 cursor_fg: [15, 16, 19],
-                selection_bg: [65, 105, 225],
+                selection_bg: [38, 79, 120],
                 find_bg: [210, 153, 34],
                 find_fg: [15, 16, 19],
             },
@@ -86,7 +86,7 @@ impl TerminalThemeKind {
                 fg: [220, 232, 245],
                 cursor_bg: [56, 189, 248],
                 cursor_fg: [10, 12, 16],
-                selection_bg: [30, 64, 175],
+                selection_bg: [30, 68, 110],
                 find_bg: [234, 179, 8],
                 find_fg: [10, 12, 16],
             },
@@ -444,6 +444,8 @@ impl TerminalRenderer {
             }
         });
 
+        let clamped_sel = norm_sel.and_then(|sel| clamp_visual_selection(snap, sel));
+
         let (font_px, cell_w, cell_h, baseline) = self.metrics_for_scale(scale_factor);
         let (pad_x, pad_y) = padding_for_scale(scale_factor);
         let subpixel_lcd = uses_subpixel_lcd(scale_factor);
@@ -454,6 +456,11 @@ impl TerminalRenderer {
 
         for r in 0..max_rows {
             let grid_line = (r as i32) - (snap.display_offset as i32);
+            let row_last_col = if clamped_sel.is_some() {
+                row_last_content_col(snap, r)
+            } else {
+                None
+            };
             let y0 = pad_y + r * cell_h;
             if y0 >= h {
                 break;
@@ -470,8 +477,8 @@ impl TerminalRenderer {
                 let base_fg = if cell.fg == DEFAULT_FG { pal.fg } else { cell.fg };
                 let base_bg = if cell.bg == DEFAULT_BG { pal.bg } else { cell.bg };
 
-                let is_selected = norm_sel
-                    .map(|(s, e)| is_cell_selected(c, grid_line, s, e))
+                let is_selected = clamped_sel
+                    .map(|(s, e)| is_cell_selected_in_content(c, grid_line, s, e, row_last_col))
                     .unwrap_or(false);
                 let is_find = !find_matches.is_empty()
                     && find_matches
@@ -536,6 +543,84 @@ fn is_cell_selected(col: usize, line: i32, start: (usize, i32), end: (usize, i32
         col <= end.0
     } else {
         true
+    }
+}
+
+fn row_last_content_col(snap: &TerminalSnapshot, row: usize) -> Option<usize> {
+    if row >= snap.rows || snap.cols == 0 {
+        return None;
+    }
+    let base = row * snap.cols;
+    (0..snap.cols)
+        .rev()
+        .find(|&c| {
+            let cell = &snap.cells[base + c];
+            (cell.ch != ' ' && cell.ch != '\0') || cell.bg != DEFAULT_BG
+        })
+}
+
+fn clamp_visual_selection(
+    snap: &TerminalSnapshot,
+    norm_sel: ((usize, i32), (usize, i32)),
+) -> Option<((usize, i32), (usize, i32))> {
+    let (start, mut end) = norm_sel;
+    if snap.rows == 0 || snap.cols == 0 {
+        return None;
+    }
+    let off = snap.display_offset as i32;
+    let vp_top_line = -off;
+    let vp_bot_line = (snap.rows as i32) - 1 - off;
+
+    if snap.display_offset == 0 {
+        let last_row = (0..snap.rows).rev().find(|&r| row_last_content_col(snap, r).is_some())?;
+        let max_line = (last_row as i32) - off;
+        if start.1 > max_line {
+            return None;
+        }
+        if end.1 > max_line {
+            let last_col = row_last_content_col(snap, last_row).unwrap_or(0);
+            end = (last_col, max_line);
+        }
+    } else if end.1 <= vp_bot_line {
+        let visible_last = (0..snap.rows)
+            .rev()
+            .find(|&r| {
+                let line = (r as i32) - off;
+                line >= start.1 && line <= end.1 && row_last_content_col(snap, r).is_some()
+            });
+        match visible_last {
+            Some(last_row) => {
+                let max_line = (last_row as i32) - off;
+                if end.1 > max_line {
+                    let last_col = row_last_content_col(snap, last_row).unwrap_or(0);
+                    end = (last_col, max_line);
+                }
+            }
+            None if start.1 >= vp_top_line => return None,
+            None => {}
+        }
+    }
+
+    if (start.1, start.0) > (end.1, end.0) {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+fn is_cell_selected_in_content(
+    col: usize,
+    line: i32,
+    start: (usize, i32),
+    end: (usize, i32),
+    row_last_content: Option<usize>,
+) -> bool {
+    if !is_cell_selected(col, line, start, end) {
+        return false;
+    }
+    match row_last_content {
+        Some(last_col) => col <= last_col,
+        None => line > start.1 && line < end.1 && col == 0,
     }
 }
 
@@ -1035,5 +1120,71 @@ mod tests {
             assert!((rect.w - cw as f32 / scale).abs() < 1e-4);
             assert!((rect.h - ch as f32 / scale).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn visual_selection_clamps_empty_bottom_and_trims_right_margin() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = TerminalEngine::new(rt.handle(), 40, 12);
+        rt.block_on(async {
+            engine.feed_bytes_async(b"ABC\r\n\r\nXYZ").await;
+            engine.flush().await;
+        });
+        let snap = engine.snapshot();
+        let mut renderer = TerminalRenderer::new();
+        renderer.set_font_size_pt(14.0);
+        let scale = 1.0_f32;
+        let (_, cell_w, cell_h, _) = renderer.metrics_for_scale(scale);
+        let (pad_x, pad_y) = padding_for_scale(scale);
+        let pal = renderer.theme.palette();
+
+        let pixel_rgb = |buf: &SharedPixelBuffer<Rgba8Pixel>, r: usize, c: usize| -> [u8; 3] {
+            let w = buf.width() as usize;
+            let px = pad_x + c * cell_w + cell_w / 2;
+            let py = pad_y + r * cell_h + cell_h - 1;
+            let idx = (py * w + px) * 4;
+            let b = buf.as_bytes();
+            [b[idx], b[idx + 1], b[idx + 2]]
+        };
+
+        // Drag dari (0, 0) sampai pojok kanan-bawah kosong (39, 10)
+        let buf = renderer.render_to_pixel_buffer(
+            &snap,
+            600,
+            320,
+            scale,
+            Some(((0, 0), (39, 10))),
+            &[],
+            false,
+        );
+        // Baris 0 ("ABC"): kolom 0..=2 terseleksi, kolom 5 tidak terseleksi.
+        assert_eq!(pixel_rgb(&buf, 0, 2), pal.selection_bg);
+        assert_eq!(pixel_rgb(&buf, 0, 5), pal.bg);
+        // Baris 1 (baris kosong internal): hanya kolom 0 penanda newline, kolom 1 tidak.
+        assert_eq!(pixel_rgb(&buf, 1, 0), pal.selection_bg);
+        assert_eq!(pixel_rgb(&buf, 1, 1), pal.bg);
+        // Baris 2 ("XYZ"): kolom 2 terseleksi, kolom 4 tidak.
+        assert_eq!(pixel_rgb(&buf, 2, 2), pal.selection_bg);
+        assert_eq!(pixel_rgb(&buf, 2, 4), pal.bg);
+        // Baris kosong di bawah prompt (baris 5): tidak ada highlight sama sekali.
+        assert_eq!(pixel_rgb(&buf, 5, 0), pal.bg);
+
+        // Seleksi murni di area kosong bawah tidak mewarnai apa pun.
+        let empty_buf = renderer.render_to_pixel_buffer(
+            &snap,
+            600,
+            320,
+            scale,
+            Some(((0, 5), (20, 10))),
+            &[],
+            false,
+        );
+        assert!(!empty_buf
+            .as_bytes()
+            .chunks_exact(4)
+            .any(|p| p[..3] == pal.selection_bg));
     }
 }

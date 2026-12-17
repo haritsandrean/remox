@@ -5330,7 +5330,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remox-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "cosmic-text",
@@ -5355,7 +5355,7 @@ dependencies = [
 
 [[package]]
 name = "remox-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "regex",
@@ -5369,7 +5369,7 @@ dependencies = [
 
 [[package]]
 name = "remox-migrate"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "remox-core",
@@ -5385,7 +5385,7 @@ dependencies = [
 
 [[package]]
 name = "remox-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arboard",
  "sha2 0.10.9",
@@ -5396,7 +5396,7 @@ dependencies = [
 
 [[package]]
 name = "remox-rdp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "ironrdp-cliprdr",
@@ -5429,7 +5429,7 @@ dependencies = [
 
 [[package]]
 name = "remox-ssh"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -5449,7 +5449,7 @@ dependencies = [
 
 [[package]]
 name = "remox-storage"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "remox-core",
@@ -5462,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "remox-vault"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "fernet",
@@ -5478,7 +5478,7 @@ dependencies = [
 
 [[package]]
 name = "remox-vnc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes 0.9.4",
  "cipher 0.5.2",

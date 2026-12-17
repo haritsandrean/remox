@@ -84,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/
 Pin a specific release version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.2.1
+curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.2.2
 ```
 
 Install from an already-downloaded local DMG (or export `GITHUB_TOKEN` when pulling from a private repository):
