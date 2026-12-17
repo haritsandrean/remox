@@ -266,6 +266,7 @@ impl AppDataStore {
             reconnect_delay: 5,
             reconnect_max: 5,
             no_auto_log: false,
+            log_format: String::new(),
             jump_session_id: String::new(),
             jump_host: String::new(),
             port_forwards: Vec::new(),
@@ -661,6 +662,10 @@ impl AppDataStore {
     }
 
     pub fn allocate_log_path(&self, session: &Session) -> PathBuf {
+        self.allocate_log_path_for_mode(session, false)
+    }
+
+    pub fn allocate_log_path_for_mode(&self, session: &Session, network_clean: bool) -> PathBuf {
         let dir = self.default_log_dir();
         let clean_name: String = session
             .name
@@ -679,7 +684,11 @@ impl AppDataStore {
             clean_name
         };
         let ts = Local::now().format("%Y%m%d_%H%M%S");
-        dir.join(format!("{ts}_{label}.log"))
+        if network_clean {
+            dir.join(format!("{ts}_{label}_clean.log"))
+        } else {
+            dir.join(format!("{ts}_{label}.log"))
+        }
     }
 
     /// Susun daftar baris sidebar (header folder + item sesi) berdasarkan filter dan kata kunci pencarian.

@@ -94,6 +94,7 @@ export component AppWindow inherits Window {
     in-out property <string> active-tab-jump-label: "";
     in-out property <[TunnelRuleRow]> active-tab-tunnels: [];
     in-out property <bool> active-tab-recording: false;
+    in-out property <string> active-tab-recording-label: "Off";
 
     // Viewport & fokus
     in-out property <image> ssh-image;
@@ -286,6 +287,7 @@ export component AppWindow inherits Window {
     in-out property <string> se-key-file: "";
     in-out property <string> se-password: "";
     in-out property <bool> se-no-auto-log: false;
+    in-out property <string> se-log-format: "";
     in-out property <bool> se-keep-alive: true;
     in-out property <string> se-keep-alive-sec: "30";
     in-out property <string> se-terminal-type: "xterm-256color";
@@ -1841,7 +1843,7 @@ export component AppWindow inherits Window {
                                     icon: @image-url("../assets/icons/rec.svg");
                                     icon-size: 13px;
                                     danger-active: root.active-tab-recording;
-                                    tooltip: root.active-tab-recording ? "Stop session log" : "Record session log";
+                                    tooltip: root.active-tab-recording ? root.active-tab-recording-label + " (click to stop)" : "Record session log";
                                     hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                     clicked => { root.toggle-active-recording(); }
                                 }
@@ -3067,7 +3069,7 @@ export component AppWindow inherits Window {
                                             { k: "Jump", v: root.active-tab-jump-label != "" ? root.active-tab-jump-label : "Direct" },
                                             { k: "User", v: root.active-tab-user != "" ? root.active-tab-user : "-" },
                                             { k: "Auth", v: root.active-tab-auth != "" ? root.active-tab-auth : "-" },
-                                            { k: "Log", v: root.active-tab-recording ? "Recording" : "Off" }
+                                            { k: "Log", v: root.active-tab-recording-label }
                                         ] : HorizontalLayout {
                                             height: 22px;
                                             spacing: 8px;
@@ -3412,6 +3414,7 @@ export component AppWindow inherits Window {
         key-file <=> root.se-key-file;
         password <=> root.se-password;
         no-auto-log <=> root.se-no-auto-log;
+        log-format <=> root.se-log-format;
         keep-alive <=> root.se-keep-alive;
         keep-alive-sec <=> root.se-keep-alive-sec;
         terminal-type <=> root.se-terminal-type;

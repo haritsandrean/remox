@@ -747,6 +747,7 @@ export component SessionEditorModal inherits Rectangle {
     in-out property <string> key-file: "";
     in-out property <string> password: "";
     in-out property <bool> no-auto-log: false;
+    in-out property <string> log-format: "";
     in-out property <bool> keep-alive: true;
     in-out property <string> keep-alive-sec: "30";
     in-out property <string> terminal-type: "xterm-256color";
@@ -1257,6 +1258,27 @@ export component SessionEditorModal inherits Rectangle {
                                 if root.proto == "ssh" || root.proto == "telnet" : ThemeCheckBox {
                                     text: "Exclude from auto-logging";
                                     checked <=> root.no-auto-log;
+                                }
+
+                                if (root.proto == "ssh" || root.proto == "telnet") && !root.no-auto-log : HorizontalLayout {
+                                    height: 28px;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Log format:"; vertical-alignment: center; }
+                                    ChoiceChip {
+                                        label: "Default";
+                                        selected: root.log-format == "";
+                                        clicked => { root.log-format = ""; }
+                                    }
+                                    ChoiceChip {
+                                        label: "Audit";
+                                        selected: root.log-format == "audit";
+                                        clicked => { root.log-format = "audit"; }
+                                    }
+                                    ChoiceChip {
+                                        label: "Clean / Network";
+                                        selected: root.log-format == "network";
+                                        clicked => { root.log-format = "network"; }
+                                    }
                                 }
 
                                 FieldLabel { text: "Operational notes"; }
@@ -2098,6 +2120,26 @@ export component SessionEditorModal inherits Rectangle {
                             ThemeCheckBox {
                                 text: "Exclude from auto-logging";
                                 checked <=> root.no-auto-log;
+                            }
+                            if !root.no-auto-log : HorizontalLayout {
+                                height: 28px;
+                                spacing: 6px;
+                                FieldLabel { text: "Log format:"; vertical-alignment: center; }
+                                ChoiceChip {
+                                    label: "Default";
+                                    selected: root.log-format == "";
+                                    clicked => { root.log-format = ""; }
+                                }
+                                ChoiceChip {
+                                    label: "Audit";
+                                    selected: root.log-format == "audit";
+                                    clicked => { root.log-format = "audit"; }
+                                }
+                                ChoiceChip {
+                                    label: "Clean / Network";
+                                    selected: root.log-format == "network";
+                                    clicked => { root.log-format = "network"; }
+                                }
                             }
                             FieldLabel { text: "Operational notes"; }
                             RemoxTextArea {

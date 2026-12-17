@@ -28,7 +28,7 @@ use remox_rdp::{
 use remox_ssh::{
     list_available_serial_ports, sanitize_entry_name, validate_sudo_account, HostKeyCheck,
     HostKeyDecision, MfaPromptItem, SerialConnectConfig, SerialEvent, SerialSessionHandle,
-    SessionLogger, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle, SshAuth,
+    SessionLogMode, SessionLogger, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle, SshAuth,
     SshConnectConfig, SshEvent, SshSessionHandle, SshState, TelnetConnectConfig, TelnetEvent,
     TelnetSessionHandle, TerminalEngine, TerminalSnapshot, TransferProgress, TunnelStatusUpdate,
     MAX_QUICK_EDIT_BYTES,
@@ -212,7 +212,7 @@ impl TerminalTransport {
         }
     }
 
-    fn set_logging(&self, target: Option<(PathBuf, bool)>) {
+    fn set_logging(&self, target: Option<(PathBuf, SessionLogMode)>) {
         match self {
             Self::Ssh(h) => h.set_logging(target),
             Self::Telnet(h) => h.set_logging(target),
@@ -297,6 +297,7 @@ struct SshTabState {
     events: Option<TerminalEventRx>,
     log_path: Option<PathBuf>,
     recording: bool,
+    recording_mode: SessionLogMode,
     selection: Option<((usize, i32), (usize, i32))>,
     selection_anchor: Option<(usize, i32)>,
     last_term_click: Option<((usize, i32), Instant, u8)>,
@@ -1421,6 +1422,15 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             } else if id == "action:open_logs" {
                 let mut s = st.borrow_mut();
                 open_session_logs_for_app(&app, &mut s, false);
+            } else if id == "action:record_network" {
+                let mut s = st.borrow_mut();
+                start_active_ssh_logging_with_mode(&app, &mut s, SessionLogMode::NetworkClean);
+            } else if id == "action:record_audit" {
+                let mut s = st.borrow_mut();
+                start_active_ssh_logging_with_mode(&app, &mut s, SessionLogMode::AuditWithTimestamps);
+            } else if id == "action:record_stop" {
+                let mut s = st.borrow_mut();
+                stop_active_ssh_logging(&app, &mut s);
             } else if id == "action:toggle_broadcast" {
                 let mut s = st.borrow_mut();
                 toggle_broadcast_bar(&app, &mut s);
@@ -1723,11 +1733,18 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             else {
                 return;
             };
-            let has_selection = ssh.selection.is_some_and(|(a, b)| {
-                a != b && !ssh.engine.extract_selection_range(a, b).trim().is_empty()
-            });
+            let (has_selection, is_recording) = (
+                ssh.selection.is_some_and(|(a, b)| {
+                    a != b && !ssh.engine.extract_selection_range(a, b).trim().is_empty()
+                }),
+                ssh.recording,
+            );
             s.ctx_target = CtxTarget::Terminal { tab_idx };
-            let items = build_terminal_ctx_items(has_selection, cfg!(target_os = "macos"));
+            let items = build_terminal_ctx_items(
+                has_selection,
+                cfg!(target_os = "macos"),
+                is_recording,
+            );
             app.set_ctx_items(ModelRc::new(VecModel::from(items)));
             app.set_ctx_x(x);
             app.set_ctx_y(y);
@@ -1981,6 +1998,38 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         }
                         app.invoke_focus_active_stage();
                     }
+                    "term:record_network" => {
+                        {
+                            let mut s = st.borrow_mut();
+                            select_tab_internal(&app, &mut s, tab_idx);
+                            start_active_ssh_logging_with_mode(
+                                &app,
+                                &mut s,
+                                SessionLogMode::NetworkClean,
+                            );
+                        }
+                        app.invoke_focus_active_stage();
+                    }
+                    "term:record_audit" => {
+                        {
+                            let mut s = st.borrow_mut();
+                            select_tab_internal(&app, &mut s, tab_idx);
+                            start_active_ssh_logging_with_mode(
+                                &app,
+                                &mut s,
+                                SessionLogMode::AuditWithTimestamps,
+                            );
+                        }
+                        app.invoke_focus_active_stage();
+                    }
+                    "term:record_stop" => {
+                        {
+                            let mut s = st.borrow_mut();
+                            select_tab_internal(&app, &mut s, tab_idx);
+                            stop_active_ssh_logging(&app, &mut s);
+                        }
+                        app.invoke_focus_active_stage();
+                    }
                     _ => {}
                 },
                 CtxTarget::RdpKeysMenu => {
@@ -2183,6 +2232,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             app.set_se_key_file("".into());
             app.set_se_password("".into());
             app.set_se_no_auto_log(false);
+            app.set_se_log_format("".into());
             app.set_se_keep_alive(true);
             app.set_se_keep_alive_sec("30".into());
             app.set_se_terminal_type("xterm-256color".into());
@@ -6253,8 +6303,15 @@ fn open_session_in_new_tab(
         s.last_ssh_grid = (cols, rows);
         let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
 
+        let log_mode = SessionLogMode::from_session_pref(
+            &sess.log_format,
+            s.store.log_timestamps_enabled(),
+        );
         let log_file = if s.store.auto_log_enabled(&sess) {
-            Some(s.store.allocate_log_path(&sess))
+            Some(
+                s.store
+                    .allocate_log_path_for_mode(&sess, log_mode.is_network_clean()),
+            )
         } else {
             None
         };
@@ -6274,6 +6331,7 @@ fn open_session_in_new_tab(
                 handle: Some(TerminalTransport::Serial(handle)),
                 events: Some(TerminalEventRx::Serial(ev_rx)),
                 recording: log_file.is_some(),
+                recording_mode: log_mode,
                 log_path: log_file,
                 selection: None,
                 selection_anchor: None,
@@ -6298,8 +6356,15 @@ fn open_session_in_new_tab(
         s.last_ssh_grid = (cols, rows);
         let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
 
+        let log_mode = SessionLogMode::from_session_pref(
+            &sess.log_format,
+            s.store.log_timestamps_enabled(),
+        );
         let log_file = if s.store.auto_log_enabled(&sess) {
-            Some(s.store.allocate_log_path(&sess))
+            Some(
+                s.store
+                    .allocate_log_path_for_mode(&sess, log_mode.is_network_clean()),
+            )
         } else {
             None
         };
@@ -6320,6 +6385,7 @@ fn open_session_in_new_tab(
                 handle: Some(TerminalTransport::Telnet(handle)),
                 events: Some(TerminalEventRx::Telnet(ev_rx)),
                 recording: log_file.is_some(),
+                recording_mode: log_mode,
                 log_path: log_file,
                 selection: None,
                 selection_anchor: None,
@@ -6412,8 +6478,15 @@ fn open_session_in_new_tab(
         s.last_ssh_grid = (cols, rows);
         let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
 
+        let log_mode = SessionLogMode::from_session_pref(
+            &sess.log_format,
+            s.store.log_timestamps_enabled(),
+        );
         let log_file = if s.store.auto_log_enabled(&sess) {
-            Some(s.store.allocate_log_path(&sess))
+            Some(
+                s.store
+                    .allocate_log_path_for_mode(&sess, log_mode.is_network_clean()),
+            )
         } else {
             None
         };
@@ -6444,6 +6517,7 @@ fn open_session_in_new_tab(
                 handle: Some(TerminalTransport::Ssh(handle)),
                 events: Some(TerminalEventRx::Ssh(ev_rx)),
                 recording: log_file.is_some(),
+                recording_mode: log_mode,
                 log_path: log_file,
                 selection: None,
                 selection_anchor: None,
@@ -6564,13 +6638,16 @@ fn build_telnet_connect_config(
     let username = store.resolve_username(sess);
     let password = (!pw.is_empty()).then(|| pw.clone());
     let elevate_password = resolve_elevate_password(store, sess, pw);
+    let log_mode =
+        SessionLogMode::from_session_pref(&sess.log_format, store.log_timestamps_enabled());
     TelnetConnectConfig {
         host: sess.host.clone(),
         port,
         cols: cols.max(2) as u32,
         rows: rows.max(1) as u32,
         log_file,
-        log_timestamps: store.log_timestamps_enabled(),
+        log_timestamps: log_mode.with_timestamps(),
+        log_mode: Some(log_mode),
         username,
         password,
         post_login_cmd: sess.post_login_cmd.clone(),
@@ -6588,6 +6665,8 @@ fn build_serial_connect_config(
     sess: &Session,
     log_file: Option<PathBuf>,
 ) -> SerialConnectConfig {
+    let log_mode =
+        SessionLogMode::from_session_pref(&sess.log_format, store.log_timestamps_enabled());
     SerialConnectConfig {
         port_name: sess.serial_port.clone(),
         baud_rate: u32::try_from(sess.baud.max(110)).unwrap_or(9600),
@@ -6596,7 +6675,8 @@ fn build_serial_connect_config(
         stop_bits: sess.stop_bits,
         flow_control: sess.flow_control.clone(),
         log_file,
-        log_timestamps: store.log_timestamps_enabled(),
+        log_timestamps: log_mode.with_timestamps(),
+        log_mode: Some(log_mode),
     }
 }
 
@@ -6668,6 +6748,7 @@ fn build_ssh_connect_config_inner(
                     interactive_host_key: true,
                     log_file: None,
                     log_timestamps: false,
+                    log_mode: None,
                     keep_alive_secs,
                     compression: false,
                     agent_forward: false,
@@ -6693,6 +6774,8 @@ fn build_ssh_connect_config_inner(
         None
     };
 
+    let log_mode =
+        SessionLogMode::from_session_pref(&sess.log_format, store.log_timestamps_enabled());
     SshConnectConfig {
         host: sess.host.clone(),
         port: u16::try_from(sess.port).unwrap_or(22),
@@ -6702,7 +6785,8 @@ fn build_ssh_connect_config_inner(
         accept_new_host_key: false,
         interactive_host_key: true,
         log_file,
-        log_timestamps: store.log_timestamps_enabled(),
+        log_timestamps: log_mode.with_timestamps(),
+        log_mode: Some(log_mode),
         keep_alive_secs,
         compression: sess.compression,
         agent_forward: sess.agent_forward,
@@ -7121,28 +7205,75 @@ fn apply_stage_resize(app: &AppWindow, s: &mut AppState) {
 
 fn toggle_active_ssh_logging(app: &AppWindow, s: &mut AppState) {
     let Some(idx) = s.active_tab_idx else { return; };
-    let timestamps = s.store.log_timestamps_enabled();
-    let sess = s.tabs[idx].session.clone();
-    let new_path_if_start = s.store.allocate_log_path(&sess);
+    let is_recording = s
+        .tabs
+        .get(idx)
+        .is_some_and(|t| matches!(&t.backend, TabBackend::Ssh(ssh) if ssh.recording));
+    if is_recording {
+        stop_active_ssh_logging(app, s);
+    } else {
+        let mode = SessionLogMode::from_session_pref(
+            &s.tabs[idx].session.log_format,
+            s.store.log_timestamps_enabled(),
+        );
+        start_active_ssh_logging_with_mode(app, s, mode);
+    }
+}
 
-    let TabBackend::Ssh(ssh) = &mut s.tabs[idx].backend else {
+fn start_active_ssh_logging_with_mode(
+    app: &AppWindow,
+    s: &mut AppState,
+    mode: SessionLogMode,
+) {
+    let Some(idx) = s.active_tab_idx else { return; };
+    let sess = s.tabs[idx].session.clone();
+    let new_path = s
+        .store
+        .allocate_log_path_for_mode(&sess, mode.is_network_clean());
+    let Some(TabRuntime {
+        backend: TabBackend::Ssh(ssh),
+        ..
+    }) = s.tabs.get_mut(idx)
+    else {
         return;
     };
-    if ssh.recording {
-        if let Some(h) = &ssh.handle {
-            h.set_logging(None);
-        }
-        ssh.recording = false;
-        app.set_status_text("Session log recording stopped.".into());
+    let path = if ssh.recording_mode == mode {
+        ssh.log_path.clone().unwrap_or(new_path)
     } else {
-        let p = ssh.log_path.clone().unwrap_or(new_path_if_start);
-        if let Some(h) = &ssh.handle {
-            h.set_logging(Some((p.clone(), timestamps)));
-        }
-        ssh.log_path = Some(p.clone());
-        ssh.recording = true;
-        app.set_status_text(format!("Recording session log to {}", p.display()).into());
+        new_path
+    };
+    if let Some(h) = &ssh.handle {
+        h.set_logging(Some((path.clone(), mode)));
     }
+    ssh.log_path = Some(path.clone());
+    ssh.recording = true;
+    ssh.recording_mode = mode;
+    let msg = format!("Recording {} log to {}", mode.label(), path.display());
+    app.set_status_text(msg.as_str().into());
+    push_toast(app, s, "ok", msg);
+    refresh_tabs_model(app, s);
+    sync_active_tab_props(app, s);
+}
+
+fn stop_active_ssh_logging(app: &AppWindow, s: &mut AppState) {
+    let Some(idx) = s.active_tab_idx else { return; };
+    let Some(TabRuntime {
+        backend: TabBackend::Ssh(ssh),
+        ..
+    }) = s.tabs.get_mut(idx)
+    else {
+        return;
+    };
+    if !ssh.recording {
+        return;
+    }
+    if let Some(h) = &ssh.handle {
+        h.set_logging(None);
+    }
+    ssh.recording = false;
+    let msg = "Session log recording stopped.";
+    app.set_status_text(msg.into());
+    push_toast(app, s, "info", msg);
     refresh_tabs_model(app, s);
     sync_active_tab_props(app, s);
 }
@@ -7812,6 +7943,9 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
         ("action:toggle_broadcast", "Toggle Broadcast Command", if is_macos { "Cmd+Shift+B" } else { "Ctrl+Shift+B" }, "action"),
         ("action:open_logs", "Open session logs folder", "Session logs", "action"),
+        ("action:record_network", "Record Clean / Network log", "No timestamps, clean Cisco/network config output", "action"),
+        ("action:record_audit", "Record Audit log (with timestamps)", "Timestamped terminal transcript", "action"),
+        ("action:record_stop", "Stop active session log", "Stop recording on active tab", "action"),
         ("action:import", "Import .netshell", "Migration", "action"),
         ("action:about", "About Remox", "Info", "action"),
     ];
@@ -8220,9 +8354,9 @@ fn terminal_select_all_bounds(
     }
 }
 
-fn build_terminal_ctx_items(has_selection: bool, is_macos: bool) -> Vec<CtxMenuItem> {
+fn build_terminal_ctx_items(has_selection: bool, is_macos: bool, recording: bool) -> Vec<CtxMenuItem> {
     let prefix = if is_macos { "Cmd+" } else { "Ctrl+Shift+" };
-    vec![
+    let mut items = vec![
         ctx_item_kbd(
             "term:copy",
             "Copy",
@@ -8236,7 +8370,27 @@ fn build_terminal_ctx_items(has_selection: bool, is_macos: bool) -> Vec<CtxMenuI
         ctx_item_kbd("term:find", "Find...", "search", &format!("{prefix}F"), false, false),
         ctx_sep(),
         ctx_item("term:clear", "Clear screen", "trash", false, false),
-    ]
+        ctx_sep(),
+    ];
+    if recording {
+        items.push(ctx_item("term:record_stop", "Stop session log", "trash", true, false));
+    } else {
+        items.push(ctx_item(
+            "term:record_network",
+            "Record Clean / Network log",
+            "file",
+            false,
+            false,
+        ));
+        items.push(ctx_item(
+            "term:record_audit",
+            "Record Audit log (timestamps)",
+            "file",
+            false,
+            false,
+        ));
+    }
+    items
 }
 
 fn ctx_item_kbd(
@@ -8691,6 +8845,11 @@ fn open_edit_session_editor_internal(
     app.set_se_key_file(sess.key_file.as_str().into());
     app.set_se_password("".into());
     app.set_se_no_auto_log(sess.no_auto_log);
+    app.set_se_log_format(match sess.log_format.trim().to_ascii_lowercase().as_str() {
+        "network" | "clean" | "network_clean" | "raw" => "network",
+        "audit" | "timestamps" => "audit",
+        _ => "",
+    }.into());
     app.set_se_keep_alive(sess.keep_alive > 0);
     app.set_se_keep_alive_sec(sess.keep_alive.to_string().into());
     app.set_se_terminal_type(
@@ -8807,6 +8966,11 @@ fn save_session_editor_internal(app: &AppWindow, s: &mut AppState, connect_after
     sess.credential_id = app.get_se_cred_id().trim().to_string();
     sess.key_file = app.get_se_key_file().trim().to_string();
     sess.no_auto_log = app.get_se_no_auto_log();
+    sess.log_format = match app.get_se_log_format().trim().to_ascii_lowercase().as_str() {
+        "network" => "network".to_string(),
+        "audit" => "audit".to_string(),
+        _ => String::new(),
+    };
     sess.keep_alive = app
         .get_se_keep_alive_sec()
         .trim()
@@ -9112,6 +9276,7 @@ fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
         app.set_active_tab_jump_label("".into());
         app.set_active_tab_tunnels(ModelRc::new(VecModel::from(Vec::<TunnelRuleRow>::new())));
         app.set_active_tab_recording(false);
+        app.set_active_tab_recording_label("Off".into());
         return;
     };
     app.set_active_session_id(tab.session.id.as_str().into());
@@ -9184,6 +9349,16 @@ fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
     app.set_active_tab_notes(tab.session.ssh_notes.as_str().into());
     app.set_active_tab_jump_label(format_jump_label(&s.store, &tab.session).into());
     app.set_active_tab_recording(tab.is_recording());
+    app.set_active_tab_recording_label(match &tab.backend {
+        TabBackend::Ssh(ssh) if ssh.recording => {
+            if ssh.recording_mode.is_network_clean() {
+                "Recording (Clean / Network)".into()
+            } else {
+                "Recording (Audit)".into()
+            }
+        }
+        _ => "Off".into(),
+    });
     sync_active_tab_tunnels(app, s);
     let log_str = match &tab.backend {
         TabBackend::Ssh(ssh) => ssh
@@ -13513,6 +13688,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 events: None,
                 log_path: None,
                 recording: false,
+                recording_mode: SessionLogMode::AuditWithTimestamps,
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -13914,6 +14090,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     events: None,
                     log_path: None,
                     recording: false,
+                    recording_mode: SessionLogMode::AuditWithTimestamps,
                     selection: None,
                     selection_anchor: None,
                     last_term_click: None,
@@ -14031,6 +14208,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         events: None,
                         log_path: None,
                         recording: false,
+                        recording_mode: SessionLogMode::AuditWithTimestamps,
                         selection: None,
                         selection_anchor: None,
                         last_term_click: None,
@@ -14135,6 +14313,7 @@ mod ui_tests {
                 events: None,
                 log_path: None,
                 recording: false,
+                recording_mode: remox_ssh::SessionLogMode::AuditWithTimestamps,
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -14281,6 +14460,7 @@ mod ui_tests {
                     events: None,
                     log_path: None,
                     recording: false,
+                    recording_mode: remox_ssh::SessionLogMode::AuditWithTimestamps,
                     selection: None,
                     selection_anchor: None,
                     last_term_click: None,
@@ -14367,8 +14547,8 @@ mod ui_tests {
             Some(((0, 0), (79, 23)))
         );
 
-        let win_items = super::build_terminal_ctx_items(false, false);
-        assert_eq!(win_items.len(), 6);
+        let win_items = super::build_terminal_ctx_items(false, false, false);
+        assert_eq!(win_items.len(), 9);
         assert_eq!(win_items[0].id.as_str(), "term:copy");
         assert_eq!(win_items[0].shortcut.as_str(), "Ctrl+Shift+C");
         assert!(win_items[0].disabled);
@@ -14380,12 +14560,17 @@ mod ui_tests {
         assert_eq!(win_items[3].shortcut.as_str(), "Ctrl+Shift+F");
         assert!(win_items[4].is_sep);
         assert_eq!(win_items[5].id.as_str(), "term:clear");
+        assert!(win_items[6].is_sep);
+        assert_eq!(win_items[7].id.as_str(), "term:record_network");
+        assert_eq!(win_items[8].id.as_str(), "term:record_audit");
 
-        let mac_items = super::build_terminal_ctx_items(true, true);
+        let mac_items = super::build_terminal_ctx_items(true, true, true);
         assert_eq!(mac_items[0].shortcut.as_str(), "Cmd+C");
         assert!(!mac_items[0].disabled);
         assert_eq!(mac_items[1].shortcut.as_str(), "Cmd+V");
         assert_eq!(mac_items[3].shortcut.as_str(), "Cmd+F");
+        assert_eq!(mac_items.len(), 8);
+        assert_eq!(mac_items[7].id.as_str(), "term:record_stop");
     }
 
     #[test]

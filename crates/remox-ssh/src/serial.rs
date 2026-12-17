@@ -1,7 +1,7 @@
 //! Klien konsol Serial lintas OS berbasis `serialport` dengan isolasi thread dan penutupan cepat.
 
 use crate::client::SshState;
-use crate::logger::SessionLogger;
+use crate::logger::{SessionLogMode, SessionLogger};
 use crate::terminal::TerminalEngine;
 use serialport::{DataBits, FlowControl, Parity, StopBits};
 use std::io::{ErrorKind, Read, Write};
@@ -29,6 +29,7 @@ pub struct SerialConnectConfig {
     pub flow_control: String,
     pub log_file: Option<PathBuf>,
     pub log_timestamps: bool,
+    pub log_mode: Option<SessionLogMode>,
 }
 
 impl Default for SerialConnectConfig {
@@ -42,6 +43,7 @@ impl Default for SerialConnectConfig {
             flow_control: "none".to_string(),
             log_file: None,
             log_timestamps: true,
+            log_mode: None,
         }
     }
 }
@@ -55,7 +57,7 @@ pub enum SerialEvent {
 
 enum SerialCommand {
     SendBytes(Vec<u8>),
-    SetLogging(Option<(PathBuf, bool)>),
+    SetLogging(Option<(PathBuf, SessionLogMode)>),
     Close,
 }
 
@@ -190,7 +192,7 @@ impl SerialSessionHandle {
         }
     }
 
-    pub fn set_logging(&self, target: Option<(PathBuf, bool)>) {
+    pub fn set_logging(&self, target: Option<(PathBuf, SessionLogMode)>) {
         let _ = self.cmd_tx.send(SerialCommand::SetLogging(target));
     }
 
@@ -246,10 +248,13 @@ fn run_serial_worker(
         engine.try_feed_bytes(msg.as_bytes());
     }
 
+    let initial_log_mode = cfg
+        .log_mode
+        .unwrap_or_else(|| SessionLogMode::from_timestamps(cfg.log_timestamps));
     let mut logger = cfg
         .log_file
         .as_ref()
-        .and_then(|p| SessionLogger::open(p, cfg.log_timestamps).ok());
+        .and_then(|p| SessionLogger::open_with_mode(p, initial_log_mode).ok());
     let mut read_buf = [0u8; 4096];
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -264,7 +269,7 @@ fn run_serial_worker(
                     let _ = port.flush();
                 }
                 SerialCommand::SetLogging(target) => {
-                    logger = target.and_then(|(p, ts)| SessionLogger::open(&p, ts).ok());
+                    logger = target.and_then(|(p, mode)| SessionLogger::open_with_mode(&p, mode).ok());
                 }
                 SerialCommand::Close => {
                     stop_flag.store(true, Ordering::Release);
@@ -313,6 +318,7 @@ mod tests {
             flow_control: "rtscts".to_string(),
             log_file: None,
             log_timestamps: false,
+            log_mode: None,
         };
         let p = resolve_serial_params(&cfg);
         assert_eq!(p.data_bits, DataBits::Seven);

@@ -1,6 +1,6 @@
 //! Klien SSH asinkron berbasis `russh` dengan pin `known_hosts`, MFA interaktif, auto-log, dan teardown non-blocking.
 
-use crate::logger::{AnsiStripper, SessionLogger};
+use crate::logger::{AnsiStripper, SessionLogMode, SessionLogger};
 use crate::sftp::{
     build_elevated_sftp_command, connect_sftp_stream, SftpAccessMode, SftpEvent,
     SftpSessionHandle,
@@ -79,6 +79,7 @@ pub struct SshConnectConfig {
     pub interactive_host_key: bool,
     pub log_file: Option<PathBuf>,
     pub log_timestamps: bool,
+    pub log_mode: Option<SessionLogMode>,
     pub keep_alive_secs: u64,
     pub compression: bool,
     pub agent_forward: bool,
@@ -111,6 +112,7 @@ impl Default for SshConnectConfig {
             interactive_host_key: false,
             log_file: None,
             log_timestamps: true,
+            log_mode: None,
             keep_alive_secs: 30,
             compression: false,
             agent_forward: false,
@@ -173,7 +175,7 @@ pub enum SshEvent {
 pub enum SshCommand {
     SendBytes(Vec<u8>),
     Resize { cols: u32, rows: u32 },
-    SetLogging(Option<(PathBuf, bool)>),
+    SetLogging(Option<(PathBuf, SessionLogMode)>),
     StartTunnel(PortForwardRule),
     StopTunnel(String),
     OpenSftp {
@@ -241,7 +243,7 @@ impl SshSessionHandle {
         });
     }
 
-    pub fn set_logging(&self, target: Option<(PathBuf, bool)>) {
+    pub fn set_logging(&self, target: Option<(PathBuf, SessionLogMode)>) {
         let _ = self.cmd_tx.send(SshCommand::SetLogging(target));
     }
 
@@ -1698,10 +1700,13 @@ async fn run_ssh_session(
         .await
         .map_err(|e| format!("request_shell failed: {e}"))?;
 
+    let initial_log_mode = config
+        .log_mode
+        .unwrap_or_else(|| SessionLogMode::from_timestamps(config.log_timestamps));
     let mut logger: Option<SessionLogger> = config
         .log_file
         .as_ref()
-        .and_then(|p| SessionLogger::open(p, config.log_timestamps).ok());
+        .and_then(|p| SessionLogger::open_with_mode(p, initial_log_mode).ok());
 
     let _ = event_tx.send(SshEvent::StateChanged(SshState::Connected));
 
@@ -1756,8 +1761,8 @@ async fn run_ssh_session(
                         if let Some(mut old) = logger.take() {
                             old.finish();
                         }
-                        if let Some((path, timestamps)) = target {
-                            match SessionLogger::open(&path, timestamps) {
+                        if let Some((path, mode)) = target {
+                            match SessionLogger::open_with_mode(&path, mode) {
                                 Ok(new_log) => logger = Some(new_log),
                                 Err(e) => {
                                     let _ = event_tx.send(SshEvent::Error(format!("failed to open session log: {e}")));

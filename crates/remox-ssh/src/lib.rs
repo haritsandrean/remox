@@ -13,7 +13,7 @@ pub use client::{
     HostKeyCheck, HostKeyDecision, MfaPromptItem, SshAuth, SshCommand, SshConnectConfig, SshError,
     SshEvent, SshSessionHandle, SshState,
 };
-pub use logger::{AnsiStripper, SessionLogger};
+pub use logger::{AnsiStripper, SessionLogMode, SessionLogger};
 pub use serial::{
     list_available_serial_ports, SerialConnectConfig, SerialEvent, SerialPortInfo,
     SerialSessionHandle,

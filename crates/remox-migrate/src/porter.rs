@@ -73,6 +73,7 @@ fn new_blank_session(conn_type: &str) -> Session {
         reconnect_delay: 5,
         reconnect_max: 5,
         no_auto_log: false,
+        log_format: String::new(),
         jump_session_id: String::new(),
         jump_host: String::new(),
         port_forwards: Vec::new(),

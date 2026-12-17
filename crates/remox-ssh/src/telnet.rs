@@ -1,7 +1,7 @@
 //! Klien Telnet asinkron berbasis Tokio dengan negosiasi opsi IAC RFC 854/857/1073.
 
 use crate::client::{looks_like_password_prompt_at_end, PostLoginRunner, SshState};
-use crate::logger::{AnsiStripper, SessionLogger};
+use crate::logger::{AnsiStripper, SessionLogMode, SessionLogger};
 use crate::terminal::TerminalEngine;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ pub struct TelnetConnectConfig {
     pub rows: u32,
     pub log_file: Option<PathBuf>,
     pub log_timestamps: bool,
+    pub log_mode: Option<SessionLogMode>,
     pub username: String,
     pub password: Option<Zeroizing<String>>,
     pub post_login_cmd: String,
@@ -54,6 +55,7 @@ impl Default for TelnetConnectConfig {
             rows: 36,
             log_file: None,
             log_timestamps: true,
+            log_mode: None,
             username: String::new(),
             password: None,
             post_login_cmd: String::new(),
@@ -246,7 +248,7 @@ pub enum TelnetEvent {
 enum TelnetCommand {
     SendBytes(Vec<u8>),
     Resize { cols: u32, rows: u32 },
-    SetLogging(Option<(PathBuf, bool)>),
+    SetLogging(Option<(PathBuf, SessionLogMode)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +432,7 @@ impl TelnetSessionHandle {
         });
     }
 
-    pub fn set_logging(&self, target: Option<(PathBuf, bool)>) {
+    pub fn set_logging(&self, target: Option<(PathBuf, SessionLogMode)>) {
         let _ = self.cmd_tx.send(TelnetCommand::SetLogging(target));
     }
 
@@ -482,10 +484,13 @@ async fn run_telnet_worker(
     let _ = remox_core::enable_tcp_keepalive(&stream);
     let _ = events.send(TelnetEvent::StateChanged(SshState::Connected));
 
+    let initial_log_mode = cfg
+        .log_mode
+        .unwrap_or_else(|| SessionLogMode::from_timestamps(cfg.log_timestamps));
     let mut logger = cfg
         .log_file
         .as_ref()
-        .and_then(|p| SessionLogger::open(p, cfg.log_timestamps).ok());
+        .and_then(|p| SessionLogger::open_with_mode(p, initial_log_mode).ok());
     let mut cols = cfg.cols.clamp(2, u32::from(u16::MAX)) as u16;
     let mut rows = cfg.rows.clamp(1, u32::from(u16::MAX)) as u16;
     let mut neg = TelnetNegotiator::new();
@@ -589,7 +594,7 @@ async fn run_telnet_worker(
                         }
                     }
                     Some(TelnetCommand::SetLogging(target)) => {
-                        logger = target.and_then(|(p, ts)| SessionLogger::open(&p, ts).ok());
+                        logger = target.and_then(|(p, mode)| SessionLogger::open_with_mode(&p, mode).ok());
                     }
                     None => {
                         let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));

@@ -193,6 +193,8 @@ pub struct Session {
     #[serde(default)]
     pub no_auto_log: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub log_format: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jump_session_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub jump_host: String,
@@ -227,7 +229,7 @@ impl Session {
                     "post_login_cmd", "terminal_type", "ssh_notes", "conn_type",
                     "serial_port", "parity", "flow_control", "credential_id",
                     "elevate_method", "sudo_cmd", "root_password", "enc_root_password",
-                    "ssh_options", "enc_password", "jump_session_id", "jump_host", "id",
+                    "ssh_options", "enc_password", "log_format", "jump_session_id", "jump_host", "id",
                 ];
                 const BOOL_FIELDS: &[&str] = &[
                     "compression", "agent_forward", "rdp_clipboard", "rdp_drives",
