@@ -134,6 +134,37 @@ export struct TunnelRuleRow {
     error_msg: string,
 }
 
+export struct SplitPaneSlot {
+    slot_idx: int,
+    tab_id: string,
+    title: string,
+    host: string,
+    status_kind: int,
+    visible_pane: bool,
+    focused: bool,
+    broadcast_target: bool,
+    zoomed: bool,
+    fx: float,
+    fy: float,
+    fw: float,
+    fh: float,
+    pane_opacity: float,
+    cursor_visible: bool,
+    cursor_x: length,
+    cursor_y: length,
+    cursor_w: length,
+    cursor_h: length,
+    cursor_color: color,
+}
+
+export struct SplitCandidateRow {
+    tab_id: string,
+    title: string,
+    host: string,
+    status_kind: int,
+    in_split: bool,
+}
+
 export global Theme {
     in-out property <bool> light-mode: false;
     in-out property <bool> reduced-motion: false;

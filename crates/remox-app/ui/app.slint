@@ -2,15 +2,301 @@ import { ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
     Theme, RemoxButton, RemoxIconButton, RemoxThemeToggle, RemoxInput, ThemeSwitch, KbdChip,
     SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
-    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow
+    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow,
+    SplitPaneSlot, SplitCandidateRow
 } from "theme.slint";
-export { Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem, SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow }
+export {
+    Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
+    SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow,
+    SplitPaneSlot, SplitCandidateRow
+}
 import {
     QuickConnectModal, SessionEditorModal, VaultUnlockModal, CredentialModal, HostKeyModal,
     MfaModal, PasteReviewModal, ImportModal, AboutModal, SettingsModal, FolderActionModal,
     CommandPaletteModal, ContextMenuOverlay, QuitConfirmModal
 } from "modals.slint";
 import { SftpWorkspace, SftpAccessModal, SftpPromptModal, SftpFileEditorModal } from "sftp.slint";
+
+component SplitPaneTile inherits Rectangle {
+    in property <SplitPaneSlot> slot;
+    in property <image> term-image;
+    in property <bool> broadcast-open: false;
+    in property <bool> broadcast-live-active: false;
+    in property <length> container-w: 800px;
+    in property <length> container-h: 600px;
+
+    callback focus-pane(int);
+    callback pointer-down(int, float, float);
+    callback pointer-move(int, float, float);
+    callback pointer-up(int, float, float);
+    callback context-menu(int, length, length);
+    callback scroll-pane(int, float);
+    callback toggle-broadcast(string);
+    callback toggle-zoom(string);
+    callback remove-pane(string);
+    callback hover-tip(bool, string, length, length);
+
+    private property <length> gap: 2px;
+    x: root.container-w * root.slot.fx + gap;
+    y: root.container-h * root.slot.fy + gap;
+    width: max(40px, root.container-w * root.slot.fw - gap * 2);
+    height: max(40px, root.container-h * root.slot.fh - gap * 2);
+    opacity: root.slot.pane_opacity;
+    visible: root.slot.visible_pane || self.opacity > 0.01;
+    clip: true;
+    border-radius: 7px;
+    border-width: (root.broadcast-live-active && root.slot.broadcast_target) ? 2px : 1px;
+    border-color: (root.broadcast-live-active && root.slot.broadcast_target)
+        ? Theme.amber
+        : (root.slot.focused ? Theme.accent : Theme.border);
+    background: Theme.term;
+    animate x, y, width, height, opacity {
+        duration: Theme.reduced-motion ? 0ms : 220ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: 0px;
+
+        // 26px Pane Header
+        Rectangle {
+            height: 26px;
+            background: root.slot.focused ? Theme.surface : Theme.panel;
+            animate background { duration: Theme.motion-fast; easing: ease-out; }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - 1px;
+                width: 100%;
+                height: 1px;
+                background: Theme.line-soft;
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 6px;
+                spacing: 6px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    hdr-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.focus-pane(root.slot.slot_idx); }
+                        double-clicked => { root.toggle-zoom(root.slot.tab_id); }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 3px;
+                            background: root.slot.status_kind == 2 ? Theme.green
+                                : root.slot.status_kind == 1 ? Theme.amber
+                                : root.slot.status_kind == 3 ? Theme.red
+                                : Theme.faint;
+                        }
+                        Text {
+                            text: root.slot.title;
+                            color: root.slot.focused ? Theme.text : Theme.muted;
+                            font-size: 11px;
+                            font-weight: root.slot.focused ? 600 : 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.slot.host != "" : Text {
+                            horizontal-stretch: 1;
+                            text: root.slot.host;
+                            color: Theme.faint;
+                            font-size: 10.5px;
+                            font-family: Theme.mono-font;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Quick Broadcast target toggle badge
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 18px;
+                    preferred-width: bc-lbl.preferred-width + 10px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: root.slot.broadcast_target ? Theme.amber : Theme.border;
+                    background: root.slot.broadcast_target
+                        ? Theme.amber-tint
+                        : (p-bc-ta.has-hover ? Theme.surface2 : transparent);
+                    p-bc-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.focus-pane(root.slot.slot_idx);
+                            root.toggle-broadcast(root.slot.tab_id);
+                        }
+                        changed has-hover => {
+                            root.hover-tip(
+                                self.has-hover,
+                                root.slot.broadcast_target ? "Included in Broadcast (click to exclude)" : "Excluded from Broadcast (click to include)",
+                                self.absolute-position.x + self.width / 2,
+                                self.absolute-position.y + self.height + 6px
+                            );
+                        }
+                    }
+                    bc-lbl := Text {
+                        text: "BC";
+                        color: root.slot.broadcast_target ? Theme.amber : Theme.faint;
+                        font-size: 9.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Zoom / Restore button
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 20px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: root.slot.zoomed
+                        ? Theme.accent-tint
+                        : (p-zm-ta.has-hover ? Theme.surface2 : transparent);
+                    p-zm-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.focus-pane(root.slot.slot_idx);
+                            root.toggle-zoom(root.slot.tab_id);
+                        }
+                        changed has-hover => {
+                            root.hover-tip(
+                                self.has-hover,
+                                root.slot.zoomed ? "Restore grid" : "Zoom pane (double-click header)",
+                                self.absolute-position.x + self.width / 2,
+                                self.absolute-position.y + self.height + 6px
+                            );
+                        }
+                    }
+                    Image {
+                        width: 11px;
+                        height: 11px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: root.slot.zoomed ? @image-url("../assets/icons/restore.svg") : @image-url("../assets/icons/maximize.svg");
+                        colorize: root.slot.zoomed ? Theme.accent2 : (p-zm-ta.has-hover ? Theme.text : Theme.muted);
+                    }
+                }
+
+                // Remove from Split button
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 20px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: p-rm-ta.has-hover ? Theme.red-tint : transparent;
+                    p-rm-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.remove-pane(root.slot.tab_id); }
+                        changed has-hover => {
+                            root.hover-tip(
+                                self.has-hover,
+                                "Remove pane from Split View",
+                                self.absolute-position.x + self.width / 2,
+                                self.absolute-position.y + self.height + 6px
+                            );
+                        }
+                    }
+                    Image {
+                        width: 10px;
+                        height: 10px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/close.svg");
+                        colorize: p-rm-ta.has-hover ? Theme.red : Theme.faint;
+                    }
+                }
+            }
+        }
+
+        // Terminal Canvas
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            Image {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                source: root.term-image;
+                image-fit: fill;
+                image-rendering: pixelated;
+            }
+
+            Rectangle {
+                visible: root.slot.cursor_visible && root.slot.focused;
+                x: root.slot.cursor_x;
+                y: root.slot.cursor_y;
+                width: max(2px, root.slot.cursor_w);
+                height: max(4px, root.slot.cursor_h);
+                background: root.slot.cursor_color.transparentize(0.74);
+                border-width: 1px;
+                border-color: root.slot.cursor_color.transparentize(0.25);
+                border-radius: 1px;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 2px;
+                    height: 100%;
+                    background: root.slot.cursor_color;
+                }
+            }
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.focus-pane(root.slot.slot_idx);
+                        if (ev.button == PointerEventButton.right) {
+                            root.hover-tip(false, "", 0px, 0px);
+                            root.context-menu(
+                                root.slot.slot_idx,
+                                self.absolute-position.x + self.mouse-x,
+                                self.absolute-position.y + self.mouse-y
+                            );
+                        } else if (ev.button == PointerEventButton.left) {
+                            root.pointer-down(
+                                root.slot.slot_idx,
+                                self.mouse-x / max(1px, self.width),
+                                self.mouse-y / max(1px, self.height)
+                            );
+                        }
+                    } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                        root.pointer-move(
+                            root.slot.slot_idx,
+                            self.mouse-x / max(1px, self.width),
+                            self.mouse-y / max(1px, self.height)
+                        );
+                    } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                        root.pointer-up(
+                            root.slot.slot_idx,
+                            self.mouse-x / max(1px, self.width),
+                            self.mouse-y / max(1px, self.height)
+                        );
+                    }
+                }
+                scroll-event(ev) => {
+                    root.scroll-pane(root.slot.slot_idx, ev.delta-y / 1px);
+                    accept
+                }
+            }
+        }
+    }
+}
 
 export component AppWindow inherits Window {
     title: "Remox";
@@ -125,6 +411,21 @@ export component AppWindow inherits Window {
     in-out property <int> broadcast-total-count: 0;
     in-out property <bool> active-tab-is-broadcast-target: false;
     out property <bool> broadcast-input-focused: bc-cmd-inp.has-text-focus;
+
+    // Multi-Pane Split View (2..6 terminal panes)
+    in-out property <bool> split-active: false;
+    in-out property <bool> split-popover-open: false;
+    in-out property <string> split-preset: "auto";
+    in-out property <int> split-pane-count: 0;
+    in-out property <bool> split-has-zoom: false;
+    in-out property <[SplitPaneSlot]> split-slots: [];
+    in-out property <[SplitCandidateRow]> split-candidates: [];
+    in-out property <image> split-img-0;
+    in-out property <image> split-img-1;
+    in-out property <image> split-img-2;
+    in-out property <image> split-img-3;
+    in-out property <image> split-img-4;
+    in-out property <image> split-img-5;
 
     // Bottom status telemetry
     in-out property <string> status-text: "Ready. Select a profile in the sidebar or click Quick Connect.";
@@ -537,6 +838,21 @@ export component AppWindow inherits Window {
     callback export-bundle-apply();
     callback quit-confirm();
     callback quit-cancel();
+
+    // Callbacks Split View
+    callback toggle-split-view();
+    callback set-split-preset(string);
+    callback toggle-split-candidate(string);
+    callback split-select-all();
+    callback split-exit();
+    callback split-focus-pane(int);
+    callback split-pane-pointer-down(int, float, float);
+    callback split-pane-pointer-move(int, float, float);
+    callback split-pane-pointer-up(int, float, float);
+    callback split-pane-ctx(int, length, length);
+    callback split-pane-scroll(int, float);
+    callback split-toggle-zoom(string);
+    callback split-remove-pane(string);
 
     // Sinkronkan skema warna widget bawaan dengan Theme.light-mode agar kontras terjaga di OS terang/gelap.
     public function apply-color-scheme(light: bool) {
@@ -1781,6 +2097,94 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                // Split View pill (1-click auto split + layout popover chevron)
+                                if !root.active-tab-is-desktop && !root.sftp-open : Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    height: 26px;
+                                    preferred-width: sp-pill-row.preferred-width;
+                                    border-radius: 7px;
+                                    border-width: 1px;
+                                    border-color: root.split-active ? Theme.accent : Theme.border;
+                                    background: root.split-active
+                                        ? Theme.accent-tint
+                                        : (sp-main-ta.has-hover || sp-drop-ta.has-hover ? Theme.surface2 : Theme.surface);
+                                    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+                                    sp-pill-row := HorizontalLayout {
+                                        spacing: 0px;
+
+                                        Rectangle {
+                                            preferred-width: sp-main-inner.preferred-width;
+                                            height: parent.height;
+                                            sp-main-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.toggle-split-view(); }
+                                                changed has-hover => {
+                                                    root.set-tip(
+                                                        self.has-hover,
+                                                        root.split-active ? "Exit Split View" : "Split terminal tabs (2-6 panes)",
+                                                        self.absolute-position.x + self.width / 2,
+                                                        self.absolute-position.y + self.height + 6px
+                                                    );
+                                                }
+                                            }
+                                            sp-main-inner := HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 6px;
+                                                spacing: 5px;
+                                                Image {
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    source: @image-url("../assets/icons/grid.svg");
+                                                    colorize: root.split-active ? Theme.accent2 : Theme.muted;
+                                                }
+                                                Text {
+                                                    text: root.split-active
+                                                        ? ("Split (" + root.split-pane-count + ")")
+                                                        : "Split";
+                                                    color: root.split-active ? Theme.text : (sp-main-ta.has-hover ? Theme.text : Theme.muted);
+                                                    font-size: 11px;
+                                                    font-weight: root.split-active ? 600 : 500;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 1px;
+                                            height: 14px;
+                                            y: (parent.height - self.height) / 2;
+                                            background: root.split-active ? Theme.accent.transparentize(0.55) : Theme.border;
+                                        }
+
+                                        Rectangle {
+                                            width: 22px;
+                                            height: parent.height;
+                                            sp-drop-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.split-popover-open = !root.split-popover-open; }
+                                                changed has-hover => {
+                                                    root.set-tip(
+                                                        self.has-hover,
+                                                        "Choose Split layout & panes",
+                                                        self.absolute-position.x + self.width / 2,
+                                                        self.absolute-position.y + self.height + 6px
+                                                    );
+                                                }
+                                            }
+                                            Image {
+                                                width: 11px;
+                                                height: 11px;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                source: @image-url("../assets/icons/chevron-down.svg");
+                                                colorize: root.split-popover-open || root.split-active ? Theme.accent2 : Theme.muted;
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if !root.active-tab-is-desktop && !root.sftp-open : Rectangle {
                                     y: (parent.height - self.height) / 2;
                                     height: 26px;
@@ -2209,86 +2613,210 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    Image {
-                                        x: 0px;
-                                        y: 0px;
+                                    // Single-pane view (hidden saat Split View aktif)
+                                    Rectangle {
+                                        visible: !root.split-active;
                                         width: 100%;
                                         height: 100%;
-                                        source: root.ssh-image;
-                                        image-fit: fill;
-                                        image-rendering: pixelated;
-                                    }
 
-                                    // Overlay kursor ringan agar blink tidak perlu render ulang & unggah bitmap penuh.
-                                    Rectangle {
-                                        visible: root.ssh-cursor-visible;
-                                        x: root.ssh-cursor-x;
-                                        y: root.ssh-cursor-y;
-                                        width: max(2px, root.ssh-cursor-w);
-                                        height: max(4px, root.ssh-cursor-h);
-                                        background: root.ssh-cursor-color.transparentize(0.74);
-                                        border-width: 1px;
-                                        border-color: root.ssh-cursor-color.transparentize(0.25);
-                                        border-radius: 1px;
-
-                                        Rectangle {
+                                        Image {
                                             x: 0px;
                                             y: 0px;
-                                            width: 2px;
+                                            width: 100%;
                                             height: 100%;
-                                            background: root.ssh-cursor-color;
+                                            source: root.ssh-image;
+                                            image-fit: fill;
+                                            image-rendering: pixelated;
                                         }
-                                    }
 
-                                    TouchArea {
-                                        width: 100%;
-                                        height: 100%;
-                                        pointer-event(ev) => {
-                                            if (ev.kind == PointerEventKind.down) {
-                                                if (ev.button == PointerEventButton.right) {
-                                                    ssh-focus.focus();
-                                                    root.set-tip(false, "", 0px, 0px);
-                                                    root.open-term-ctx(
-                                                        self.absolute-position.x + self.mouse-x,
-                                                        self.absolute-position.y + self.mouse-y
+                                        // Overlay kursor ringan agar blink tidak perlu render ulang & unggah bitmap penuh.
+                                        Rectangle {
+                                            visible: root.ssh-cursor-visible;
+                                            x: root.ssh-cursor-x;
+                                            y: root.ssh-cursor-y;
+                                            width: max(2px, root.ssh-cursor-w);
+                                            height: max(4px, root.ssh-cursor-h);
+                                            background: root.ssh-cursor-color.transparentize(0.74);
+                                            border-width: 1px;
+                                            border-color: root.ssh-cursor-color.transparentize(0.25);
+                                            border-radius: 1px;
+
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: 2px;
+                                                height: 100%;
+                                                background: root.ssh-cursor-color;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            width: 100%;
+                                            height: 100%;
+                                            pointer-event(ev) => {
+                                                if (ev.kind == PointerEventKind.down) {
+                                                    if (ev.button == PointerEventButton.right) {
+                                                        ssh-focus.focus();
+                                                        root.set-tip(false, "", 0px, 0px);
+                                                        root.open-term-ctx(
+                                                            self.absolute-position.x + self.mouse-x,
+                                                            self.absolute-position.y + self.mouse-y
+                                                        );
+                                                    } else if (ev.button == PointerEventButton.left) {
+                                                        ssh-focus.focus();
+                                                        root.ssh-pointer-down(
+                                                            self.mouse-x / max(1px, self.width),
+                                                            self.mouse-y / max(1px, self.height)
+                                                        );
+                                                    }
+                                                } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                                                    root.ssh-pointer-move(
+                                                        self.mouse-x / max(1px, self.width),
+                                                        self.mouse-y / max(1px, self.height)
                                                     );
-                                                } else if (ev.button == PointerEventButton.left) {
-                                                    ssh-focus.focus();
-                                                    root.ssh-pointer-down(
+                                                } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                                                    root.ssh-pointer-up(
                                                         self.mouse-x / max(1px, self.width),
                                                         self.mouse-y / max(1px, self.height)
                                                     );
                                                 }
-                                            } else if (ev.kind == PointerEventKind.move && self.pressed) {
-                                                root.ssh-pointer-move(
-                                                    self.mouse-x / max(1px, self.width),
-                                                    self.mouse-y / max(1px, self.height)
-                                                );
-                                            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
-                                                root.ssh-pointer-up(
-                                                    self.mouse-x / max(1px, self.width),
-                                                    self.mouse-y / max(1px, self.height)
-                                                );
+                                            }
+                                            scroll-event(ev) => {
+                                                root.ssh-scroll(ev.delta-y / 1px);
+                                                accept
                                             }
                                         }
-                                        scroll-event(ev) => {
-                                            root.ssh-scroll(ev.delta-y / 1px);
-                                            accept
+
+                                        // Live Sync safety border frame (non-blocking 2px edge strips)
+                                        if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
+                                            x: 0px; y: 0px; width: 100%; height: 2px; background: Theme.amber;
+                                        }
+                                        if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
+                                            x: 0px; y: parent.height - 2px; width: 100%; height: 2px; background: Theme.amber;
+                                        }
+                                        if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
+                                            x: 0px; y: 0px; width: 2px; height: 100%; background: Theme.amber;
+                                        }
+                                        if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
+                                            x: parent.width - 2px; y: 0px; width: 2px; height: 100%; background: Theme.amber;
                                         }
                                     }
 
-                                    // Live Sync safety border frame (non-blocking 2px edge strips)
-                                    if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
-                                        x: 0px; y: 0px; width: 100%; height: 2px; background: Theme.amber;
-                                    }
-                                    if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
-                                        x: 0px; y: parent.height - 2px; width: 100%; height: 2px; background: Theme.amber;
-                                    }
-                                    if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
-                                        x: 0px; y: 0px; width: 2px; height: 100%; background: Theme.amber;
-                                    }
-                                    if root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused && root.active-tab-is-broadcast-target : Rectangle {
-                                        x: parent.width - 2px; y: 0px; width: 2px; height: 100%; background: Theme.amber;
+                                    // Multi-Pane Split View Stage (6 fixed animated slots)
+                                    split-stage := Rectangle {
+                                        visible: root.split-active;
+                                        width: 100%;
+                                        height: 100%;
+                                        background: Theme.bg;
+
+                                        if root.split-slots.length > 0 : SplitPaneTile {
+                                            slot: root.split-slots[0];
+                                            term-image: root.split-img-0;
+                                            broadcast-open: root.broadcast-open;
+                                            broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
+                                            container-w: split-stage.width;
+                                            container-h: split-stage.height;
+                                            focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
+                                            pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
+                                            pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
+                                            pointer-up(i, nx, ny) => { root.split-pane-pointer-up(i, nx, ny); }
+                                            context-menu(i, cx, cy) => { ssh-focus.focus(); root.split-pane-ctx(i, cx, cy); }
+                                            scroll-pane(i, dy) => { root.split-pane-scroll(i, dy); }
+                                            toggle-broadcast(tid) => { root.toggle-broadcast-target(tid); }
+                                            toggle-zoom(tid) => { root.split-toggle-zoom(tid); }
+                                            remove-pane(tid) => { root.split-remove-pane(tid); }
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        }
+                                        if root.split-slots.length > 1 : SplitPaneTile {
+                                            slot: root.split-slots[1];
+                                            term-image: root.split-img-1;
+                                            broadcast-open: root.broadcast-open;
+                                            broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
+                                            container-w: split-stage.width;
+                                            container-h: split-stage.height;
+                                            focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
+                                            pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
+                                            pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
+                                            pointer-up(i, nx, ny) => { root.split-pane-pointer-up(i, nx, ny); }
+                                            context-menu(i, cx, cy) => { ssh-focus.focus(); root.split-pane-ctx(i, cx, cy); }
+                                            scroll-pane(i, dy) => { root.split-pane-scroll(i, dy); }
+                                            toggle-broadcast(tid) => { root.toggle-broadcast-target(tid); }
+                                            toggle-zoom(tid) => { root.split-toggle-zoom(tid); }
+                                            remove-pane(tid) => { root.split-remove-pane(tid); }
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        }
+                                        if root.split-slots.length > 2 : SplitPaneTile {
+                                            slot: root.split-slots[2];
+                                            term-image: root.split-img-2;
+                                            broadcast-open: root.broadcast-open;
+                                            broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
+                                            container-w: split-stage.width;
+                                            container-h: split-stage.height;
+                                            focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
+                                            pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
+                                            pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
+                                            pointer-up(i, nx, ny) => { root.split-pane-pointer-up(i, nx, ny); }
+                                            context-menu(i, cx, cy) => { ssh-focus.focus(); root.split-pane-ctx(i, cx, cy); }
+                                            scroll-pane(i, dy) => { root.split-pane-scroll(i, dy); }
+                                            toggle-broadcast(tid) => { root.toggle-broadcast-target(tid); }
+                                            toggle-zoom(tid) => { root.split-toggle-zoom(tid); }
+                                            remove-pane(tid) => { root.split-remove-pane(tid); }
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        }
+                                        if root.split-slots.length > 3 : SplitPaneTile {
+                                            slot: root.split-slots[3];
+                                            term-image: root.split-img-3;
+                                            broadcast-open: root.broadcast-open;
+                                            broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
+                                            container-w: split-stage.width;
+                                            container-h: split-stage.height;
+                                            focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
+                                            pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
+                                            pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
+                                            pointer-up(i, nx, ny) => { root.split-pane-pointer-up(i, nx, ny); }
+                                            context-menu(i, cx, cy) => { ssh-focus.focus(); root.split-pane-ctx(i, cx, cy); }
+                                            scroll-pane(i, dy) => { root.split-pane-scroll(i, dy); }
+                                            toggle-broadcast(tid) => { root.toggle-broadcast-target(tid); }
+                                            toggle-zoom(tid) => { root.split-toggle-zoom(tid); }
+                                            remove-pane(tid) => { root.split-remove-pane(tid); }
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        }
+                                        if root.split-slots.length > 4 : SplitPaneTile {
+                                            slot: root.split-slots[4];
+                                            term-image: root.split-img-4;
+                                            broadcast-open: root.broadcast-open;
+                                            broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
+                                            container-w: split-stage.width;
+                                            container-h: split-stage.height;
+                                            focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
+                                            pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
+                                            pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
+                                            pointer-up(i, nx, ny) => { root.split-pane-pointer-up(i, nx, ny); }
+                                            context-menu(i, cx, cy) => { ssh-focus.focus(); root.split-pane-ctx(i, cx, cy); }
+                                            scroll-pane(i, dy) => { root.split-pane-scroll(i, dy); }
+                                            toggle-broadcast(tid) => { root.toggle-broadcast-target(tid); }
+                                            toggle-zoom(tid) => { root.split-toggle-zoom(tid); }
+                                            remove-pane(tid) => { root.split-remove-pane(tid); }
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        }
+                                        if root.split-slots.length > 5 : SplitPaneTile {
+                                            slot: root.split-slots[5];
+                                            term-image: root.split-img-5;
+                                            broadcast-open: root.broadcast-open;
+                                            broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
+                                            container-w: split-stage.width;
+                                            container-h: split-stage.height;
+                                            focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
+                                            pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
+                                            pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
+                                            pointer-up(i, nx, ny) => { root.split-pane-pointer-up(i, nx, ny); }
+                                            context-menu(i, cx, cy) => { ssh-focus.focus(); root.split-pane-ctx(i, cx, cy); }
+                                            scroll-pane(i, dy) => { root.split-pane-scroll(i, dy); }
+                                            toggle-broadcast(tid) => { root.toggle-broadcast-target(tid); }
+                                            toggle-zoom(tid) => { root.split-toggle-zoom(tid); }
+                                            remove-pane(tid) => { root.split-remove-pane(tid); }
+                                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        }
                                     }
                                 }
 
@@ -3688,6 +4216,208 @@ export component AppWindow inherits Window {
         hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
     }
 
+    // FLOATING SPLIT VIEW POPOVER
+    if root.split-popover-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.split-popover-open = false; }
+    }
+
+    if root.split-popover-open : Rectangle {
+        x: clamp(root.stage-x + root.stage-w - 348px, 12px, max(12px, parent.width - self.width - 12px));
+        y: root.stage-y + 8px;
+        width: 340px;
+        height: sp-pop-box.preferred-height;
+        border-radius: 12px;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.light-mode ? #19233326 : #00000080;
+        clip: true;
+
+        TouchArea { }
+
+        sp-pop-box := VerticalLayout {
+            padding: 12px;
+            spacing: 9px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "SPLIT VIEW LAYOUT";
+                    color: Theme.faint;
+                    font-size: 10.5px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.split-pane-count + " / 6 panes";
+                    color: root.split-active ? Theme.accent2 : Theme.muted;
+                    font-size: 11px;
+                    font-family: Theme.mono-font;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 5px;
+                for item in [
+                    { id: "auto", label: "Auto" },
+                    { id: "columns", label: "Columns" },
+                    { id: "rows", label: "Rows" },
+                    { id: "main_stack", label: "Main+Stack" },
+                ] : Rectangle {
+                    horizontal-stretch: 1;
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.split-preset == item.id ? Theme.accent : Theme.border;
+                    background: root.split-preset == item.id
+                        ? Theme.accent-tint
+                        : (sp-pre-ta.has-hover ? Theme.surface2 : Theme.surface);
+                    sp-pre-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-split-preset(item.id); }
+                    }
+                    Text {
+                        text: item.label;
+                        color: root.split-preset == item.id ? Theme.accent2 : (sp-pre-ta.has-hover ? Theme.text : Theme.muted);
+                        font-size: 10.5px;
+                        font-weight: root.split-preset == item.id ? 600 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            Text {
+                text: "TERMINAL TABS IN GRID";
+                color: Theme.faint;
+                font-size: 10.5px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+            }
+
+            if root.split-candidates.length == 0 : Rectangle {
+                height: 40px;
+                Text {
+                    text: "Open 2+ SSH, Telnet, or Serial tabs to split.";
+                    color: Theme.faint;
+                    font-size: 11.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.split-candidates.length > 0 : ScrollView {
+                height: min(210px, root.split-candidates.length * 34px);
+                content-height: sp-list-box.preferred-height;
+                sp-list-box := VerticalLayout {
+                    spacing: 2px;
+                    for cand in root.split-candidates : Rectangle {
+                        height: 32px;
+                        border-radius: 7px;
+                        background: cand.in_split
+                            ? Theme.accent-tint
+                            : (cand-ta.has-hover ? Theme.surface : transparent);
+                        cand-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-split-candidate(cand.tab_id); }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 15px;
+                                height: 15px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: cand.in_split ? Theme.accent : Theme.border;
+                                background: cand.in_split ? Theme.accent : Theme.surface;
+                                if cand.in_split : Image {
+                                    width: 10px;
+                                    height: 10px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("../assets/icons/check.svg");
+                                    colorize: #ffffff;
+                                }
+                            }
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: cand.status_kind == 2 ? Theme.green
+                                    : cand.status_kind == 1 ? Theme.amber
+                                    : cand.status_kind == 3 ? Theme.red
+                                    : Theme.faint;
+                            }
+                            Text {
+                                text: cand.title;
+                                color: Theme.text;
+                                font-size: 11.5px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: cand.host;
+                                color: Theme.faint;
+                                font-size: 10.5px;
+                                font-family: Theme.mono-font;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.line-soft; }
+
+            HorizontalLayout {
+                spacing: 6px;
+                if root.split-active : RemoxButton {
+                    height: 28px;
+                    text: "Broadcast Split";
+                    clicked => {
+                        root.broadcast-select-preset("split");
+                        root.split-popover-open = false;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                RemoxButton {
+                    height: 28px;
+                    text: "Auto Split";
+                    enabled: root.split-candidates.length >= 2;
+                    clicked => {
+                        root.split-select-all();
+                        root.split-popover-open = false;
+                    }
+                }
+                if root.split-active : RemoxButton {
+                    height: 28px;
+                    text: "Exit Split";
+                    danger: true;
+                    clicked => {
+                        root.split-exit();
+                        root.split-popover-open = false;
+                    }
+                }
+            }
+        }
+    }
+
     // FLOATING BROADCAST TARGETS POPOVER
     if root.broadcast-open && root.broadcast-targets-open : TouchArea {
         width: 100%;
@@ -3727,12 +4457,14 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                 }
                 for pre in [
+                    { id: "split", label: "Split" },
                     { id: "all", label: "All SSH" },
                     { id: "active", label: "Active" },
                     { id: "none", label: "None" },
                 ] : Rectangle {
+                    visible: pre.id != "split" || root.split-active;
                     height: 22px;
-                    preferred-width: pre-t.preferred-width + 12px;
+                    preferred-width: (pre.id != "split" || root.split-active) ? (pre-t.preferred-width + 12px) : 0px;
                     border-radius: 5px;
                     background: pre-ta.has-hover ? Theme.surface2 : Theme.surface;
                     border-width: 1px;

@@ -4,9 +4,14 @@
 mod code_editor;
 mod session_mgr;
 mod sftp_mgr;
+mod split_mgr;
 mod term_render;
 
 use code_editor::{CodeEditorDoc, CodeEditorRenderer, EditorPos};
+use split_mgr::{
+    compute_split_rects, pane_canvas_physical_size, SplitLayoutPreset, SplitRect, SplitState,
+    MAX_SPLIT_PANES,
+};
 
 use remox_core::{
     format_port_forward_spec, parse_jump_spec, validate_port_forward, PortForwardKind,
@@ -298,6 +303,9 @@ struct SshTabState {
     log_path: Option<PathBuf>,
     recording: bool,
     recording_mode: SessionLogMode,
+    last_rendered_gen: u64,
+    last_pane_phys: (u32, u32),
+    last_cursor_overlay: (bool, i32, i32, i32, i32, [u8; 3]),
     selection: Option<((usize, i32), (usize, i32))>,
     selection_anchor: Option<(usize, i32)>,
     last_term_click: Option<((usize, i32), Instant, u8)>,
@@ -730,6 +738,8 @@ struct AppState {
     tick_is_idle: bool,
     quit_confirmed: bool,
     broadcast: BroadcastState,
+    split: SplitState,
+    split_slots_model: Rc<VecModel<SplitPaneSlot>>,
     sftp_editor: SftpEditorState,
     se_tunnels: Vec<PortForwardRule>,
 }
@@ -899,6 +909,13 @@ fn init_app_runtime(
         spawn_rdp_server_name_prefetch(rt.handle(), rdp_prefetch_tx.clone(), startup_dot_hosts);
     }
 
+    let split_slots_model = Rc::new(VecModel::from(
+        (0..MAX_SPLIT_PANES)
+            .map(|i| blank_split_slot(i as i32))
+            .collect::<Vec<_>>(),
+    ));
+    app.set_split_slots(ModelRc::from(split_slots_model.clone()));
+
     let state = Rc::new(RefCell::new(AppState {
         rt: Some(rt),
         store,
@@ -949,6 +966,8 @@ fn init_app_runtime(
         tick_is_idle: false,
         quit_confirmed: false,
         broadcast: BroadcastState::default(),
+        split: SplitState::default(),
+        split_slots_model,
         sftp_editor: SftpEditorState::default(),
         se_tunnels: Vec::new(),
     }));
@@ -1434,6 +1453,30 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             } else if id == "action:toggle_broadcast" {
                 let mut s = st.borrow_mut();
                 toggle_broadcast_bar(&app, &mut s);
+            } else if id == "action:toggle_split" {
+                let mut s = st.borrow_mut();
+                toggle_split_view_internal(&app, &mut s);
+            } else if id == "action:split_zoom" {
+                let mut s = st.borrow_mut();
+                if s.split.active {
+                    if let Some(tid) = s
+                        .active_tab_idx
+                        .and_then(|i| s.tabs.get(i))
+                        .map(|t| t.tab_id.clone())
+                    {
+                        s.split.toggle_zoom(&tid);
+                        s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+                        s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+                        s.force_ssh_redraw = true;
+                        sync_split_ui(&app, &mut s, false);
+                    }
+                }
+            } else if id == "action:broadcast_split_only" {
+                let mut s = st.borrow_mut();
+                select_broadcast_split_targets(&app, &mut s);
+                if !s.broadcast.open {
+                    toggle_broadcast_bar(&app, &mut s);
+                }
             } else if id == "action:new_tab_find" {
                 let mut s = st.borrow_mut();
                 if let Some(idx) = s.active_tab_idx {
@@ -1620,8 +1663,12 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             let id = sid.to_string();
             let is_fav = s.store.settings.favorites.iter().any(|f| f == &id);
+            let can_split = s.store.find_session(&id).is_some_and(|sess| {
+                !sess.conn_type.eq_ignore_ascii_case("rdp")
+                    && !sess.conn_type.eq_ignore_ascii_case("vnc")
+            });
             s.ctx_target = CtxTarget::Session { id, x, y };
-            let items = vec![
+            let mut items = vec![
                 ctx_item(
                     "sess:favorite",
                     if is_fav { "Remove from favorites" } else { "Add to favorites" },
@@ -1630,12 +1677,17 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     false,
                 ),
                 ctx_item("sess:connect", "Connect", "play", false, false),
+            ];
+            if can_split {
+                items.push(ctx_item("sess:open_split", "Open in Split View", "grid", false, false));
+            }
+            items.extend([
                 ctx_item("sess:edit", "Edit", "edit", false, false),
                 ctx_item("sess:duplicate", "Duplicate", "duplicate", false, false),
                 ctx_item("sess:move", "Move to folder", "folder", false, false),
                 ctx_sep(),
                 ctx_item("sess:delete", "Delete", "trash", true, false),
-            ];
+            ]);
             app.set_ctx_items(ModelRc::new(VecModel::from(items)));
             app.set_ctx_x(x);
             app.set_ctx_y(y);
@@ -1702,16 +1754,30 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             }
             let u_idx = idx as usize;
             let count = s.tabs.len();
+            let is_ssh_like = s.tabs[u_idx].is_ssh_like();
+            let in_split = s.split.active && s.split.contains(&s.tabs[u_idx].tab_id);
+            let split_at_cap = !in_split && s.split.pane_tab_ids.len() >= MAX_SPLIT_PANES;
             s.ctx_target = CtxTarget::Tab { idx: u_idx };
-            let items = vec![
+            let mut items = vec![
                 ctx_item("tab:newtab", "Open in new tab", "duplicate", false, false),
                 ctx_item("tab:reconnect", "Reconnect", "refresh", false, false),
+            ];
+            if is_ssh_like {
+                items.push(ctx_item(
+                    "tab:split_toggle",
+                    if in_split { "Remove from Split View" } else { "Add to Split View" },
+                    "grid",
+                    false,
+                    split_at_cap,
+                ));
+            }
+            items.extend([
                 ctx_sep(),
                 ctx_item("tab:close", "Close", "close", true, false),
                 ctx_item("tab:close_left", "Close tabs to the left", "left", false, u_idx == 0),
                 ctx_item("tab:close_right", "Close tabs to the right", "right", false, u_idx + 1 >= count),
                 ctx_item("tab:close_others", "Close other tabs", "close-others", false, count <= 1),
-            ];
+            ]);
             app.set_ctx_items(ModelRc::new(VecModel::from(items)));
             app.set_ctx_x(x);
             app.set_ctx_y(y);
@@ -1795,6 +1861,10 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 CtxTarget::Session { id, x, y } => match action.as_str() {
                     "sess:favorite" => app.invoke_toggle_favorite(id.into()),
                     "sess:connect" => app.invoke_open_session(id.into()),
+                    "sess:open_split" => {
+                        let mut s = st.borrow_mut();
+                        open_session_in_split_internal(&app, &mut s, &id);
+                    }
                     "sess:edit" => app.invoke_open_edit_session_editor(id.into()),
                     "sess:duplicate" => {
                         let mut s = st.borrow_mut();
@@ -1879,6 +1949,12 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 },
                 CtxTarget::Tab { idx } => match action.as_str() {
                     "tab:newtab" => app.invoke_duplicate_tab(idx as i32),
+                    "tab:split_toggle" => {
+                        let mut s = st.borrow_mut();
+                        if let Some(tid) = s.tabs.get(idx).map(|t| t.tab_id.clone()) {
+                            toggle_split_candidate_internal(&app, &mut s, &tid);
+                        }
+                    }
                     "tab:reconnect" => {
                         let mut s = st.borrow_mut();
                         if idx < s.tabs.len() {
@@ -2689,87 +2765,9 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
         let st = Rc::clone(state);
         app.on_ssh_pointer_down(move |nx, ny| {
             let mut s = st.borrow_mut();
-            let shift = s.modifiers.shift_key();
             let (pw, ph) = s.last_ssh_phys;
-            let scale = s.scale_factor;
             let Some(idx) = s.active_tab_idx else { return; };
-            let Some(tab) = s.tabs.get(idx) else { return; };
-            let TabBackend::Ssh(ssh) = &tab.backend else { return; };
-            let snap = ssh.engine.snapshot();
-            let pt = pointer_to_grid_point(
-                &mut s.term_renderer,
-                nx,
-                ny,
-                pw,
-                ph,
-                scale,
-                &snap,
-            );
-            let vp_cell = s.term_renderer.pixel_to_cell(
-                nx * (pw as f32) / scale,
-                ny * (ph as f32) / scale,
-                scale,
-                &snap,
-            );
-            if let Some(TabRuntime {
-                backend: TabBackend::Ssh(ssh_mut),
-                ..
-            }) = s.tabs.get_mut(idx)
-            {
-                if shift {
-                    let anchor = ssh_mut
-                        .selection
-                        .map(|(a, _)| a)
-                        .or(ssh_mut.selection_anchor)
-                        .unwrap_or(pt);
-                    ssh_mut.selection_anchor = Some(anchor);
-                    ssh_mut.selection = Some((anchor, pt));
-                    ssh_mut.dragging = true;
-                    ssh_mut.drag_pointer_norm = Some((nx, ny));
-                    ssh_mut.last_term_click = None;
-                } else {
-                    let click_count = match ssh_mut.last_term_click {
-                        Some((prev, ts, cnt))
-                            if ts.elapsed() <= Duration::from_millis(450)
-                                && prev.1 == pt.1
-                                && prev.0.abs_diff(pt.0) <= 1 =>
-                        {
-                            if cnt >= 3 { 1 } else { cnt + 1 }
-                        }
-                        _ => 1,
-                    };
-                    ssh_mut.last_term_click = Some((pt, Instant::now(), click_count));
-                    if click_count == 2 {
-                        let bounds = terminal_word_bounds(&snap, vp_cell.0, vp_cell.1).map(|(a, b)| {
-                            (
-                                (a.0, viewport_to_grid_line(a.1, snap.display_offset)),
-                                (b.0, viewport_to_grid_line(b.1, snap.display_offset)),
-                            )
-                        });
-                        ssh_mut.selection = bounds;
-                        ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
-                        ssh_mut.dragging = false;
-                        ssh_mut.drag_pointer_norm = None;
-                    } else if click_count == 3 {
-                        let bounds = terminal_line_bounds(&snap, vp_cell.1).map(|(a, b)| {
-                            (
-                                (a.0, viewport_to_grid_line(a.1, snap.display_offset)),
-                                (b.0, viewport_to_grid_line(b.1, snap.display_offset)),
-                            )
-                        });
-                        ssh_mut.selection = bounds;
-                        ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
-                        ssh_mut.dragging = false;
-                        ssh_mut.drag_pointer_norm = None;
-                    } else {
-                        ssh_mut.selection_anchor = Some(pt);
-                        ssh_mut.selection = Some((pt, pt));
-                        ssh_mut.dragging = true;
-                        ssh_mut.drag_pointer_norm = Some((nx, ny));
-                    }
-                }
-            }
-            s.force_ssh_redraw = true;
+            handle_tab_pointer_down(&mut s, idx, nx, ny, pw, ph);
         });
     }
 
@@ -2778,34 +2776,8 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
         app.on_ssh_pointer_move(move |nx, ny| {
             let mut s = st.borrow_mut();
             let (pw, ph) = s.last_ssh_phys;
-            let scale = s.scale_factor;
             let Some(idx) = s.active_tab_idx else { return; };
-            let Some(tab) = s.tabs.get(idx) else { return; };
-            let TabBackend::Ssh(ssh) = &tab.backend else { return; };
-            if !ssh.dragging {
-                return;
-            }
-            let snap = ssh.engine.snapshot();
-            let pt = pointer_to_grid_point(
-                &mut s.term_renderer,
-                nx,
-                ny,
-                pw,
-                ph,
-                scale,
-                &snap,
-            );
-            if let Some(TabRuntime {
-                backend: TabBackend::Ssh(ssh_mut),
-                ..
-            }) = s.tabs.get_mut(idx)
-            {
-                ssh_mut.drag_pointer_norm = Some((nx, ny));
-                if let Some((start, _)) = ssh_mut.selection {
-                    ssh_mut.selection = Some((start, pt));
-                }
-            }
-            s.force_ssh_redraw = true;
+            handle_tab_pointer_move(&mut s, idx, nx, ny, pw, ph);
         });
     }
 
@@ -2815,64 +2787,8 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
         app.on_ssh_pointer_up(move |nx, ny| {
             let mut s = st.borrow_mut();
             let (pw, ph) = s.last_ssh_phys;
-            let scale = s.scale_factor;
             let Some(idx) = s.active_tab_idx else { return; };
-            let Some(tab) = s.tabs.get(idx) else { return; };
-            let TabBackend::Ssh(ssh) = &tab.backend else { return; };
-            let snap = ssh.engine.snapshot();
-            let pt = pointer_to_grid_point(
-                &mut s.term_renderer,
-                nx,
-                ny,
-                pw,
-                ph,
-                scale,
-                &snap,
-            );
-            let sel_final = if let Some(TabRuntime {
-                backend: TabBackend::Ssh(ssh_mut),
-                ..
-            }) = s.tabs.get_mut(idx)
-            {
-                let was_dragging = ssh_mut.dragging;
-                ssh_mut.dragging = false;
-                ssh_mut.drag_pointer_norm = None;
-                if was_dragging {
-                    if let Some((start, _)) = ssh_mut.selection {
-                        if start == pt {
-                            ssh_mut.selection = None;
-                        } else {
-                            ssh_mut.selection = Some((start, pt));
-                        }
-                    }
-                }
-                ssh_mut.selection
-            } else {
-                None
-            };
-            s.force_ssh_redraw = true;
-            if let Some((a, b)) = sel_final {
-                let text = if let Some(TabRuntime {
-                    backend: TabBackend::Ssh(ssh),
-                    ..
-                }) = s.tabs.get(idx)
-                {
-                    ssh.engine.extract_selection_range(a, b)
-                } else {
-                    String::new()
-                };
-                if text.is_empty() {
-                    if let Some(TabRuntime {
-                        backend: TabBackend::Ssh(ssh_mut),
-                        ..
-                    }) = s.tabs.get_mut(idx)
-                    {
-                        ssh_mut.selection = None;
-                    }
-                } else if let Some(app) = app_weak.upgrade() {
-                    copy_terminal_text_with_toast(&app, &mut s, &text);
-                }
-            }
+            handle_tab_pointer_up(app_weak.upgrade().as_ref(), &mut s, idx, nx, ny, pw, ph);
         });
     }
 
@@ -2881,22 +2797,185 @@ fn wire_stage_pointer_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) 
         let st = Rc::clone(state);
         app.on_ssh_scroll(move |delta_y| {
             let mut s = st.borrow_mut();
-            if s.modifiers.control_key() {
-                let step = if delta_y > 0.0 { 1.0 } else { -1.0 };
-                let next_pt = s.term_renderer.font_size_pt + step;
-                if let Some(app) = app_weak.upgrade() {
-                    apply_terminal_font_zoom(&app, &mut s, next_pt);
-                } else {
-                    s.term_renderer.set_font_size_pt(next_pt);
+            let Some(idx) = s.active_tab_idx else { return; };
+            handle_tab_scroll(app_weak.upgrade().as_ref(), &mut s, idx, delta_y);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_split_view(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            toggle_split_view_internal(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_split_preset(move |preset| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.split.preset = SplitLayoutPreset::from_str(preset.as_str());
+            s.split.zoomed_tab_id = None;
+            if s.split.active {
+                s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+                s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+                s.force_ssh_redraw = true;
+            }
+            sync_split_ui(&app, &mut s, false);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_split_candidate(move |tid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            toggle_split_candidate_internal(&app, &mut s, tid.as_str());
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_select_all(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            activate_auto_split(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_exit(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            begin_exit_split_view(&app, &mut s);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_focus_pane(move |slot_idx| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            if let Some(tab_idx) = split_slot_tab_index(&s, slot_idx) {
+                if s.active_tab_idx != Some(tab_idx) {
+                    select_tab_internal(&app, &mut s, tab_idx);
                 }
+            }
+        });
+    }
+
+    {
+        let st = Rc::clone(state);
+        let app_weak = app.as_weak();
+        app.on_split_pane_pointer_down(move |slot_idx, nx, ny| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let Some(tab_idx) = split_slot_tab_index(&s, slot_idx) else { return; };
+            let (pw, ph) = split_pane_phys_for_slot(&app, &s, slot_idx as usize);
+            handle_tab_pointer_down(&mut s, tab_idx, nx, ny, pw, ph);
+        });
+    }
+
+    {
+        let st = Rc::clone(state);
+        let app_weak = app.as_weak();
+        app.on_split_pane_pointer_move(move |slot_idx, nx, ny| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let Some(tab_idx) = split_slot_tab_index(&s, slot_idx) else { return; };
+            let (pw, ph) = split_pane_phys_for_slot(&app, &s, slot_idx as usize);
+            handle_tab_pointer_move(&mut s, tab_idx, nx, ny, pw, ph);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_pane_pointer_up(move |slot_idx, nx, ny| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let Some(tab_idx) = split_slot_tab_index(&s, slot_idx) else { return; };
+            let (pw, ph) = split_pane_phys_for_slot(&app, &s, slot_idx as usize);
+            handle_tab_pointer_up(Some(&app), &mut s, tab_idx, nx, ny, pw, ph);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_pane_ctx(move |slot_idx, x, y| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            let Some(tab_idx) = split_slot_tab_index(&s, slot_idx) else { return; };
+            if s.active_tab_idx != Some(tab_idx) {
+                select_tab_internal(&app, &mut s, tab_idx);
+            }
+            let Some(TabRuntime {
+                backend: TabBackend::Ssh(ssh),
+                ..
+            }) = s.tabs.get(tab_idx)
+            else {
                 return;
-            }
-            let lines = if delta_y > 0.0 { 4 } else { -4 };
-            if let Some(tab) = s.active_tab_idx.and_then(|i| s.tabs.get(i)) {
-                if let TabBackend::Ssh(ssh) = &tab.backend {
-                    ssh.engine.scroll_lines(lines);
-                }
-            }
+            };
+            let (has_selection, is_recording) = (
+                ssh.selection.is_some_and(|(a, b)| {
+                    a != b && !ssh.engine.extract_selection_range(a, b).trim().is_empty()
+                }),
+                ssh.recording,
+            );
+            s.ctx_target = CtxTarget::Terminal { tab_idx };
+            let items = build_terminal_ctx_items(
+                has_selection,
+                cfg!(target_os = "macos"),
+                is_recording,
+            );
+            app.set_ctx_items(ModelRc::new(VecModel::from(items)));
+            app.set_ctx_x(x);
+            app.set_ctx_y(y);
+            app.set_ctx_open(true);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_pane_scroll(move |slot_idx, delta_y| {
+            let mut s = st.borrow_mut();
+            let Some(tab_idx) = split_slot_tab_index(&s, slot_idx) else { return; };
+            handle_tab_scroll(app_weak.upgrade().as_ref(), &mut s, tab_idx, delta_y);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_toggle_zoom(move |tid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.split.toggle_zoom(tid.as_str());
+            s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+            s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+            s.force_ssh_redraw = true;
+            sync_split_ui(&app, &mut s, false);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_split_remove_pane(move |tid| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            remove_split_pane_internal(&app, &mut s, tid.as_str());
         });
     }
 
@@ -5815,6 +5894,16 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         }
     }
 
+    // Transisi animasi 2-tahap Split View (glide masuk/keluar)
+    if s.split.pending_layout_commit.is_some_and(|dl| now >= dl) {
+        s.split.pending_layout_commit = None;
+        s.force_ssh_redraw = true;
+        sync_split_ui(app, s, false);
+    }
+    if s.split.exiting_until.is_some_and(|dl| now >= dl) {
+        complete_exit_split_view(app, s);
+    }
+
     // Debounce resize PTY/RDP agar sidebar/focus slide tidak memicu badai resize.
     if let Some(deadline) = s.pending_resize_deadline {
         let suppressed = s.suppress_resize_until.is_some_and(|u| now < u);
@@ -5858,6 +5947,16 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         s.last_rendered_scale = scale;
         s.last_ssh_phys = (live_w, live_h);
         s.pending_resize_deadline = Some(now + Duration::from_millis(40));
+    }
+
+    if s.split.active && s.tabs[active_idx].is_ssh_like() && !app.get_sftp_open() {
+        if s.last_cursor_overlay.0 {
+            app.set_ssh_cursor_visible(false);
+            s.last_cursor_overlay.0 = false;
+        }
+        render_split_panes_tick(app, s, now, scale, scale_changed, cursor_blink_on);
+        render_sftp_editor_if_needed(app, s, now);
+        return;
     }
 
     match &mut s.tabs[active_idx].backend {
@@ -6333,6 +6432,9 @@ fn open_session_in_new_tab(
                 recording: log_file.is_some(),
                 recording_mode: log_mode,
                 log_path: log_file,
+                last_rendered_gen: u64::MAX,
+                last_pane_phys: (0, 0),
+                last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -6387,6 +6489,9 @@ fn open_session_in_new_tab(
                 recording: log_file.is_some(),
                 recording_mode: log_mode,
                 log_path: log_file,
+                last_rendered_gen: u64::MAX,
+                last_pane_phys: (0, 0),
+                last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -6519,6 +6624,9 @@ fn open_session_in_new_tab(
                 recording: log_file.is_some(),
                 recording_mode: log_mode,
                 log_path: log_file,
+                last_rendered_gen: u64::MAX,
+                last_pane_phys: (0, 0),
+                last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -7038,6 +7146,7 @@ fn select_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
     sync_workspace_tabs(&mut s.store, &s.tabs, idx);
     refresh_tabs_model(app, s);
     sync_active_tab_props(app, s);
+    sync_split_ui(app, s, false);
     app.invoke_ensure_tab_visible(idx as i32);
     s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
     app.invoke_focus_active_stage();
@@ -7058,6 +7167,13 @@ fn close_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
     s.tabs[idx].close_non_blocking();
     s.tabs.remove(idx);
     s.broadcast.selected_tab_ids.remove(&closed_id);
+    if s.split.remove_tab(&closed_id) && s.split.active {
+        s.split.active = false;
+        s.split.exiting_until = None;
+        s.split.pane_tab_ids.clear();
+        s.split.zoomed_tab_id = None;
+        s.force_ssh_redraw = true;
+    }
 
     // Bersihkan prompt tertunda milik tab yang ditutup agar responder tidak diblokir.
     s.hostkey_queue.retain(|p| p.tab_id != closed_id);
@@ -7078,6 +7194,7 @@ fn close_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
         sync_workspace_tabs(&mut s.store, &s.tabs, 0);
         refresh_tabs_model(app, s);
         sync_active_tab_props(app, s);
+        sync_split_ui(app, s, false);
         app.invoke_ensure_tab_visible(0);
         refresh_sidebar_model(app, s);
     } else {
@@ -7156,6 +7273,45 @@ fn apply_stage_resize(app: &AppWindow, s: &mut AppState) {
         s.last_rdp_phys = (rw, rh);
     }
 
+    if s.split.active
+        && s.split.exiting_until.is_none()
+        && !app.get_sftp_open()
+        && !app.get_active_tab_is_rdp()
+        && !app.get_active_tab_is_vnc()
+    {
+        let mut eff_h = stage_h;
+        if app.get_broadcast_open() {
+            eff_h = (eff_h - 44.0).max(80.0);
+        }
+        let rects = compute_split_rects(s.split.pane_tab_ids.len(), s.split.preset);
+        let pane_ids = s.split.pane_tab_ids.clone();
+        let zoomed_id = s.split.zoomed_tab_id.clone();
+        for (slot_idx, tid) in pane_ids.iter().enumerate() {
+            let rect = if zoomed_id.as_deref() == Some(tid.as_str()) {
+                SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+            } else if zoomed_id.is_some() {
+                continue;
+            } else if let Some(r) = rects.get(slot_idx).copied() {
+                r
+            } else {
+                continue;
+            };
+            let (pw, ph) = pane_canvas_physical_size(stage_w, eff_h, rect, scale);
+            let (p_cols, p_rows) = s.term_renderer.grid_dimensions_for_pixels(pw, ph, scale);
+            if let Some(tab) = s.tabs.iter_mut().find(|t| t.tab_id == *tid) {
+                if let TabBackend::Ssh(ssh) = &mut tab.backend {
+                    ssh.engine.resize(p_cols, p_rows);
+                    if let Some(h) = &ssh.handle {
+                        h.resize(p_cols as u32, p_rows as u32);
+                    }
+                    ssh.last_pane_phys = (pw, ph);
+                    ssh.last_rendered_gen = u64::MAX;
+                }
+            }
+        }
+        s.force_ssh_redraw = true;
+    }
+
     let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(sw, sh, scale);
     let grid_changed = (cols, rows) != s.last_ssh_grid;
     if grid_changed {
@@ -7164,6 +7320,14 @@ fn apply_stage_resize(app: &AppWindow, s: &mut AppState) {
     }
     let ssh_changed = ssh_phys_changed || grid_changed;
     for tab in &mut s.tabs {
+        if s.split.active
+            && s.split.contains(&tab.tab_id)
+            && !app.get_sftp_open()
+            && !app.get_active_tab_is_rdp()
+            && !app.get_active_tab_is_vnc()
+        {
+            continue;
+        }
         let auto_scale = tab.session.rdp_scale.trim().eq_ignore_ascii_case("auto")
             || tab.session.rdp_scale.trim().is_empty();
         match &mut tab.backend {
@@ -7942,6 +8106,9 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
         ("action:toggle_broadcast", "Toggle Broadcast Command", if is_macos { "Cmd+Shift+B" } else { "Ctrl+Shift+B" }, "action"),
+        ("action:toggle_split", "Toggle Multi-Pane Split View", "Split or merge terminal tabs (2-6 panes)", "action"),
+        ("action:split_zoom", "Split View: Zoom / Restore active pane", "Toggle fullscreen on focused split pane", "action"),
+        ("action:broadcast_split_only", "Broadcast: Target split panes only", "Restrict Broadcast to visible split panes", "action"),
         ("action:open_logs", "Open session logs folder", "Session logs", "action"),
         ("action:record_network", "Record Clean / Network log", "No timestamps, clean Cisco/network config output", "action"),
         ("action:record_audit", "Record Audit log (with timestamps)", "Timestamped terminal transcript", "action"),
@@ -9254,6 +9421,7 @@ fn refresh_tabs_model(app: &AppWindow, s: &AppState) {
     app.set_tabs(ModelRc::new(VecModel::from(rows)));
     app.set_active_tab_idx(s.active_tab_idx.map(|i| i as i32).unwrap_or(-1));
     sync_broadcast_props(app, s);
+    sync_split_slots_only(app, s);
 }
 
 fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
@@ -11721,6 +11889,9 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 "none" => {
                     s.broadcast.selected_tab_ids.clear();
                 }
+                "split" => {
+                    select_broadcast_split_targets(&app, &mut s);
+                }
                 _ => {}
             }
             refresh_tabs_model(&app, &s);
@@ -12165,12 +12336,35 @@ fn toggle_broadcast_bar(app: &AppWindow, s: &mut AppState) {
             t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
         });
         if !has_valid {
-            s.broadcast.selected_tab_ids = s
-                .tabs
-                .iter()
-                .filter(|t| t.is_ssh_like() && t.status_kind == 2)
-                .map(|t| t.tab_id.clone())
-                .collect();
+            if s.split.active {
+                let split_connected: HashSet<String> = s
+                    .tabs
+                    .iter()
+                    .filter(|t| {
+                        t.is_ssh_like()
+                            && t.status_kind == 2
+                            && s.split.contains(&t.tab_id)
+                    })
+                    .map(|t| t.tab_id.clone())
+                    .collect();
+                if !split_connected.is_empty() {
+                    s.broadcast.selected_tab_ids = split_connected;
+                } else {
+                    s.broadcast.selected_tab_ids = s
+                        .tabs
+                        .iter()
+                        .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                        .map(|t| t.tab_id.clone())
+                        .collect();
+                }
+            } else {
+                s.broadcast.selected_tab_ids = s
+                    .tabs
+                    .iter()
+                    .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                    .map(|t| t.tab_id.clone())
+                    .collect();
+            }
         }
     } else {
         app.set_broadcast_targets_open(false);
@@ -12305,6 +12499,797 @@ fn send_live_or_active_bytes(s: &mut AppState, active_idx: usize, bytes: Vec<u8>
         }
     }
     send_bytes_to_tab(s, active_idx, bytes);
+}
+
+fn blank_split_slot(slot_idx: i32) -> SplitPaneSlot {
+    SplitPaneSlot {
+        slot_idx,
+        tab_id: "".into(),
+        title: "".into(),
+        host: "".into(),
+        status_kind: 0,
+        visible_pane: false,
+        focused: false,
+        broadcast_target: false,
+        zoomed: false,
+        fx: 0.0,
+        fy: 0.0,
+        fw: 0.5,
+        fh: 0.5,
+        pane_opacity: 0.0,
+        cursor_visible: false,
+        cursor_x: 0.0,
+        cursor_y: 0.0,
+        cursor_w: 8.0,
+        cursor_h: 16.0,
+        cursor_color: slint::Color::from_rgb_u8(107, 143, 255),
+    }
+}
+
+fn set_split_image(app: &AppWindow, slot: usize, img: Image) {
+    match slot {
+        0 => app.set_split_img_0(img),
+        1 => app.set_split_img_1(img),
+        2 => app.set_split_img_2(img),
+        3 => app.set_split_img_3(img),
+        4 => app.set_split_img_4(img),
+        5 => app.set_split_img_5(img),
+        _ => {}
+    }
+}
+
+fn split_slot_tab_index(s: &AppState, slot_idx: i32) -> Option<usize> {
+    let tid = s.split.pane_tab_ids.get(usize::try_from(slot_idx).ok()?)?;
+    s.tabs.iter().position(|t| t.tab_id == *tid)
+}
+
+fn tab_display_host(tab: &TabRuntime) -> String {
+    if tab.session.conn_type.eq_ignore_ascii_case("serial") {
+        tab.session.serial_port.clone()
+    } else if tab.session.port != 22 && tab.session.port != 23 {
+        format!("{}:{}", tab.session.host, tab.session.port)
+    } else {
+        tab.session.host.clone()
+    }
+}
+
+fn split_stage_logical_size(app: &AppWindow) -> (f32, f32) {
+    let w = app.get_stage_w().max(320.0);
+    let mut h = app.get_stage_h().max(240.0);
+    if app.get_broadcast_open()
+        && !app.get_sftp_open()
+        && !app.get_active_tab_is_rdp()
+        && !app.get_active_tab_is_vnc()
+    {
+        h = (h - 44.0).max(120.0);
+    }
+    (w, h)
+}
+
+fn split_pane_phys_for_slot(app: &AppWindow, s: &AppState, slot_idx: usize) -> (u32, u32) {
+    let (stage_w, stage_h) = split_stage_logical_size(app);
+    let count = s.split.pane_tab_ids.len();
+    let rects = compute_split_rects(count, s.split.preset);
+    let tid = s.split.pane_tab_ids.get(slot_idx).map(String::as_str);
+    let rect = if tid.is_some() && s.split.zoomed_tab_id.as_deref() == tid {
+        SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    } else {
+        rects.get(slot_idx).copied().unwrap_or(SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
+    };
+    pane_canvas_physical_size(stage_w, stage_h, rect, app.window().scale_factor().max(0.5))
+}
+
+fn sync_split_slots_only(app: &AppWindow, s: &AppState) {
+    sync_split_slots_internal(app, s, false);
+}
+
+fn sync_split_slots_internal(app: &AppWindow, s: &AppState, enter_from_single: bool) {
+    let candidates: Vec<SplitCandidateRow> = s
+        .tabs
+        .iter()
+        .filter(|t| t.is_ssh_like())
+        .map(|t| SplitCandidateRow {
+            tab_id: t.tab_id.as_str().into(),
+            title: t.session.name.as_str().into(),
+            host: tab_display_host(t).into(),
+            status_kind: t.status_kind,
+            in_split: s.split.contains(&t.tab_id),
+        })
+        .collect();
+    app.set_split_candidates(ModelRc::new(VecModel::from(candidates)));
+
+    let is_active_ui = s.split.active || s.split.exiting_until.is_some();
+    app.set_split_active(is_active_ui);
+    app.set_split_preset(s.split.preset.as_str().into());
+    app.set_split_pane_count(s.split.pane_tab_ids.len() as i32);
+    app.set_split_has_zoom(s.split.zoomed_tab_id.is_some());
+
+    let active_tid = s
+        .active_tab_idx
+        .and_then(|i| s.tabs.get(i))
+        .map(|t| t.tab_id.as_str());
+    let exiting = s.split.exiting_until.is_some();
+    let count = s.split.pane_tab_ids.len().min(MAX_SPLIT_PANES);
+    let rects = compute_split_rects(count, s.split.preset);
+    let focused_exit_idx = active_tid
+        .and_then(|tid| s.split.pane_tab_ids.iter().position(|id| id == tid))
+        .unwrap_or(0);
+
+    for slot_idx in 0..MAX_SPLIT_PANES {
+        let mut row = s
+            .split_slots_model
+            .row_data(slot_idx)
+            .unwrap_or_else(|| blank_split_slot(slot_idx as i32));
+        if !is_active_ui || slot_idx >= count {
+            if row.visible_pane || row.pane_opacity != 0.0 || !row.tab_id.is_empty() {
+                s.split_slots_model
+                    .set_row_data(slot_idx, blank_split_slot(slot_idx as i32));
+            }
+            continue;
+        }
+        let tid = &s.split.pane_tab_ids[slot_idx];
+        let Some(tab) = s.tabs.iter().find(|t| t.tab_id == *tid) else {
+            s.split_slots_model
+                .set_row_data(slot_idx, blank_split_slot(slot_idx as i32));
+            continue;
+        };
+        let target = rects.get(slot_idx).copied().unwrap_or(SplitRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        });
+        let (fx, fy, fw, fh, pane_opacity, visible_pane, zoomed) = if exiting {
+            if slot_idx == focused_exit_idx {
+                (0.0, 0.0, 1.0, 1.0, 1.0, true, false)
+            } else {
+                let inset = 0.05;
+                (
+                    target.x + target.w * inset,
+                    target.y + target.h * inset,
+                    target.w * (1.0 - inset * 2.0),
+                    target.h * (1.0 - inset * 2.0),
+                    0.0,
+                    false,
+                    false,
+                )
+            }
+        } else if enter_from_single {
+            if slot_idx == 0 {
+                (0.0, 0.0, 1.0, 1.0, 1.0, true, false)
+            } else {
+                let inset = 0.06;
+                (
+                    target.x + target.w * inset,
+                    target.y + target.h * inset,
+                    target.w * (1.0 - inset * 2.0),
+                    target.h * (1.0 - inset * 2.0),
+                    0.0,
+                    true,
+                    false,
+                )
+            }
+        } else if let Some(zoom_id) = s.split.zoomed_tab_id.as_deref() {
+            if zoom_id == tid {
+                (0.0, 0.0, 1.0, 1.0, 1.0, true, true)
+            } else {
+                (target.x, target.y, target.w, target.h, 0.0, false, false)
+            }
+        } else {
+            (target.x, target.y, target.w, target.h, 1.0, true, false)
+        };
+
+        row.slot_idx = slot_idx as i32;
+        row.tab_id = tid.as_str().into();
+        row.title = tab.session.name.as_str().into();
+        row.host = tab_display_host(tab).into();
+        row.status_kind = tab.status_kind;
+        row.visible_pane = visible_pane;
+        row.focused = active_tid == Some(tid.as_str());
+        row.broadcast_target = tab.status_kind == 2 && s.broadcast.selected_tab_ids.contains(tid);
+        row.zoomed = zoomed;
+        row.fx = fx;
+        row.fy = fy;
+        row.fw = fw;
+        row.fh = fh;
+        row.pane_opacity = pane_opacity;
+        if let TabBackend::Ssh(ssh) = &tab.backend {
+            let (cv, cx, cy, cw, ch, rgb) = ssh.last_cursor_overlay;
+            row.cursor_visible = cv && !exiting;
+            if cv {
+                row.cursor_x = (cx as f32) / 10.0;
+                row.cursor_y = (cy as f32) / 10.0;
+                row.cursor_w = (cw as f32) / 10.0;
+                row.cursor_h = (ch as f32) / 10.0;
+                row.cursor_color = slint::Color::from_rgb_u8(rgb[0], rgb[1], rgb[2]);
+            }
+        }
+        s.split_slots_model.set_row_data(slot_idx, row);
+    }
+}
+
+fn sync_split_ui(app: &AppWindow, s: &mut AppState, instant_enter_from_single: bool) {
+    let valid_ids: HashSet<String> = s
+        .tabs
+        .iter()
+        .filter(|t| t.is_ssh_like())
+        .map(|t| t.tab_id.clone())
+        .collect();
+    s.split.pane_tab_ids.retain(|id| valid_ids.contains(id));
+    if s.split.zoomed_tab_id.as_deref().is_some_and(|z| !s.split.contains(z)) {
+        s.split.zoomed_tab_id = None;
+    }
+    if s.split.active && s.split.exiting_until.is_none() && s.split.pane_tab_ids.len() < 2 {
+        s.split.active = false;
+        s.split.pane_tab_ids.clear();
+        s.split.zoomed_tab_id = None;
+        s.force_ssh_redraw = true;
+    }
+    sync_split_slots_internal(app, s, instant_enter_from_single);
+}
+
+fn enter_split_view(app: &AppWindow, s: &mut AppState, mut pane_ids: Vec<String>) {
+    pane_ids.truncate(MAX_SPLIT_PANES);
+    if pane_ids.len() < 2 {
+        push_toast(app, s, "info", "Open at least 2 SSH/Telnet/Serial tabs to split.");
+        return;
+    }
+    if let Some(active_tid) = s
+        .active_tab_idx
+        .and_then(|i| s.tabs.get(i))
+        .filter(|t| t.is_ssh_like())
+        .map(|t| t.tab_id.clone())
+    {
+        if let Some(pos) = pane_ids.iter().position(|id| id == &active_tid) {
+            if pos != 0 {
+                pane_ids.swap(0, pos);
+            }
+        }
+    }
+    if !app.get_sftp_open() && !app.get_active_tab_is_rdp() && !app.get_active_tab_is_vnc() {
+        set_split_image(app, 0, app.get_ssh_image());
+    }
+    s.split.active = true;
+    s.split.exiting_until = None;
+    s.split.zoomed_tab_id = None;
+    s.split.pane_tab_ids = pane_ids;
+    for tab in &mut s.tabs {
+        if s.split.contains(&tab.tab_id) {
+            if let TabBackend::Ssh(ssh) = &mut tab.backend {
+                ssh.last_rendered_gen = u64::MAX;
+                ssh.last_pane_phys = (0, 0);
+            }
+        }
+    }
+    if app.get_reduced_motion_enabled() {
+        s.split.pending_layout_commit = None;
+        s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(30));
+        sync_split_ui(app, s, false);
+    } else {
+        s.split.pending_layout_commit = Some(Instant::now() + Duration::from_millis(16));
+        s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+        s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+        sync_split_ui(app, s, true);
+    }
+    s.force_ssh_redraw = true;
+    app.set_status_text(
+        format!("Split View enabled ({} panes).", s.split.pane_tab_ids.len()).into(),
+    );
+}
+
+fn begin_exit_split_view(app: &AppWindow, s: &mut AppState) {
+    if !s.split.active || s.split.exiting_until.is_some() {
+        return;
+    }
+    app.set_split_popover_open(false);
+    s.split.zoomed_tab_id = None;
+    s.split.pending_layout_commit = None;
+    if app.get_reduced_motion_enabled() {
+        complete_exit_split_view(app, s);
+        return;
+    }
+    let now = Instant::now();
+    s.split.exiting_until = Some(now + Duration::from_millis(225));
+    s.suppress_resize_until = Some(now + Duration::from_millis(245));
+    s.pending_resize_deadline = Some(now + Duration::from_millis(250));
+    sync_split_ui(app, s, false);
+}
+
+fn complete_exit_split_view(app: &AppWindow, s: &mut AppState) {
+    s.split.active = false;
+    s.split.exiting_until = None;
+    s.split.pending_layout_commit = None;
+    s.split.zoomed_tab_id = None;
+    s.split.pane_tab_ids.clear();
+    s.force_ssh_redraw = true;
+    s.last_rendered_tab_id.clear();
+    s.last_rendered_ssh_gen = u64::MAX;
+    sync_split_ui(app, s, false);
+    apply_stage_resize(app, s);
+    app.set_status_text("Split View closed.".into());
+    app.invoke_focus_active_stage();
+}
+
+fn activate_auto_split(app: &AppWindow, s: &mut AppState) {
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(active_tid) = s
+        .active_tab_idx
+        .and_then(|i| s.tabs.get(i))
+        .filter(|t| t.is_ssh_like())
+        .map(|t| t.tab_id.clone())
+    {
+        ids.push(active_tid);
+    }
+    for t in &s.tabs {
+        if t.is_ssh_like() && !ids.contains(&t.tab_id) {
+            ids.push(t.tab_id.clone());
+            if ids.len() >= MAX_SPLIT_PANES {
+                break;
+            }
+        }
+    }
+    if ids.len() < 2 {
+        app.set_split_popover_open(true);
+        push_toast(app, s, "info", "Open at least 2 SSH/Telnet/Serial tabs to split.");
+        return;
+    }
+    enter_split_view(app, s, ids);
+}
+
+fn toggle_split_view_internal(app: &AppWindow, s: &mut AppState) {
+    if s.split.active {
+        begin_exit_split_view(app, s);
+    } else {
+        activate_auto_split(app, s);
+    }
+}
+
+fn toggle_split_candidate_internal(app: &AppWindow, s: &mut AppState, tab_id: &str) {
+    let is_ssh = s
+        .tabs
+        .iter()
+        .any(|t| t.tab_id == tab_id && t.is_ssh_like());
+    if !is_ssh {
+        return;
+    }
+    if s.split.active {
+        if s.split.contains(tab_id) {
+            remove_split_pane_internal(app, s, tab_id);
+        } else if s.split.add_tab(tab_id.to_string()) {
+            s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+            s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+            s.force_ssh_redraw = true;
+            sync_split_ui(app, s, false);
+        } else {
+            push_toast(app, s, "warn", "Split View supports up to 6 panes.");
+        }
+    } else {
+        let mut ids = Vec::new();
+        if let Some(active_tid) = s
+            .active_tab_idx
+            .and_then(|i| s.tabs.get(i))
+            .filter(|t| t.is_ssh_like())
+            .map(|t| t.tab_id.clone())
+        {
+            ids.push(active_tid);
+        }
+        if !ids.iter().any(|id| id == tab_id) {
+            ids.push(tab_id.to_string());
+        }
+        enter_split_view(app, s, ids);
+    }
+}
+
+fn remove_split_pane_internal(app: &AppWindow, s: &mut AppState, tab_id: &str) {
+    if !s.split.active {
+        return;
+    }
+    let need_exit = s.split.remove_tab(tab_id);
+    if need_exit {
+        if let Some(rem_tid) = s.split.pane_tab_ids.first().cloned() {
+            if let Some(rem_idx) = s.tabs.iter().position(|t| t.tab_id == rem_tid) {
+                select_tab_internal(app, s, rem_idx);
+            }
+        }
+        begin_exit_split_view(app, s);
+    } else {
+        if s.active_tab_idx.and_then(|i| s.tabs.get(i)).is_some_and(|t| t.tab_id == tab_id) {
+            if let Some(first_tid) = s.split.pane_tab_ids.first().cloned() {
+                if let Some(first_idx) = s.tabs.iter().position(|t| t.tab_id == first_tid) {
+                    select_tab_internal(app, s, first_idx);
+                }
+            }
+        }
+        s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+        s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+        s.force_ssh_redraw = true;
+        sync_split_ui(app, s, false);
+    }
+}
+
+fn open_session_in_split_internal(app: &AppWindow, s: &mut AppState, session_id: &str) {
+    let Some(sess) = s.store.find_session(session_id).cloned() else {
+        app.set_status_text("Session profile not found.".into());
+        return;
+    };
+    if sess.conn_type.eq_ignore_ascii_case("rdp") || sess.conn_type.eq_ignore_ascii_case("vnc") {
+        open_session_in_new_tab(app, s, sess, None);
+        return;
+    }
+    let prev_active_tid = s
+        .active_tab_idx
+        .and_then(|i| s.tabs.get(i))
+        .filter(|t| t.is_ssh_like())
+        .map(|t| t.tab_id.clone());
+    let before_len = s.tabs.len();
+    open_session_in_new_tab(app, s, sess, None);
+    if s.tabs.len() <= before_len {
+        return;
+    }
+    let new_tid = s.tabs[s.tabs.len() - 1].tab_id.clone();
+    if s.split.active {
+        if s.split.add_tab(new_tid) {
+            s.suppress_resize_until = Some(Instant::now() + Duration::from_millis(245));
+            s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(250));
+            s.force_ssh_redraw = true;
+            sync_split_ui(app, s, false);
+        } else {
+            push_toast(app, s, "warn", "Split View already at max 6 panes; opened as tab.");
+        }
+    } else if let Some(prev) = prev_active_tid {
+        if prev != new_tid {
+            enter_split_view(app, s, vec![prev, new_tid]);
+        }
+    }
+}
+
+fn select_broadcast_split_targets(app: &AppWindow, s: &mut AppState) {
+    if !s.split.active {
+        return;
+    }
+    s.broadcast.selected_tab_ids = s
+        .tabs
+        .iter()
+        .filter(|t| t.is_ssh_like() && t.status_kind == 2 && s.split.contains(&t.tab_id))
+        .map(|t| t.tab_id.clone())
+        .collect();
+    refresh_tabs_model(app, s);
+    let n = s.broadcast.selected_tab_ids.len();
+    push_toast(
+        app,
+        s,
+        "info",
+        format!("Broadcast locked to {n} connected Split pane(s)."),
+    );
+}
+
+fn render_split_panes_tick(
+    app: &AppWindow,
+    s: &mut AppState,
+    now: Instant,
+    scale: f32,
+    scale_changed: bool,
+    cursor_blink_on: bool,
+) {
+    let (stage_w, stage_h) = split_stage_logical_size(app);
+    let pane_ids = s.split.pane_tab_ids.clone();
+    let count = pane_ids.len().min(MAX_SPLIT_PANES);
+    let rects = compute_split_rects(count, s.split.preset);
+    let zoomed_id = s.split.zoomed_tab_id.clone();
+    let exiting = s.split.exiting_until.is_some();
+    let active_tab_idx = s.active_tab_idx;
+    let find_open = app.get_find_open();
+    let find_query = s.find_query.clone();
+    let cursor_rgb = s.term_renderer.theme.cursor_accent_rgb();
+    let slots_model = Rc::clone(&s.split_slots_model);
+    let force_redraw = s.force_ssh_redraw;
+    s.force_ssh_redraw = false;
+
+    for (slot_idx, pane_tid) in pane_ids.iter().enumerate() {
+        if slot_idx >= MAX_SPLIT_PANES {
+            break;
+        }
+        if zoomed_id.as_deref().is_some_and(|z| z != pane_tid) {
+            continue;
+        }
+        let Some(tab_idx) = s.tabs.iter().position(|t| t.tab_id == *pane_tid) else {
+            continue;
+        };
+        let is_focused = active_tab_idx == Some(tab_idx);
+        let rect = if zoomed_id.as_deref() == Some(pane_tid.as_str()) {
+            SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+        } else {
+            rects.get(slot_idx).copied().unwrap_or(SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
+        };
+        let (pane_w, pane_h) = pane_canvas_physical_size(stage_w, stage_h, rect, scale);
+        let term_renderer = &mut s.term_renderer;
+        let find_matches_cache = &mut s.find_matches_cache;
+        let TabRuntime {
+            backend: TabBackend::Ssh(ssh),
+            ..
+        } = &mut s.tabs[tab_idx]
+        else {
+            continue;
+        };
+        let dirty = ssh.engine.take_dirty();
+        let snap = ssh.engine.snapshot();
+        let gen_changed = snap.generation != ssh.last_rendered_gen;
+        let size_changed = (pane_w, pane_h) != ssh.last_pane_phys || scale_changed;
+        let mut drag_extended = false;
+        if ssh.dragging {
+            if let Some((nx, ny)) = ssh.drag_pointer_norm {
+                let delta = drag_autoscroll_delta(ny);
+                if delta != 0
+                    && now.duration_since(ssh.last_auto_scroll_at) >= Duration::from_millis(45)
+                    && ((delta > 0 && snap.display_offset < snap.history_size)
+                        || (delta < 0 && snap.display_offset > 0))
+                {
+                    ssh.engine.scroll_lines(delta);
+                    ssh.last_auto_scroll_at = now;
+                    drag_extended = true;
+                } else if dirty || gen_changed {
+                    let pt = pointer_to_grid_point(
+                        term_renderer,
+                        nx,
+                        ny,
+                        pane_w,
+                        pane_h,
+                        scale,
+                        &snap,
+                    );
+                    if let Some((start, _)) = ssh.selection {
+                        ssh.selection = Some((start, pt));
+                        drag_extended = true;
+                    }
+                }
+            }
+        }
+        if dirty || gen_changed || drag_extended || size_changed || force_redraw {
+            ssh.last_rendered_gen = snap.generation;
+            ssh.last_pane_phys = (pane_w, pane_h);
+            let empty_matches: [(usize, usize, usize); 0] = [];
+            let matches_ref: &[(usize, usize, usize)] = if is_focused && find_open && !find_query.is_empty() {
+                *find_matches_cache = snap.find_matches(&find_query);
+                app.set_find_count_text(format!("{} matches", find_matches_cache.len()).into());
+                find_matches_cache.as_slice()
+            } else {
+                &empty_matches
+            };
+            let pix = term_renderer.render_to_pixel_buffer(
+                &snap,
+                pane_w,
+                pane_h,
+                scale,
+                ssh.selection,
+                matches_ref,
+                false,
+            );
+            set_split_image(app, slot_idx, Image::from_rgba8(pix));
+        }
+
+        let overlay = term_renderer.cursor_overlay_rect(
+            &snap,
+            scale,
+            cursor_blink_on && is_focused && !exiting,
+        );
+        let key = (
+            overlay.visible,
+            (overlay.x * 10.0).round() as i32,
+            (overlay.y * 10.0).round() as i32,
+            (overlay.w * 10.0).round() as i32,
+            (overlay.h * 10.0).round() as i32,
+            cursor_rgb,
+        );
+        if key != ssh.last_cursor_overlay {
+            ssh.last_cursor_overlay = key;
+            if let Some(mut row) = slots_model.row_data(slot_idx) {
+                row.cursor_visible = overlay.visible;
+                if overlay.visible {
+                    row.cursor_x = overlay.x;
+                    row.cursor_y = overlay.y;
+                    row.cursor_w = overlay.w;
+                    row.cursor_h = overlay.h;
+                    row.cursor_color =
+                        slint::Color::from_rgb_u8(cursor_rgb[0], cursor_rgb[1], cursor_rgb[2]);
+                }
+                slots_model.set_row_data(slot_idx, row);
+            }
+        }
+    }
+}
+
+fn handle_tab_pointer_down(
+    s: &mut AppState,
+    tab_idx: usize,
+    nx: f32,
+    ny: f32,
+    pw: u32,
+    ph: u32,
+) {
+    let shift = s.modifiers.shift_key();
+    let scale = s.scale_factor;
+    let Some(tab) = s.tabs.get(tab_idx) else { return; };
+    let TabBackend::Ssh(ssh) = &tab.backend else { return; };
+    let snap = ssh.engine.snapshot();
+    let pt = pointer_to_grid_point(&mut s.term_renderer, nx, ny, pw, ph, scale, &snap);
+    let vp_cell = s.term_renderer.pixel_to_cell(
+        nx * (pw as f32) / scale,
+        ny * (ph as f32) / scale,
+        scale,
+        &snap,
+    );
+    if let Some(TabRuntime {
+        backend: TabBackend::Ssh(ssh_mut),
+        ..
+    }) = s.tabs.get_mut(tab_idx)
+    {
+        if shift {
+            let anchor = ssh_mut
+                .selection
+                .map(|(a, _)| a)
+                .or(ssh_mut.selection_anchor)
+                .unwrap_or(pt);
+            ssh_mut.selection_anchor = Some(anchor);
+            ssh_mut.selection = Some((anchor, pt));
+            ssh_mut.dragging = true;
+            ssh_mut.drag_pointer_norm = Some((nx, ny));
+            ssh_mut.last_term_click = None;
+        } else {
+            let click_count = match ssh_mut.last_term_click {
+                Some((prev, ts, cnt))
+                    if ts.elapsed() <= Duration::from_millis(450)
+                        && prev.1 == pt.1
+                        && prev.0.abs_diff(pt.0) <= 1 =>
+                {
+                    if cnt >= 3 { 1 } else { cnt + 1 }
+                }
+                _ => 1,
+            };
+            ssh_mut.last_term_click = Some((pt, Instant::now(), click_count));
+            if click_count == 2 {
+                let bounds = terminal_word_bounds(&snap, vp_cell.0, vp_cell.1).map(|(a, b)| {
+                    (
+                        (a.0, viewport_to_grid_line(a.1, snap.display_offset)),
+                        (b.0, viewport_to_grid_line(b.1, snap.display_offset)),
+                    )
+                });
+                ssh_mut.selection = bounds;
+                ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
+                ssh_mut.dragging = false;
+                ssh_mut.drag_pointer_norm = None;
+            } else if click_count == 3 {
+                let bounds = terminal_line_bounds(&snap, vp_cell.1).map(|(a, b)| {
+                    (
+                        (a.0, viewport_to_grid_line(a.1, snap.display_offset)),
+                        (b.0, viewport_to_grid_line(b.1, snap.display_offset)),
+                    )
+                });
+                ssh_mut.selection = bounds;
+                ssh_mut.selection_anchor = bounds.map(|(a, _)| a);
+                ssh_mut.dragging = false;
+                ssh_mut.drag_pointer_norm = None;
+            } else {
+                ssh_mut.selection_anchor = Some(pt);
+                ssh_mut.selection = Some((pt, pt));
+                ssh_mut.dragging = true;
+                ssh_mut.drag_pointer_norm = Some((nx, ny));
+            }
+        }
+    }
+    s.force_ssh_redraw = true;
+}
+
+fn handle_tab_pointer_move(
+    s: &mut AppState,
+    tab_idx: usize,
+    nx: f32,
+    ny: f32,
+    pw: u32,
+    ph: u32,
+) {
+    let scale = s.scale_factor;
+    let Some(tab) = s.tabs.get(tab_idx) else { return; };
+    let TabBackend::Ssh(ssh) = &tab.backend else { return; };
+    if !ssh.dragging {
+        return;
+    }
+    let snap = ssh.engine.snapshot();
+    let pt = pointer_to_grid_point(&mut s.term_renderer, nx, ny, pw, ph, scale, &snap);
+    if let Some(TabRuntime {
+        backend: TabBackend::Ssh(ssh_mut),
+        ..
+    }) = s.tabs.get_mut(tab_idx)
+    {
+        ssh_mut.drag_pointer_norm = Some((nx, ny));
+        if let Some((start, _)) = ssh_mut.selection {
+            ssh_mut.selection = Some((start, pt));
+        }
+    }
+    s.force_ssh_redraw = true;
+}
+
+fn handle_tab_pointer_up(
+    app: Option<&AppWindow>,
+    s: &mut AppState,
+    tab_idx: usize,
+    nx: f32,
+    ny: f32,
+    pw: u32,
+    ph: u32,
+) {
+    let scale = s.scale_factor;
+    let Some(tab) = s.tabs.get(tab_idx) else { return; };
+    let TabBackend::Ssh(ssh) = &tab.backend else { return; };
+    let snap = ssh.engine.snapshot();
+    let pt = pointer_to_grid_point(&mut s.term_renderer, nx, ny, pw, ph, scale, &snap);
+    let sel_final = if let Some(TabRuntime {
+        backend: TabBackend::Ssh(ssh_mut),
+        ..
+    }) = s.tabs.get_mut(tab_idx)
+    {
+        let was_dragging = ssh_mut.dragging;
+        ssh_mut.dragging = false;
+        ssh_mut.drag_pointer_norm = None;
+        if was_dragging {
+            if let Some((start, _)) = ssh_mut.selection {
+                if start == pt {
+                    ssh_mut.selection = None;
+                } else {
+                    ssh_mut.selection = Some((start, pt));
+                }
+            }
+        }
+        ssh_mut.selection
+    } else {
+        None
+    };
+    s.force_ssh_redraw = true;
+    if let Some((a, b)) = sel_final {
+        let text = if let Some(TabRuntime {
+            backend: TabBackend::Ssh(ssh),
+            ..
+        }) = s.tabs.get(tab_idx)
+        {
+            ssh.engine.extract_selection_range(a, b)
+        } else {
+            String::new()
+        };
+        if text.is_empty() {
+            if let Some(TabRuntime {
+                backend: TabBackend::Ssh(ssh_mut),
+                ..
+            }) = s.tabs.get_mut(tab_idx)
+            {
+                ssh_mut.selection = None;
+            }
+        } else if let Some(app) = app {
+            copy_terminal_text_with_toast(app, s, &text);
+        }
+    }
+}
+
+fn handle_tab_scroll(
+    app: Option<&AppWindow>,
+    s: &mut AppState,
+    tab_idx: usize,
+    delta_y: f32,
+) {
+    if s.modifiers.control_key() {
+        let step = if delta_y > 0.0 { 1.0 } else { -1.0 };
+        let next_pt = s.term_renderer.font_size_pt + step;
+        if let Some(app) = app {
+            apply_terminal_font_zoom(app, s, next_pt);
+        } else {
+            s.term_renderer.set_font_size_pt(next_pt);
+        }
+        return;
+    }
+    let lines = if delta_y > 0.0 { 4 } else { -4 };
+    if let Some(tab) = s.tabs.get(tab_idx) {
+        if let TabBackend::Ssh(ssh) = &tab.backend {
+            ssh.engine.scroll_lines(lines);
+        }
+    }
 }
 
 fn normalize_editor_text(raw: &str) -> (String, bool) {
@@ -13689,6 +14674,9 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 log_path: None,
                 recording: false,
                 recording_mode: SessionLogMode::AuditWithTimestamps,
+                last_rendered_gen: u64::MAX,
+                last_pane_phys: (0, 0),
+                last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -14091,6 +15079,9 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     log_path: None,
                     recording: false,
                     recording_mode: SessionLogMode::AuditWithTimestamps,
+                    last_rendered_gen: u64::MAX,
+                    last_pane_phys: (0, 0),
+                    last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                     selection: None,
                     selection_anchor: None,
                     last_term_click: None,
@@ -14209,6 +15200,9 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                         log_path: None,
                         recording: false,
                         recording_mode: SessionLogMode::AuditWithTimestamps,
+                        last_rendered_gen: u64::MAX,
+                        last_pane_phys: (0, 0),
+                        last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                         selection: None,
                         selection_anchor: None,
                         last_term_click: None,
@@ -14314,6 +15308,9 @@ mod ui_tests {
                 log_path: None,
                 recording: false,
                 recording_mode: remox_ssh::SessionLogMode::AuditWithTimestamps,
+                last_rendered_gen: u64::MAX,
+                last_pane_phys: (0, 0),
+                last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                 selection: None,
                 selection_anchor: None,
                 last_term_click: None,
@@ -14461,6 +15458,9 @@ mod ui_tests {
                     log_path: None,
                     recording: false,
                     recording_mode: remox_ssh::SessionLogMode::AuditWithTimestamps,
+                    last_rendered_gen: u64::MAX,
+                    last_pane_phys: (0, 0),
+                    last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
                     selection: None,
                     selection_anchor: None,
                     last_term_click: None,
