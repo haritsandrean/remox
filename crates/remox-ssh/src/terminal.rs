@@ -52,6 +52,16 @@ pub struct TerminalCwd {
     pub generation: u64,
 }
 
+/// Active terminal input/screen modes exposed from `alacritty_terminal`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalInputModes {
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub alt_screen: bool,
+    pub mouse_reporting: bool,
+    pub sgr_mouse: bool,
+}
+
 /// Snapshot immutable yang aman dibaca oleh thread UI pada 60 Hz tanpa lock panjang.
 #[derive(Debug, Clone)]
 pub struct TerminalSnapshot {
@@ -61,6 +71,7 @@ pub struct TerminalSnapshot {
     pub cursor_col: usize,
     pub cursor_row: usize,
     pub cursor_visible: bool,
+    pub input_modes: TerminalInputModes,
     pub display_offset: usize,
     pub history_size: usize,
     pub generation: u64,
@@ -77,6 +88,7 @@ impl TerminalSnapshot {
             cursor_col: 0,
             cursor_row: 0,
             cursor_visible: true,
+            input_modes: TerminalInputModes::default(),
             display_offset: 0,
             history_size: 0,
             generation: 0,
@@ -321,6 +333,13 @@ impl TerminalEngine {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn input_modes(&self) -> TerminalInputModes {
+        self.snapshot
+            .read()
+            .map(|g| g.input_modes)
+            .unwrap_or_else(|e| e.into_inner().input_modes)
     }
 
     pub fn take_dirty(&self) -> bool {
@@ -980,6 +999,17 @@ fn publish_snapshot(
         }
     }
 
+    use alacritty_terminal::term::TermMode;
+    let input_modes = TerminalInputModes {
+        app_cursor: content.mode.contains(TermMode::APP_CURSOR),
+        bracketed_paste: content.mode.contains(TermMode::BRACKETED_PASTE),
+        alt_screen: content.mode.contains(TermMode::ALT_SCREEN),
+        mouse_reporting: content
+            .mode
+            .intersects(TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+        sgr_mouse: content.mode.contains(TermMode::SGR_MOUSE),
+    };
+
     *generation += 1;
     let next = TerminalSnapshot {
         cols,
@@ -988,6 +1018,7 @@ fn publish_snapshot(
         cursor_col,
         cursor_row,
         cursor_visible,
+        input_modes,
         display_offset,
         history_size,
         generation: *generation,
@@ -1229,5 +1260,30 @@ mod tests {
         // Seleksi khusus area kosong di bawah teks menghasilkan string kosong.
         let empty_only = engine.extract_selection_range((0, 4), (39, 11));
         assert_eq!(empty_only, "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracks_bracketed_paste_app_cursor_alt_screen_and_mouse_modes() {
+        let handle = tokio::runtime::Handle::current();
+        let engine = TerminalEngine::new(&handle, 40, 12);
+        engine.flush().await;
+        assert_eq!(engine.input_modes(), TerminalInputModes::default());
+
+        engine
+            .feed_bytes_async(b"\x1b[?2004h\x1b[?1h\x1b[?1049h\x1b[?1000h\x1b[?1006h")
+            .await;
+        engine.flush().await;
+        let on = engine.input_modes();
+        assert!(on.bracketed_paste);
+        assert!(on.app_cursor);
+        assert!(on.alt_screen);
+        assert!(on.mouse_reporting);
+        assert!(on.sgr_mouse);
+
+        engine
+            .feed_bytes_async(b"\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[?1000l\x1b[?1006l")
+            .await;
+        engine.flush().await;
+        assert_eq!(engine.input_modes(), TerminalInputModes::default());
     }
 }

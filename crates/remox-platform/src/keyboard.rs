@@ -184,12 +184,38 @@ fn classify_terminal_shortcut_platform(
 }
 
 /// Konversi input keyboard terminal menjadi urutan byte VT/xterm untuk dikirim ke PTY SSH.
-pub fn terminal_key_to_bytes(
+/// Normalize clipboard/snippet line endings to PTY carriage returns (`\r`).
+pub fn normalize_terminal_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\r").replace('\n', "\r")
+}
+
+/// Encode pasted text for PTY input with normalized line endings and optional bracketed paste framing.
+pub fn encode_terminal_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let cleaned = if bracketed_paste {
+        text.replace("\x1b[201~", "").replace("\x1b[200~", "")
+    } else {
+        text.to_string()
+    };
+    let normalized = normalize_terminal_line_endings(&cleaned);
+    if bracketed_paste {
+        let mut out = Vec::with_capacity(normalized.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(normalized.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        normalized.into_bytes()
+    }
+}
+
+/// Encode a terminal keypress respecting DECCKM (`app_cursor`) and xterm modifier parameters.
+pub fn terminal_key_to_bytes_with_mode(
     key: PhysicalKey,
     text: Option<&str>,
     ctrl: bool,
     alt: bool,
     shift: bool,
+    app_cursor: bool,
 ) -> Option<Vec<u8>> {
     if ctrl && !alt {
         match key {
@@ -208,33 +234,67 @@ pub fn terminal_key_to_bytes(
         }
     }
 
+    let mod_bits = (shift as u8) | ((alt as u8) << 1) | ((ctrl as u8) << 2);
+    let mod_param = mod_bits + 1;
+
+    let cursor_or_home_final = match key {
+        PhysicalKey::ArrowUp => Some('A'),
+        PhysicalKey::ArrowDown => Some('B'),
+        PhysicalKey::ArrowRight => Some('C'),
+        PhysicalKey::ArrowLeft => Some('D'),
+        PhysicalKey::Home => Some('H'),
+        PhysicalKey::End => Some('F'),
+        _ => None,
+    };
+    if let Some(final_ch) = cursor_or_home_final {
+        if mod_param > 1 {
+            return Some(format!("\x1b[1;{mod_param}{final_ch}").into_bytes());
+        }
+        let lead = if app_cursor { b'O' } else { b'[' };
+        return Some(vec![0x1B, lead, final_ch as u8]);
+    }
+
+    let tilde_code = match key {
+        PhysicalKey::Insert => Some(2u8),
+        PhysicalKey::Delete => Some(3),
+        PhysicalKey::PageUp => Some(5),
+        PhysicalKey::PageDown => Some(6),
+        PhysicalKey::F(5) => Some(15),
+        PhysicalKey::F(6) => Some(17),
+        PhysicalKey::F(7) => Some(18),
+        PhysicalKey::F(8) => Some(19),
+        PhysicalKey::F(9) => Some(20),
+        PhysicalKey::F(10) => Some(21),
+        PhysicalKey::F(11) => Some(23),
+        PhysicalKey::F(12) => Some(24),
+        _ => None,
+    };
+    if let Some(code) = tilde_code {
+        if mod_param > 1 {
+            return Some(format!("\x1b[{code};{mod_param}~").into_bytes());
+        }
+        return Some(format!("\x1b[{code}~").into_bytes());
+    }
+
+    let ss3_fn_final = match key {
+        PhysicalKey::F(1) => Some('P'),
+        PhysicalKey::F(2) => Some('Q'),
+        PhysicalKey::F(3) => Some('R'),
+        PhysicalKey::F(4) => Some('S'),
+        _ => None,
+    };
+    if let Some(final_ch) = ss3_fn_final {
+        if mod_param > 1 {
+            return Some(format!("\x1b[1;{mod_param}{final_ch}").into_bytes());
+        }
+        return Some(vec![0x1B, b'O', final_ch as u8]);
+    }
+
     let fixed: Option<&[u8]> = match key {
         PhysicalKey::Enter | PhysicalKey::NumpadEnter => Some(b"\r"),
         PhysicalKey::Tab => Some(if shift { b"\x1b[Z" } else { b"\t" }),
         PhysicalKey::Backspace => Some(b"\x7f"),
         PhysicalKey::Escape => Some(b"\x1b"),
-        PhysicalKey::ArrowUp => Some(b"\x1b[A"),
-        PhysicalKey::ArrowDown => Some(b"\x1b[B"),
-        PhysicalKey::ArrowRight => Some(b"\x1b[C"),
-        PhysicalKey::ArrowLeft => Some(b"\x1b[D"),
-        PhysicalKey::Home => Some(b"\x1b[H"),
-        PhysicalKey::End => Some(b"\x1b[F"),
-        PhysicalKey::Insert => Some(b"\x1b[2~"),
-        PhysicalKey::Delete => Some(b"\x1b[3~"),
-        PhysicalKey::PageUp => Some(b"\x1b[5~"),
-        PhysicalKey::PageDown => Some(b"\x1b[6~"),
-        PhysicalKey::F(1) => Some(b"\x1bOP"),
-        PhysicalKey::F(2) => Some(b"\x1bOQ"),
-        PhysicalKey::F(3) => Some(b"\x1bOR"),
-        PhysicalKey::F(4) => Some(b"\x1bOS"),
-        PhysicalKey::F(5) => Some(b"\x1b[15~"),
-        PhysicalKey::F(6) => Some(b"\x1b[17~"),
-        PhysicalKey::F(7) => Some(b"\x1b[18~"),
-        PhysicalKey::F(8) => Some(b"\x1b[19~"),
-        PhysicalKey::F(9) => Some(b"\x1b[20~"),
-        PhysicalKey::F(10) => Some(b"\x1b[21~"),
-        PhysicalKey::F(11) => Some(b"\x1b[23~"),
-        PhysicalKey::F(12) => Some(b"\x1b[24~"),
         _ => None,
     };
 
@@ -260,6 +320,16 @@ pub fn terminal_key_to_bytes(
     }
 
     None
+}
+
+pub fn terminal_key_to_bytes(
+    key: PhysicalKey,
+    text: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<Vec<u8>> {
+    terminal_key_to_bytes_with_mode(key, text, ctrl, alt, shift, false)
 }
 
 /// Peta tombol fisik ke PS/2 Set-1 scancode `(scancode, extended_e0)` untuk IronRDP.
@@ -506,6 +576,73 @@ mod tests {
         assert_eq!(
             classify_terminal_shortcut_platform(true, false, false, false, PhysicalKey::Comma, false),
             KeyDecision::App(AppShortcut::Settings)
+        );
+    }
+
+    #[test]
+    fn paste_normalizes_crlf_lf_and_wraps_bracketed_paste_safely() {
+        assert_eq!(normalize_terminal_line_endings("a\r\nb\nc\rd"), "a\rb\rc\rd");
+        assert_eq!(
+            encode_terminal_paste("line1\r\nline2\nline3", false),
+            b"line1\rline2\rline3".to_vec()
+        );
+        assert_eq!(
+            encode_terminal_paste("line1\r\n\x1b[201~evil\x1b[200~\nline2", true),
+            b"\x1b[200~line1\revil\rline2\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn terminal_keys_respect_app_cursor_and_xterm_modifiers() {
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::ArrowUp, None, false, false, false, false)
+                .as_deref(),
+            Some(&b"\x1b[A"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::ArrowUp, None, false, false, false, true)
+                .as_deref(),
+            Some(&b"\x1bOA"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::Home, None, false, false, false, true)
+                .as_deref(),
+            Some(&b"\x1bOH"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::End, None, false, false, false, true)
+                .as_deref(),
+            Some(&b"\x1bOF"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::ArrowLeft, None, true, false, false, false)
+                .as_deref(),
+            Some(&b"\x1b[1;5D"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::ArrowRight, None, false, true, false, false)
+                .as_deref(),
+            Some(&b"\x1b[1;3C"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::Delete, None, false, false, true, false)
+                .as_deref(),
+            Some(&b"\x1b[3;2~"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::F(1), None, true, false, false, false)
+                .as_deref(),
+            Some(&b"\x1b[1;5P"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::Tab, None, false, false, true, false)
+                .as_deref(),
+            Some(&b"\x1b[Z"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes_with_mode(PhysicalKey::Backspace, None, false, true, false, false)
+                .as_deref(),
+            Some(&b"\x1b\x7f"[..])
         );
     }
 }

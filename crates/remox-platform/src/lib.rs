@@ -13,8 +13,9 @@ pub use clipboard::{
 pub use data_dir::resolve_preview_data_dir;
 pub use dialogs::{pick_folder, pick_open_file, pick_save_file};
 pub use keyboard::{
-    classify_terminal_shortcut, classify_terminal_shortcut_with_super,
-    physical_key_to_rdp_scancode, terminal_key_to_bytes, AppShortcut, KeyDecision, PhysicalKey,
+    classify_terminal_shortcut, classify_terminal_shortcut_with_super, encode_terminal_paste,
+    normalize_terminal_line_endings, physical_key_to_rdp_scancode, terminal_key_to_bytes,
+    terminal_key_to_bytes_with_mode, AppShortcut, KeyDecision, PhysicalKey,
 };
 pub use single_instance::{data_dir_lock_id, SingleInstanceGuard};
 pub use windows_env::{

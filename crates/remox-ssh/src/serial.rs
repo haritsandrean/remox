@@ -208,6 +208,43 @@ impl Drop for SerialSessionHandle {
     }
 }
 
+/// Normalize CRLF/LF to `\r` for serial console output.
+fn normalize_serial_output(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if b == b'\r' && i + 1 < data.len() && data[i + 1] == b'\n' {
+            out.push(b'\r');
+            i += 2;
+        } else if b == b'\n' {
+            out.push(b'\r');
+            i += 1;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Split serial console payload after each `\r` or at `max_chunk` bytes for line pacing.
+pub fn split_serial_paced_chunks(data: &[u8], max_chunk: usize) -> Vec<&[u8]> {
+    let limit = max_chunk.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\r' || (i + 1) - start >= limit {
+            chunks.push(&data[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < data.len() {
+        chunks.push(&data[start..]);
+    }
+    chunks
+}
+
 fn run_serial_worker(
     cfg: SerialConnectConfig,
     engine: Arc<TerminalEngine>,
@@ -261,12 +298,48 @@ fn run_serial_worker(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 SerialCommand::SendBytes(bytes) => {
-                    if let Err(e) = port.write_all(&bytes) {
-                        let _ = events.send(SerialEvent::Error(format!("Serial write error: {e}")));
-                        let _ = events.send(SerialEvent::StateChanged(SshState::Disconnected));
-                        return;
+                    let normalized = if bytes.contains(&b'\n') {
+                        normalize_serial_output(&bytes)
+                    } else {
+                        bytes
+                    };
+                    let cr_count = normalized.iter().filter(|&&b| b == b'\r').count();
+                    if normalized.len() <= 64 && cr_count <= 1 {
+                        if let Err(e) = port.write_all(&normalized) {
+                            let _ = events.send(SerialEvent::Error(format!("Serial write error: {e}")));
+                            let _ = events.send(SerialEvent::StateChanged(SshState::Disconnected));
+                            return;
+                        }
+                        let _ = port.flush();
+                    } else {
+                        let chunks = split_serial_paced_chunks(&normalized, 64);
+                        for (idx, chunk) in chunks.iter().enumerate() {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Err(e) = port.write_all(chunk) {
+                                let _ = events.send(SerialEvent::Error(format!("Serial write error: {e}")));
+                                let _ = events.send(SerialEvent::StateChanged(SshState::Disconnected));
+                                return;
+                            }
+                            let _ = port.flush();
+                            // Drain RX between paced chunks so device echo does not stall.
+                            while let Ok(n) = port.read(&mut read_buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let slice = &read_buf[..n];
+                                if let Some(lg) = logger.as_mut() {
+                                    lg.write_chunk(slice);
+                                }
+                                engine.try_feed_bytes(slice);
+                            }
+                            if idx + 1 < chunks.len() {
+                                let delay_ms = if chunk.last() == Some(&b'\r') { 20 } else { 5 };
+                                std::thread::sleep(Duration::from_millis(delay_ms));
+                            }
+                        }
                     }
-                    let _ = port.flush();
                 }
                 SerialCommand::SetLogging(target) => {
                     logger = target.and_then(|(p, mode)| SessionLogger::open_with_mode(&p, mode).ok());
@@ -407,5 +480,19 @@ mod tests {
         let t0 = Instant::now();
         handle.close();
         assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn serial_pacing_normalizes_line_endings_and_splits_chunks() {
+        let norm = normalize_serial_output(b"conf t\r\nint gi0/1\nno shut\r");
+        assert_eq!(norm, b"conf t\rint gi0/1\rno shut\r");
+        let chunks = split_serial_paced_chunks(&norm, 16);
+        assert_eq!(chunks, vec![b"conf t\r".as_slice(), b"int gi0/1\r", b"no shut\r"]);
+        let long_line = b"aaaaaaaaaaaaaaaaaaaa";
+        let split_long = split_serial_paced_chunks(long_line, 8);
+        assert_eq!(split_long.len(), 3);
+        assert_eq!(split_long[0].len(), 8);
+        assert_eq!(split_long[1].len(), 8);
+        assert_eq!(split_long[2].len(), 4);
     }
 }

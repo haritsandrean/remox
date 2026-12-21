@@ -386,6 +386,11 @@ pub fn encode_telnet_output(data: &[u8]) -> Vec<u8> {
             i += 2;
             continue;
         }
+        if b == b'\n' {
+            out.push(b'\r');
+            i += 1;
+            continue;
+        }
         if b == IAC {
             out.push(IAC);
             out.push(IAC);
@@ -395,6 +400,31 @@ pub fn encode_telnet_output(data: &[u8]) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Split already-encoded Telnet bytes after each `\r` or at `max_chunk` without breaking `IAC IAC`.
+pub fn split_paced_chunks(data: &[u8], max_chunk: usize) -> Vec<&[u8]> {
+    let limit = max_chunk.max(2);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        let step = if data[i] == IAC && i + 1 < data.len() && data[i + 1] == IAC {
+            2
+        } else {
+            1
+        };
+        let next = i + step;
+        if data[i] == b'\r' || next - start >= limit {
+            chunks.push(&data[start..next]);
+            start = next;
+        }
+        i = next;
+    }
+    if start < data.len() {
+        chunks.push(&data[start..]);
+    }
+    chunks
 }
 
 /// Pegangan non-blocking ke task Telnet asinkron; penutupan tab membatalkan token seketika.
@@ -577,9 +607,29 @@ async fn run_telnet_worker(
                     Some(TelnetCommand::SendBytes(bytes)) => {
                         auto_login.cancel();
                         let encoded = encode_telnet_output(&bytes);
-                        if writer.write_all(&encoded).await.is_err() {
-                            let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
-                            break;
+                        let cr_count = encoded.iter().filter(|&&b| b == b'\r').count();
+                        if encoded.len() <= 256 && cr_count <= 1 {
+                            if writer.write_all(&encoded).await.is_err() {
+                                let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
+                                break;
+                            }
+                        } else {
+                            let mut disconnected = false;
+                            let chunks = split_paced_chunks(&encoded, 128);
+                            for (idx, chunk) in chunks.iter().enumerate() {
+                                if writer.write_all(chunk).await.is_err() {
+                                    disconnected = true;
+                                    break;
+                                }
+                                if idx + 1 < chunks.len() {
+                                    let delay_ms = if chunk.last() == Some(&b'\r') { 12 } else { 4 };
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                }
+                            }
+                            if disconnected {
+                                let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
+                                break;
+                            }
                         }
                     }
                     Some(TelnetCommand::Resize { cols: c, rows: r }) => {
@@ -820,5 +870,23 @@ mod tests {
             );
             handle.close();
         });
+    }
+
+    #[test]
+    fn telnet_output_normalizes_lf_crlf_escapes_iac_and_splits_paced_chunks() {
+        assert_eq!(
+            encode_telnet_output(b"a\r\nb\nc\xffd"),
+            vec![b'a', b'\r', b'b', b'\r', b'c', IAC, IAC, b'd']
+        );
+        let encoded = encode_telnet_output(b"line1\r\nline2\n\xff\xff\xff");
+        let chunks = split_paced_chunks(&encoded, 6);
+        assert_eq!(chunks[0], b"line1\r");
+        assert_eq!(chunks[1], b"line2\r");
+        assert_eq!(chunks[2], &[IAC, IAC, IAC, IAC, IAC, IAC]);
+        // Ensure no chunk splits an escaped IAC IAC pair
+        for c in chunks {
+            let iac_count = c.iter().filter(|&&b| b == IAC).count();
+            assert_eq!(iac_count % 2, 0);
+        }
     }
 }

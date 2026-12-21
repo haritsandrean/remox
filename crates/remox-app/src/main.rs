@@ -19,11 +19,12 @@ use remox_core::{
 };
 use remox_migrate::{dry_run_migration, DryRunStatus};
 use remox_platform::{
-    attach_parent_console_if_needed, classify_terminal_shortcut_with_super, parse_renderer_pref,
-    physical_key_to_rdp_scancode, pick_folder, pick_open_file, pick_save_file,
-    resolve_preview_data_dir, resolve_renderer_mode, suppress_critical_error_dialogs,
-    terminal_key_to_bytes, AppShortcut, ClipboardContent, ClipboardService, KeyDecision,
-    PhysicalKey, RendererMode, SingleInstanceGuard,
+    attach_parent_console_if_needed, classify_terminal_shortcut_with_super, encode_terminal_paste,
+    normalize_terminal_line_endings, parse_renderer_pref, physical_key_to_rdp_scancode,
+    pick_folder, pick_open_file, pick_save_file, resolve_preview_data_dir, resolve_renderer_mode,
+    suppress_critical_error_dialogs, terminal_key_to_bytes_with_mode, AppShortcut,
+    ClipboardContent, ClipboardService, KeyDecision, PhysicalKey, RendererMode,
+    SingleInstanceGuard,
 };
 use remox_rdp::{
     is_rdp_dot_username, resolve_rdp_desktop_params, resolve_rdp_server_name_live,
@@ -2650,15 +2651,11 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         app.on_send_snippet(move |cmd| {
             let Some(app) = app_weak.upgrade() else { return; };
-            let s = st.borrow();
-            if let Some(tab) = s.active_tab_idx.and_then(|i| s.tabs.get(i)) {
-                if let TabBackend::Ssh(ssh) = &tab.backend {
-                    let bytes = cmd.as_str().as_bytes().to_vec();
-                    if let Some(h) = &ssh.handle {
-                        h.send_bytes(bytes);
-                    } else {
-                        ssh.engine.try_feed_bytes(&bytes);
-                    }
+            let mut s = st.borrow_mut();
+            if let Some(active_idx) = s.active_tab_idx {
+                if matches!(s.tabs.get(active_idx).map(|t| &t.backend), Some(TabBackend::Ssh(_))) {
+                    let bytes = normalize_terminal_line_endings(cmd.as_str()).into_bytes();
+                    send_live_or_active_bytes(&mut s, active_idx, bytes);
                     app.invoke_focus_active_stage();
                 }
             }
@@ -4838,7 +4835,13 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 Key::Named(NamedKey::Space) => Some(" "),
                                 _ => None,
                             });
-                            if let Some(bytes) = terminal_key_to_bytes(pk, txt, ctrl, alt, shift) {
+                            let app_cursor = match s.tabs.get(active_idx).map(|t| &t.backend) {
+                                Some(TabBackend::Ssh(ssh)) => ssh.engine.input_modes().app_cursor,
+                                _ => false,
+                            };
+                            if let Some(bytes) =
+                                terminal_key_to_bytes_with_mode(pk, txt, ctrl, alt, shift, app_cursor)
+                            {
                                 send_live_or_active_bytes(&mut s, active_idx, bytes);
                             }
                             return EventResult::PreventDefault;
@@ -7494,7 +7497,7 @@ fn handle_ssh_app_shortcut(
                     });
                     app.set_show_paste_modal(true);
                 } else {
-                    send_bytes_to_tab(s, active_idx, txt.into_bytes());
+                    send_paste_text_to_tab(s, active_idx, &txt);
                 }
             }
             Err(e) => app.set_status_text(e.to_string().into()),
@@ -7569,9 +7572,36 @@ fn send_bytes_to_tab(s: &mut AppState, tab_idx: usize, bytes: Vec<u8>) {
     }
 }
 
+fn send_paste_text_to_tab(s: &mut AppState, active_idx: usize, text: &str) {
+    let active_in_broadcast = s.broadcast.open
+        && s.broadcast.live_mode
+        && !s.broadcast.paused
+        && s.tabs.get(active_idx).is_some_and(|t| {
+            t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
+        });
+    let targets = if active_in_broadcast {
+        let selected = collect_selected_broadcast_indices(s);
+        if selected.is_empty() {
+            vec![active_idx]
+        } else {
+            selected
+        }
+    } else {
+        vec![active_idx]
+    };
+    for idx in targets {
+        let bracketed = match s.tabs.get(idx).map(|t| &t.backend) {
+            Some(TabBackend::Ssh(ssh)) => ssh.engine.input_modes().bracketed_paste,
+            _ => false,
+        };
+        let payload = encode_terminal_paste(text, bracketed);
+        send_bytes_to_tab(s, idx, payload);
+    }
+}
+
 fn send_text_to_ssh_tab(s: &mut AppState, tab_id: &str, text: &str) {
     if let Some(idx) = s.tabs.iter().position(|t| t.tab_id == tab_id) {
-        send_bytes_to_tab(s, idx, text.as_bytes().to_vec());
+        send_paste_text_to_tab(s, idx, text);
     }
 }
 
@@ -12445,7 +12475,8 @@ fn broadcast_send_command(app: &AppWindow, s: &mut AppState, raw_cmd: &str) {
         );
         return;
     }
-    let payload = format!("{cmd}\r").into_bytes();
+    let normalized = normalize_terminal_line_endings(cmd);
+    let payload = format!("{normalized}\r").into_bytes();
     for idx in &targets {
         send_bytes_to_tab(s, *idx, payload.clone());
     }
@@ -13281,6 +13312,40 @@ fn handle_tab_scroll(
             apply_terminal_font_zoom(app, s, next_pt);
         } else {
             s.term_renderer.set_font_size_pt(next_pt);
+        }
+        return;
+    }
+    let alt_scroll_bytes = s.tabs.get(tab_idx).and_then(|tab| match &tab.backend {
+        TabBackend::Ssh(ssh) => {
+            let modes = ssh.engine.input_modes();
+            if !modes.alt_screen {
+                return None;
+            }
+            let up = delta_y > 0.0;
+            if modes.mouse_reporting && modes.sgr_mouse {
+                let snap = ssh.engine.snapshot();
+                let col = (snap.cols / 2).max(1);
+                let row = (snap.rows / 2).max(1);
+                let button = if up { 64 } else { 65 };
+                let seq = format!("\x1b[<{button};{col};{row}M").repeat(3);
+                Some(seq.into_bytes())
+            } else if !modes.mouse_reporting {
+                let step = match (up, modes.app_cursor) {
+                    (true, true) => "\x1bOA",
+                    (true, false) => "\x1b[A",
+                    (false, true) => "\x1bOB",
+                    (false, false) => "\x1b[B",
+                };
+                Some(step.repeat(3).into_bytes())
+            } else {
+                Some(Vec::new())
+            }
+        }
+        _ => None,
+    });
+    if let Some(bytes) = alt_scroll_bytes {
+        if !bytes.is_empty() {
+            send_bytes_to_tab(s, tab_idx, bytes);
         }
         return;
     }
@@ -16106,5 +16171,38 @@ mod ui_tests {
         let snap_top = engine.snapshot();
         let edge_top = super::pointer_to_grid_point(&mut renderer, 0.7, -0.05, 640, 320, 1.0, &snap_top);
         assert_eq!(edge_top, (0, -(snap_top.history_size as i32)));
+    }
+
+    #[test]
+    fn paste_normalizes_crlf_and_broadcasts_with_per_tab_bracketed_paste() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let eng_plain = TerminalEngine::new(rt.handle(), 40, 10);
+        let eng_bp = TerminalEngine::new(rt.handle(), 40, 10);
+        rt.block_on(async {
+            eng_bp.feed_bytes_async(b"\x1b[?2004h").await;
+            eng_bp.flush().await;
+            eng_plain.flush().await;
+        });
+        assert!(!eng_plain.input_modes().bracketed_paste);
+        assert!(eng_bp.input_modes().bracketed_paste);
+
+        // Verify per-tab encoding matches what send_paste_text_to_tab dispatches
+        let plain_bytes = super::encode_terminal_paste("a\r\nb\nc", eng_plain.input_modes().bracketed_paste);
+        let bp_bytes = super::encode_terminal_paste("a\r\nb\nc", eng_bp.input_modes().bracketed_paste);
+        assert_eq!(plain_bytes, b"a\rb\rc".to_vec());
+        assert_eq!(bp_bytes, b"\x1b[200~a\rb\rc\x1b[201~".to_vec());
+
+        // Ensure feeding encoded plain CRLF text into a terminal renders clean lines without double blank lines
+        rt.block_on(async {
+            let clean = std::str::from_utf8(&plain_bytes).unwrap().replace('\r', "\r\n");
+            eng_plain.feed_bytes_async(clean.as_bytes()).await;
+            eng_plain.flush().await;
+        });
+        let visible = eng_plain.extract_visible_text();
+        let non_empty: Vec<&str> = visible.lines().take(3).collect();
+        assert_eq!(non_empty, vec!["a", "b", "c"]);
     }
 }

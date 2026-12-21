@@ -25,7 +25,7 @@ pub use sftp::{
 };
 pub use telnet::{TelnetConnectConfig, TelnetEvent, TelnetNegotiator, TelnetSessionHandle};
 pub use terminal::{
-    resolve_color_rgb, FloodMetrics, TerminalCell, TerminalCwd, TerminalEngine, TerminalSnapshot,
-    DEFAULT_BG, DEFAULT_FG,
+    resolve_color_rgb, FloodMetrics, TerminalCell, TerminalCwd, TerminalEngine, TerminalInputModes,
+    TerminalSnapshot, DEFAULT_BG, DEFAULT_FG,
 };
 pub use tunnel::{send_socks5_reply, socks5_handshake, TunnelStatusUpdate};

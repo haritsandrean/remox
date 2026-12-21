@@ -1750,8 +1750,24 @@ async fn run_ssh_session(
                 match cmd {
                     Some(SshCommand::SendBytes(bytes)) => {
                         post_login.cancel();
-                        if let Err(e) = channel.data(&bytes[..]).await {
-                            break Err(format!("failed to send SSH data: {e}"));
+                        if bytes.len() <= 1024 {
+                            if let Err(e) = channel.data(&bytes[..]).await {
+                                break Err(format!("failed to send SSH data: {e}"));
+                            }
+                        } else {
+                            let mut failed = None;
+                            for (i, chunk) in bytes.chunks(1024).enumerate() {
+                                if i > 0 {
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                if let Err(e) = channel.data(chunk).await {
+                                    failed = Some(format!("failed to send SSH data: {e}"));
+                                    break;
+                                }
+                            }
+                            if let Some(msg) = failed {
+                                break Err(msg);
+                            }
                         }
                     }
                     Some(SshCommand::Resize { cols, rows }) => {
