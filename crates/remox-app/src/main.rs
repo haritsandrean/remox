@@ -14691,6 +14691,8 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 sftp,
             }),
         });
+        s.toasts.clear();
+        sync_toast_model(&app, &s);
         select_tab_internal(&app, &mut s, 0);
     }
     snap("12_active_ssh_tab.bmp")?;
@@ -14823,6 +14825,112 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     assert!(app.get_show_sftp_access_modal());
     snap("19_sftp_access_modal.bmp")?;
     app.set_show_sftp_access_modal(false);
+
+    // 8e-ed. Pratinjau SFTP Quick Edit Code Editor (syntax-highlighted YAML)
+    {
+        let fname = "docker-compose.yml".to_string();
+        let rpath = "/home/ops/apps/docker-compose.yml".to_string();
+        let initial_lang = code_editor::SyntaxLang::detect(&fname, "").label();
+        {
+            let mut s = state.borrow_mut();
+            let keep_font_pt = s.sftp_editor.renderer.font_size_pt.clamp(10.0, 24.0);
+            s.sftp_editor = SftpEditorState {
+                tab_id: "self-test-ssh".to_string(),
+                remote_path: rpath.clone(),
+                parent_dir: "/home/ops/apps".to_string(),
+                file_name: fname.clone(),
+                original_text: String::new(),
+                uses_crlf: false,
+                dirty: false,
+                loading: true,
+                saving: false,
+                pending_reload: false,
+                doc: CodeEditorDoc::from_text(&fname, "", false),
+                renderer: {
+                    let mut r = CodeEditorRenderer::new();
+                    r.set_font_size_pt(keep_font_pt);
+                    r
+                },
+                needs_redraw: true,
+                blink_start: Some(Instant::now()),
+                ..Default::default()
+            };
+        }
+        app.set_sftp_editor_file_name(fname.into());
+        app.set_sftp_editor_remote_path(rpath.as_str().into());
+        app.set_sftp_editor_mode_label("ops".into());
+        app.set_sftp_editor_lang_label(initial_lang.into());
+        app.set_sftp_editor_dirty(false);
+        app.set_sftp_editor_loading(true);
+        app.set_sftp_editor_saving(false);
+        app.set_sftp_editor_find_open(false);
+        app.set_sftp_editor_find_query("".into());
+        app.set_sftp_editor_find_count("".into());
+        app.set_sftp_editor_confirm_discard(false);
+        app.set_sftp_editor_error_msg("".into());
+        app.set_sftp_editor_fullscreen(false);
+        app.set_sftp_editor_word_wrap(false);
+        app.set_show_sftp_editor_modal(true);
+
+        // Warm-up layout pass agar sftp_editor_canvas_w / _h terisi dimensi modal nyata.
+        {
+            use slint::platform::WindowAdapter;
+            on_ui_frame_tick(&app, &mut state.borrow_mut());
+            window.request_redraw();
+            let mut dummy = vec![Rgb8Pixel::new(0, 0, 0); 1600 * 950];
+            window.draw_if_needed(|r| {
+                r.render(&mut dummy, 1600);
+            });
+        }
+
+        let synthetic_yaml = r#"# Production edge & API stack (synthetic example)
+services:
+  nginx-edge:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - api-gateway
+
+  api-gateway:
+    image: ghcr.io/example/api-gateway:2.4.0
+    restart: unless-stopped
+    environment:
+      APP_ENV: "production"
+      LISTEN_ADDR: "0.0.0.0:8080"
+      DB_HOST: "postgres"
+      REDIS_URL: "redis://redis-cache:6379/0"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
+"#
+        .to_string();
+        handle_sftp_editor_loaded(
+            &app,
+            &mut state.borrow_mut(),
+            "self-test-ssh",
+            &rpath,
+            synthetic_yaml,
+        );
+        snap("19b_sftp_code_editor.bmp")?;
+        sftp_editor_close_now(&app, &mut state.borrow_mut());
+    }
 
     {
         let mut s = state.borrow_mut();
@@ -15242,9 +15350,167 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // 8g-split. Multi-Pane Split View (2x2) + Broadcast Command bar (v0.3.0 showcase)
+    {
+        let pane_specs: [(&str, &str, &str, &[u8]); 4] = [
+            (
+                "web-prod-01",
+                "192.0.2.11",
+                "ops",
+                b"\x1b[1;32mops@web-prod-01\x1b[0m:\x1b[1;34m~\x1b[0m$ systemctl is-active nginx\r\n\x1b[1;32mactive (running)\x1b[0m\r\nMemory: 48.2M (peak: 64.0M)\r\nUptime: 42d 7h  load: 0.14\r\n\x1b[1;32mops@web-prod-01\x1b[0m:\x1b[1;34m~\x1b[0m$ ",
+            ),
+            (
+                "api-prod-02",
+                "192.0.2.12",
+                "ops",
+                b"\x1b[1;32mops@api-prod-02\x1b[0m:\x1b[1;34m~\x1b[0m$ docker ps\r\nNAMES          STATUS\r\napi-gateway    Up 14d (healthy)\r\nworker-queue   Up 14d (healthy)\r\nredis-cache    Up 14d (healthy)\r\n\x1b[1;32mops@api-prod-02\x1b[0m:\x1b[1;34m~\x1b[0m$ ",
+            ),
+            (
+                "db-primary",
+                "198.51.100.20",
+                "ops",
+                b"\x1b[1;32mops@db-primary\x1b[0m:\x1b[1;34m~\x1b[0m$ pg_isready\r\n127.0.0.1:5432 - \x1b[1;32maccepting\x1b[0m\r\nReplica   | State | Lag\r\ndb-rep-01 | sync  | 0 B\r\n\x1b[1;32mops@db-primary\x1b[0m:\x1b[1;34m~\x1b[0m$ ",
+            ),
+            (
+                "core-sw-01",
+                "203.0.113.10",
+                "netops",
+                b"core-sw-01#show ip bgp sum\r\nRouter ID 203.0.113.10, AS 65100\r\nNeighbor       AS  PfxRcd\r\n198.51.100.1  65001   128\r\n203.0.113.1   65002    64\r\ncore-sw-01#",
+            ),
+        ];
+
+        let mut pane_ids = Vec::new();
+        let rt_handle = state.borrow().rt().handle().clone();
+        {
+            let mut s = state.borrow_mut();
+            s.toasts.clear();
+            sync_toast_model(&app, &s);
+            for (i, (name, host, user, _)) in pane_specs.iter().enumerate() {
+                let mut ts = AppDataStore::blank_session("ssh");
+                ts.id = format!("self-test-split-sess-{i}");
+                ts.name = (*name).to_string();
+                ts.host = (*host).to_string();
+                ts.username = (*user).to_string();
+                ts.port = 22;
+                let tid = format!("self-test-split-{i}");
+                let eng = TerminalEngine::new(&rt_handle, 64, 18);
+                let sftp = SftpTabState::new(&ts, user);
+                s.tabs.push(TabRuntime {
+                    tab_id: tid.clone(),
+                    session: ts,
+                    status_kind: 2,
+                    status_label: "Connected".to_string(),
+                    security_info: format!("Pinned ssh-ed25519 ({host}:22)"),
+                    backend: TabBackend::Ssh(SshTabState {
+                        engine: eng,
+                        handle: None,
+                        events: None,
+                        log_path: None,
+                        recording: false,
+                        recording_mode: SessionLogMode::AuditWithTimestamps,
+                        last_rendered_gen: u64::MAX,
+                        last_pane_phys: (0, 0),
+                        last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
+                        selection: None,
+                        selection_anchor: None,
+                        last_term_click: None,
+                        dragging: false,
+                        drag_pointer_norm: None,
+                        last_auto_scroll_at: std::time::Instant::now(),
+                        saved_password: Zeroizing::new(String::new()),
+                        reconnect_attempts: 0,
+                        next_reconnect_at: None,
+                        reconnect_blocked: false,
+                        tunnels: Vec::new(),
+                        sftp,
+                    }),
+                });
+                pane_ids.push(tid);
+            }
+            select_tab_internal(&app, &mut s, 0);
+            enter_split_view(&app, &mut s, pane_ids.clone());
+            toggle_broadcast_bar(&app, &mut s);
+            // Selektif: 3 server Linux masuk Broadcast (amber BC), core-sw-01 dikecualikan.
+            s.broadcast.selected_tab_ids.clear();
+            for tid in pane_ids.iter().take(3) {
+                s.broadcast.selected_tab_ids.insert(tid.clone());
+            }
+            sync_broadcast_props(&app, &s);
+            sync_split_ui(&app, &mut s, false);
+            s.toasts.clear();
+            sync_toast_model(&app, &s);
+        }
+        app.set_broadcast_cmd_text("uptime && df -h /".into());
+
+        // Warm-up layout pass agar stage_w / stage_h terukur nyata dengan Split View + Broadcast terbuka.
+        {
+            use slint::platform::WindowAdapter;
+            on_ui_frame_tick(&app, &mut state.borrow_mut());
+            window.request_redraw();
+            let mut dummy = vec![Rgb8Pixel::new(0, 0, 0); 1600 * 950];
+            window.draw_if_needed(|r| {
+                r.render(&mut dummy, 1600);
+            });
+        }
+
+        // Resize engine tiap pane ke dimensi 2x2 nyata lalu isi output sintetik agar wrap presisi.
+        {
+            let mut s = state.borrow_mut();
+            let scale = 1.25_f32;
+            for (slot_idx, (_, _, _, bytes)) in pane_specs.iter().enumerate() {
+                let (pw, ph) = split_pane_phys_for_slot(&app, &s, slot_idx);
+                let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(pw, ph, scale);
+                let tid = pane_ids[slot_idx].as_str();
+                let engine_opt = s.tabs.iter().find(|t| t.tab_id == tid).and_then(|t| match &t.backend {
+                    TabBackend::Ssh(ssh) => Some(Arc::clone(&ssh.engine)),
+                    _ => None,
+                });
+                if let Some(eng) = engine_opt {
+                    eng.resize(cols, rows);
+                    s.rt().block_on(async {
+                        eng.feed_bytes_async(bytes).await;
+                        eng.flush().await;
+                    });
+                }
+                if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) =
+                    s.tabs.iter_mut().find(|t| t.tab_id == tid)
+                {
+                    ssh.last_rendered_gen = u64::MAX;
+                    ssh.last_pane_phys = (0, 0);
+                }
+            }
+            s.force_ssh_redraw = true;
+            s.toasts.clear();
+            sync_toast_model(&app, &s);
+        }
+        snap("31_split_view_broadcast.bmp")?;
+
+        {
+            let mut s = state.borrow_mut();
+            s.broadcast.open = false;
+            s.broadcast.selected_tab_ids.clear();
+            sync_broadcast_props(&app, &s);
+            app.set_broadcast_cmd_text("".into());
+            s.split.active = false;
+            s.split.pane_tab_ids.clear();
+            s.split.exiting_until = None;
+            s.split.zoomed_tab_id = None;
+            sync_split_ui(&app, &mut s, false);
+            while !s.tabs.is_empty() {
+                let last = s.tabs.len() - 1;
+                close_tab_internal(&app, &mut s, last);
+            }
+        }
+    }
+
     // 9. Mode Terang (Light Mode) + modal Sesi Baru dalam Mode Terang
     app.invoke_toggle_ui_theme();
     assert!(app.global::<Theme>().get_light_mode());
+    {
+        let mut s = state.borrow_mut();
+        s.toasts.clear();
+        sync_toast_model(&app, &s);
+    }
     snap("09_light_mode.bmp")?;
     app.invoke_open_new_session_editor();
     snap("11_light_modal.bmp")?;

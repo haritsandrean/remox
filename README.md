@@ -19,17 +19,24 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 ### SSH Terminal Workspace (Dark Theme)
 ![SSH Terminal Dark Mode](docs/screenshots/ssh-terminal-dark.png)
 
+### Multi-Pane Split View & Broadcast
+![Multi-Pane Split View and Broadcast](docs/screenshots/split-view-broadcast.png)
+
 ### Dual-Pane SFTP Client
 ![SFTP Dual-Pane Workspace](docs/screenshots/sftp-dual-pane.png)
+
+### SFTP Quick Edit (Syntax-Highlighted Code Editor)
+![SFTP Syntax-Highlighted Code Editor](docs/screenshots/sftp-code-editor.png)
 
 ### Session Workspace (Light Theme)
 ![Workspace Light Mode](docs/screenshots/workspace-light-mode.png)
 
 ## Features
 
-- **Session & Workspace Management:** Folder organization, Favorites, Recent Connections on the Welcome Screen, live search, Quick Connect, Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), centralized Settings (`Ctrl+,` / `Cmd+,`), dark and light themes, split terminal views, focus mode, and workspace tab recovery.
-- **SSH, Telnet & Serial/COM:** GPU/software terminal emulator powered by `alacritty_terminal`, SSH ProxyJump / bastion chaining (`-J`, up to 3 hops), live SSH Port Forwarding (`-L`, `-R`, `-D` SOCKS5), multi-tab Broadcast Command, optional session logging, root/device elevation (`sudo`, `su`, `enable`), Telnet/network device auto-login, per-session OpenSSH `-o` algorithm overrides (`KexAlgorithms`, `HostKeyAlgorithms`, `Ciphers`, `MACs`), keyboard-interactive/MFA prompts, and SSH agent forwarding (`-A`).
-- **Integrated Dual-Pane SFTP:** Side-by-side local (`This PC`) and remote panes over the active SSH connection, interactive breadcrumbs, drag-and-drop and recursive directory upload/download queue, Quick View / Edit text editor (`Ctrl+S` / `Cmd+S`), Follow Terminal CWD, and privilege switching (`sudo`/`su`).
+- **Session & Workspace Management:** Folder organization, Favorites, Recent Connections on the Welcome Screen, live search, Quick Connect, Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), centralized Settings (`Ctrl+,` / `Cmd+,`), dark and neutral light themes with animated titlebar toggle, focus mode, workspace tab recovery, and a **3-mode Skia renderer** (`Balanced`, `GPU` OpenGL/Metal, and `Low RAM` software mode for RDP).
+- **Multi-Pane Split View & Broadcast:** Animated 2–6 pane terminal splitting (`Auto`, `Columns`, `Rows`, and `Main + Stack` presets) with pane zoom/restore, per-pane Broadcast (`BC`) target toggles, and dual Broadcast modes (`Command` bar and `Live` keystroke sync with safety highlight borders).
+- **SSH, Telnet & Serial/COM:** Subpixel-crisp terminal emulator powered by `alacritty_terminal` with content-aware selection, SSH ProxyJump / bastion chaining (`-J`, up to 3 hops), live SSH Port Forwarding (`-L`, `-R`, `-D` SOCKS5), session logging in **Audit (with timestamps)** and **Network Clean** (strips Cisco/switch `--More--` pagers and timestamps) modes, root/device elevation (`sudo`, `su`, `enable`), Telnet/network device auto-login, per-session OpenSSH `-o` algorithm overrides (`KexAlgorithms`, `HostKeyAlgorithms`, `Ciphers`, `MACs`), keyboard-interactive/MFA prompts, and SSH agent forwarding (`-A`).
+- **Integrated Dual-Pane SFTP & Code Editor:** Side-by-side local (`This PC`) and remote panes over the active SSH connection, interactive breadcrumbs, drag-and-drop and recursive directory upload/download queue, syntax-highlighted **Quick Edit** code editor (`Ctrl+S` / `Cmd+S`, `Ctrl+F` / `Cmd+F`, fullscreen `F11`, line numbers, word wrap), Follow Terminal CWD, and privilege switching (`sudo`/`su`).
 - **Native RDP Client:** Embedded IronRDP tab with clipboard sync, dynamic display resizing, TOFU certificate pinning (`rdp_known_certs.json`), local `.\username` workgroup resolution, and local drive redirection (`RDPDR`).
 - **Native VNC Client:** RFB 3.3–5.0 (Raw, CopyRect, RRE, Tight, TightPNG, ZRLE), RealVNC `RA2`/`RA2_256` encryption with signature/fingerprint verification (`vnc_known_hosts.json`), `VeNCrypt`, Apple ARD, scaling modes (`Fit`, `Actual`, `Remote`), Send Keys, and two-way clipboard.
 - **Encrypted Credential Vault & Migration:** Master-password encrypted `vault.dat` with configurable inactivity auto-lock timeout, in-place credential editing, delete confirmation with session usage tracking, password visibility toggle, profile storage under `%USERPROFILE%\.netshell\` (Windows) or `~/.netshell/` (macOS/Linux), plus JSON import/export and SecureCRT / MobaXterm session import.
@@ -150,7 +157,7 @@ Prebuilt **Windows x64** (`.exe` installer and portable `.zip`) and **macOS arm6
   ```
 - **macOS (`.app` & `.dmg`):** must be run on macOS (Darwin):
   ```bash
-  ./tools/package_macos.sh 0.1.0-beta.1
+  ./tools/package_macos.sh 0.3.0
   ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) if you would like to test on macOS or contribute improvements.
