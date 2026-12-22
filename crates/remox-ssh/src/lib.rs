@@ -1,6 +1,7 @@
 //! Engine terminal `alacritty_terminal` dan klien SSH asinkron berbasis `russh`.
 
 pub mod client;
+pub mod local;
 pub mod logger;
 pub mod serial;
 pub mod sftp;
@@ -12,6 +13,10 @@ pub use client::{
     build_preferred_algorithms, looks_like_password_prompt_at_end, verify_known_host_entry,
     HostKeyCheck, HostKeyDecision, MfaPromptItem, SshAuth, SshCommand, SshConnectConfig, SshError,
     SshEvent, SshSessionHandle, SshState,
+};
+pub use local::{
+    detect_available_shells, parse_wsl_list_output, LocalConnectConfig, LocalEvent,
+    LocalSessionHandle, LocalShellInfo,
 };
 pub use logger::{AnsiStripper, SessionLogMode, SessionLogger};
 pub use serial::{

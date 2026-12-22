@@ -8,6 +8,7 @@ license.workspace = true
 alacritty_terminal = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+portable-pty = { workspace = true }
 remox-core = { path = "../remox-core" }
 remox-storage = { path = "../remox-storage" }
 russh = { workspace = true }

@@ -1,7 +1,7 @@
 import { ListView, ScrollView, VerticalBox } from "std-widgets.slint";
 import {
     Theme, RemoxButton, RemoxIconButton, RemoxInput, RemoxTextArea, ThemeCheckBox, ThemeSwitch,
-    CredRow, MfaPromptRow, PaletteRow, CtxMenuItem, KbdChip, QuitSessionRow,
+    CredRow, MfaPromptRow, PaletteRow, LocalShellRow, CtxMenuItem, KbdChip, QuitSessionRow,
     JumpHostOption, TunnelRuleRow
 } from "theme.slint";
 
@@ -2646,6 +2646,132 @@ export component CredentialModal inherits ModalShell {
                     root.confirm-delete-id = "";
                     root.add-credential();
                 }
+            }
+        }
+    }
+}
+
+export component LocalTerminalModal inherits ModalShell {
+    heading: "Local Terminal";
+    card-width: 520px;
+    has-icon: true;
+    header-icon: @image-url("../assets/icons/terminal.svg");
+
+    in property <[LocalShellRow]> shells: [];
+    in-out property <string> cwd: "";
+
+    callback launch-shell(string);
+    callback browse-cwd();
+    callback refresh-shells();
+
+    VerticalLayout {
+        spacing: 10px;
+
+        Text {
+            text: "Open an ephemeral local shell tab using your installed shells (never saved to sessions.json).";
+            color: Theme.faint;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        if root.shells.length == 0 : Rectangle {
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            height: 52px;
+            Text {
+                text: "No supported local shells were detected.";
+                color: Theme.muted;
+                font-size: 12.5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.shells.length > 0 : ListView {
+            height: min(240px, root.shells.length * 52px);
+            for sh in root.shells : Rectangle {
+                height: 48px;
+                background: row-ta.has-hover ? Theme.accent-tint : Theme.surface;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: row-ta.has-hover ? Theme.accent : Theme.border;
+                row-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.launch-shell(sh.id); }
+                }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    Image {
+                        width: 16px;
+                        height: 16px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/terminal.svg");
+                        colorize: Theme.accent2;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: sh.label;
+                            color: Theme.text;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: sh.description;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    Text {
+                        text: sh.program;
+                        color: Theme.faint;
+                        font-family: Theme.mono-font;
+                        font-size: 10.5px;
+                        max-width: 165px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 34px;
+            spacing: 8px;
+            RemoxInput {
+                text <=> root.cwd;
+                placeholder-text: "Starting directory (optional, defaults to home)";
+                font-family: Theme.mono-font;
+            }
+            RemoxButton {
+                text: "Browse...";
+                height: 34px;
+                clicked => { root.browse-cwd(); }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line-soft; }
+
+        HorizontalLayout {
+            height: 34px;
+            alignment: space-between;
+            RemoxButton {
+                text: "Refresh";
+                has-icon: true;
+                icon: @image-url("../assets/icons/refresh.svg");
+                clicked => { root.refresh-shells(); }
+            }
+            RemoxButton {
+                text: "Close";
+                clicked => { root.close-requested(); }
             }
         }
     }

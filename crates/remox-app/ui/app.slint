@@ -3,17 +3,17 @@ import {
     Theme, RemoxButton, RemoxIconButton, RemoxThemeToggle, RemoxInput, ThemeSwitch, KbdChip,
     SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
     SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow,
-    SplitPaneSlot, SplitCandidateRow
+    SplitPaneSlot, SplitCandidateRow, LocalShellRow
 } from "theme.slint";
 export {
     Theme, SidebarSessionRow, CredRow, SnippetRow, TabItemRow, BroadcastTargetRow, MfaPromptRow, ToastRow, PaletteRow, CtxMenuItem,
     SftpFileRow, SftpCrumb, SftpTransferRow, QuitSessionRow, JumpHostOption, TunnelRuleRow, RecentSessionRow,
-    SplitPaneSlot, SplitCandidateRow
+    SplitPaneSlot, SplitCandidateRow, LocalShellRow
 }
 import {
     QuickConnectModal, SessionEditorModal, VaultUnlockModal, CredentialModal, HostKeyModal,
     MfaModal, PasteReviewModal, ImportModal, AboutModal, SettingsModal, FolderActionModal,
-    CommandPaletteModal, ContextMenuOverlay, QuitConfirmModal
+    CommandPaletteModal, ContextMenuOverlay, QuitConfirmModal, LocalTerminalModal
 } from "modals.slint";
 import { SftpWorkspace, SftpAccessModal, SftpPromptModal, SftpFileEditorModal } from "sftp.slint";
 
@@ -451,6 +451,9 @@ export component AppWindow inherits Window {
 
     // Modal visibility
     in-out property <bool> show-quick-connect: false;
+    in-out property <bool> show-local-terminal-modal: false;
+    in-out property <[LocalShellRow]> local-shell-rows: [];
+    in-out property <string> local-cwd-input: "";
     in-out property <bool> show-session-editor: false;
     in-out property <bool> show-vault-modal: false;
     in-out property <bool> show-cred-modal: false;
@@ -689,6 +692,10 @@ export component AppWindow inherits Window {
     callback toggle-favorite(string);
     callback open-session(string);
     callback open-new-session-editor();
+    callback open-local-terminal-modal();
+    callback launch-local-shell(string);
+    callback browse-local-cwd();
+    callback refresh-local-shells();
     callback open-edit-session-editor(string);
     callback toggle-credentials-drawer();
     callback restore-workspace();
@@ -1250,6 +1257,16 @@ export component AppWindow inherits Window {
                                 tooltip: root.is-macos ? "Quick connect (Cmd+Shift+Q)" : "Quick connect (Ctrl+Shift+Q)";
                                 hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                 clicked => { root.show-quick-connect = true; }
+                            }
+                            RemoxIconButton {
+                                width: 36px;
+                                height: 36px;
+                                bordered: true;
+                                icon: @image-url("../assets/icons/terminal.svg");
+                                icon-size: 16px;
+                                tooltip: "Local terminal";
+                                hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                clicked => { root.open-local-terminal-modal(); }
                             }
                         }
 
@@ -2501,6 +2518,13 @@ export component AppWindow inherits Window {
                                         has-icon: true;
                                         icon: @image-url("../assets/icons/bolt.svg");
                                         clicked => { root.show-quick-connect = true; }
+                                    }
+                                    RemoxButton {
+                                        text: "Local terminal";
+                                        height: 36px;
+                                        has-icon: true;
+                                        icon: @image-url("../assets/icons/terminal.svg");
+                                        clicked => { root.open-local-terminal-modal(); }
                                     }
                                     RemoxButton {
                                         text: "Import / Export .netshell";
@@ -4590,6 +4614,16 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    LocalTerminalModal {
+        open: root.show-local-terminal-modal;
+        shells: root.local-shell-rows;
+        cwd <=> root.local-cwd-input;
+        close-requested => { root.show-local-terminal-modal = false; }
+        launch-shell(sid) => { root.launch-local-shell(sid); }
+        browse-cwd => { root.browse-local-cwd(); }
+        refresh-shells => { root.refresh-local-shells(); }
     }
 
     QuitConfirmModal {

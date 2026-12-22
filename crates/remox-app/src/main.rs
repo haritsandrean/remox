@@ -32,12 +32,13 @@ use remox_rdp::{
     RdpKeyChord, RdpSessionHandle, RdpState,
 };
 use remox_ssh::{
-    list_available_serial_ports, sanitize_entry_name, validate_sudo_account, HostKeyCheck,
-    HostKeyDecision, MfaPromptItem, SerialConnectConfig, SerialEvent, SerialSessionHandle,
-    SessionLogMode, SessionLogger, SftpAccessMode, SftpEntry, SftpEvent, SftpSessionHandle, SshAuth,
-    SshConnectConfig, SshEvent, SshSessionHandle, SshState, TelnetConnectConfig, TelnetEvent,
-    TelnetSessionHandle, TerminalEngine, TerminalSnapshot, TransferProgress, TunnelStatusUpdate,
-    MAX_QUICK_EDIT_BYTES,
+    detect_available_shells, list_available_serial_ports, sanitize_entry_name,
+    validate_sudo_account, HostKeyCheck, HostKeyDecision, LocalConnectConfig, LocalEvent,
+    LocalSessionHandle, LocalShellInfo, MfaPromptItem, SerialConnectConfig, SerialEvent,
+    SerialSessionHandle, SessionLogMode, SessionLogger, SftpAccessMode, SftpEntry, SftpEvent,
+    SftpSessionHandle, SshAuth, SshConnectConfig, SshEvent, SshSessionHandle, SshState,
+    TelnetConnectConfig, TelnetEvent, TelnetSessionHandle, TerminalEngine, TerminalSnapshot,
+    TransferProgress, TunnelStatusUpdate, MAX_QUICK_EDIT_BYTES,
 };
 use remox_vault::CredentialVault;
 use remox_vnc::{
@@ -199,6 +200,7 @@ enum TerminalTransport {
     Ssh(SshSessionHandle),
     Telnet(TelnetSessionHandle),
     Serial(SerialSessionHandle),
+    Local(LocalSessionHandle),
 }
 
 impl TerminalTransport {
@@ -207,6 +209,7 @@ impl TerminalTransport {
             Self::Ssh(h) => h.send_bytes(bytes),
             Self::Telnet(h) => h.send_bytes(bytes),
             Self::Serial(h) => h.send_bytes(bytes),
+            Self::Local(h) => h.send_bytes(bytes),
         }
     }
 
@@ -215,6 +218,7 @@ impl TerminalTransport {
             Self::Ssh(h) => h.resize(cols, rows),
             Self::Telnet(h) => h.resize(cols, rows),
             Self::Serial(_) => {}
+            Self::Local(h) => h.resize(cols, rows),
         }
     }
 
@@ -223,6 +227,7 @@ impl TerminalTransport {
             Self::Ssh(h) => h.set_logging(target),
             Self::Telnet(h) => h.set_logging(target),
             Self::Serial(h) => h.set_logging(target),
+            Self::Local(h) => h.set_logging(target),
         }
     }
 
@@ -231,6 +236,7 @@ impl TerminalTransport {
             Self::Ssh(h) => h.close(),
             Self::Telnet(h) => h.close(),
             Self::Serial(h) => h.close(),
+            Self::Local(h) => h.close(),
         }
     }
 
@@ -246,6 +252,7 @@ enum TerminalEventRx {
     Ssh(mpsc::UnboundedReceiver<SshEvent>),
     Telnet(mpsc::UnboundedReceiver<TelnetEvent>),
     Serial(mpsc::UnboundedReceiver<SerialEvent>),
+    Local(mpsc::UnboundedReceiver<LocalEvent>),
 }
 
 #[derive(Clone)]
@@ -319,6 +326,7 @@ struct SshTabState {
     reconnect_blocked: bool,
     tunnels: Vec<LiveTunnelState>,
     sftp: SftpTabState,
+    local_shell_cfg: Option<LocalConnectConfig>,
 }
 
 struct RdpTabState {
@@ -747,6 +755,7 @@ struct AppState {
     split_slots_model: Rc<VecModel<SplitPaneSlot>>,
     sftp_editor: SftpEditorState,
     se_tunnels: Vec<PortForwardRule>,
+    local_shells: Vec<LocalShellInfo>,
 }
 
 fn shutdown_tokio_runtime_bounded(rt: tokio::runtime::Runtime, timeout: Duration) {
@@ -975,6 +984,7 @@ fn init_app_runtime(
         split_slots_model,
         sftp_editor: SftpEditorState::default(),
         se_tunnels: Vec::new(),
+        local_shells: Vec::new(),
     }));
 
     refresh_all_ui_models(app, &state.borrow());
@@ -1417,6 +1427,11 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let id = pid.as_str();
             if let Some(sid) = id.strip_prefix("session:") {
                 app.invoke_open_session(sid.into());
+            } else if let Some(shell_id) = id.strip_prefix("local:") {
+                let mut s = st.borrow_mut();
+                open_local_terminal_tab(&app, &mut s, shell_id, None);
+            } else if id == "action:local_terminal" {
+                app.invoke_open_local_terminal_modal();
             } else if id == "action:new_session" {
                 app.invoke_open_new_session_editor();
             } else if id == "action:quick_connect" {
@@ -2280,6 +2295,63 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             open_session_in_new_tab(&app, &mut s, sess, None);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_open_local_terminal_modal(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            ensure_local_shells(&mut s);
+            refresh_local_shells_model(&app, &s);
+            app.set_show_local_terminal_modal(true);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_refresh_local_shells(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let mut s = st.borrow_mut();
+            s.local_shells = detect_available_shells();
+            refresh_local_shells_model(&app, &s);
+            let count = s.local_shells.len();
+            push_toast(
+                &app,
+                &mut s,
+                "info",
+                format!("Detected {count} local shell(s)."),
+            );
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_browse_local_cwd(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            if let Some(dir) = pick_folder("Select starting directory") {
+                app.set_local_cwd_input(dir.to_string_lossy().as_ref().into());
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_launch_local_shell(move |shell_id| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let cwd_raw = app.get_local_cwd_input().to_string();
+            let cwd_opt = if cwd_raw.trim().is_empty() {
+                None
+            } else {
+                Some(cwd_raw.trim())
+            };
+            app.set_show_local_terminal_modal(false);
+            let mut s = st.borrow_mut();
+            open_local_terminal_tab(&app, &mut s, shell_id.as_str(), cwd_opt);
         });
     }
 
@@ -5399,6 +5471,45 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                         }
                     }
                 }
+                Some(TerminalEventRx::Local(rx)) => {
+                    let mut drained = Vec::new();
+                    while let Ok(ev) = rx.try_recv() {
+                        drained.push(ev);
+                    }
+                    for ev in drained {
+                        match ev {
+                            LocalEvent::StateChanged(st) => {
+                                let (kind, label) = match st {
+                                    SshState::Connecting => (1, "Starting".to_string()),
+                                    SshState::Connected => (2, "Connected".to_string()),
+                                    SshState::Disconnected => (0, "Exited".to_string()),
+                                    SshState::Failed => (3, "Failed".to_string()),
+                                };
+                                tab.status_kind = kind;
+                                tab.status_label = label;
+                                tab_model_dirty = true;
+                                sidebar_status_dirty = true;
+                            }
+                            LocalEvent::Error(err) => {
+                                write_terminal_error_banner(
+                                    &ssh.engine,
+                                    "Local Terminal Error",
+                                    &err,
+                                    "Check the shell executable and click Reconnect.",
+                                );
+                                pending_toasts.push(("err", err.clone()));
+                                status_msg = Some(err);
+                            }
+                            LocalEvent::Exited(code) => {
+                                let msg = match code {
+                                    Some(c) => format!("\r\n[Process exited with code {c}]\r\n"),
+                                    None => "\r\n[Process exited]\r\n".to_string(),
+                                };
+                                ssh.engine.try_feed_bytes(msg.as_bytes());
+                            }
+                        }
+                    }
+                }
                 None => {}
             }
             if ssh.next_reconnect_at.is_some_and(|dl| now >= dl) {
@@ -6531,6 +6642,7 @@ fn open_session_in_new_tab(
                 reconnect_blocked: false,
                 tunnels: Vec::new(),
                 sftp,
+                local_shell_cfg: None,
             }),
         });
     } else if ct == "telnet" {
@@ -6588,6 +6700,7 @@ fn open_session_in_new_tab(
                 reconnect_blocked: false,
                 tunnels: Vec::new(),
                 sftp,
+                local_shell_cfg: None,
             }),
         });
     } else if is_rdp {
@@ -6723,6 +6836,7 @@ fn open_session_in_new_tab(
                 reconnect_blocked: false,
                 tunnels: ssh_tunnels,
                 sftp,
+                local_shell_cfg: None,
             }),
         });
     }
@@ -6731,6 +6845,115 @@ fn open_session_in_new_tab(
     sync_workspace_tabs(&mut s.store, &s.tabs, new_idx);
     select_tab_internal(app, s, new_idx);
     refresh_sidebar_model(app, s);
+}
+
+fn ensure_local_shells(s: &mut AppState) {
+    if s.local_shells.is_empty() {
+        s.local_shells = detect_available_shells();
+    }
+}
+
+fn refresh_local_shells_model(app: &AppWindow, s: &AppState) {
+    let rows: Vec<LocalShellRow> = s
+        .local_shells
+        .iter()
+        .map(|sh| LocalShellRow {
+            id: sh.id.as_str().into(),
+            label: sh.label.as_str().into(),
+            description: sh.description.as_str().into(),
+            program: sh.program.as_str().into(),
+        })
+        .collect();
+    app.set_local_shell_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+fn open_local_terminal_tab(
+    app: &AppWindow,
+    s: &mut AppState,
+    shell_id: &str,
+    cwd_override: Option<&str>,
+) {
+    ensure_local_shells(s);
+    let Some(shell) = s.local_shells.iter().find(|sh| sh.id == shell_id).cloned() else {
+        push_toast(
+            app,
+            s,
+            "err",
+            format!("Local shell '{shell_id}' was not found."),
+        );
+        return;
+    };
+
+    let tab_id = Uuid::new_v4().to_string();
+    let mut sess = AppDataStore::blank_session("local");
+    sess.id = format!("local-{tab_id}");
+    sess.name = shell.label.clone();
+    sess.host = shell.program.clone();
+    sess.port = 0;
+
+    let scale = app.window().scale_factor().max(0.5);
+    s.scale_factor = scale;
+    let (sw, sh) = stage_physical_size_or_fallback(app, scale, 640.0, 400.0);
+    s.last_ssh_phys = (sw, sh);
+    let (cols, rows) = s.term_renderer.grid_dimensions_for_pixels(sw, sh, scale);
+    s.last_ssh_grid = (cols, rows);
+    let engine = TerminalEngine::new(s.rt().handle(), cols, rows);
+
+    let cwd = cwd_override
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let local_cfg = LocalConnectConfig {
+        label: shell.label.clone(),
+        program: shell.program.clone(),
+        args: shell.args.clone(),
+        cwd,
+        cols: u16::try_from(cols.clamp(2, u16::MAX as usize)).unwrap_or(80),
+        rows: u16::try_from(rows.clamp(2, u16::MAX as usize)).unwrap_or(24),
+        log_file: None,
+        log_timestamps: s.store.log_timestamps_enabled(),
+        log_mode: None,
+    };
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let handle = LocalSessionHandle::start(local_cfg.clone(), Arc::clone(&engine), ev_tx);
+    let sftp = SftpTabState::new(&sess, "");
+    s.tabs.push(TabRuntime {
+        tab_id,
+        session: sess,
+        status_kind: 1,
+        status_label: "Starting".to_string(),
+        security_info: format!("Local shell ({})", shell.program),
+        backend: TabBackend::Ssh(SshTabState {
+            engine,
+            handle: Some(TerminalTransport::Local(handle)),
+            events: Some(TerminalEventRx::Local(ev_rx)),
+            recording: false,
+            recording_mode: SessionLogMode::from_timestamps(s.store.log_timestamps_enabled()),
+            log_path: None,
+            last_rendered_gen: u64::MAX,
+            last_pane_phys: (0, 0),
+            last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
+            selection: None,
+            selection_anchor: None,
+            last_term_click: None,
+            dragging: false,
+            drag_pointer_norm: None,
+            last_auto_scroll_at: std::time::Instant::now(),
+            saved_password: Zeroizing::new(String::new()),
+            reconnect_attempts: 0,
+            next_reconnect_at: None,
+            reconnect_blocked: false,
+            tunnels: Vec::new(),
+            sftp,
+            local_shell_cfg: Some(local_cfg),
+        }),
+    });
+
+    let new_idx = s.tabs.len() - 1;
+    sync_workspace_tabs(&mut s.store, &s.tabs, new_idx);
+    select_tab_internal(app, s, new_idx);
+    app.invoke_focus_active_stage();
+    app.set_status_text(format!("Opened local terminal: {}", shell.label).into());
 }
 
 fn build_ssh_auth(store: &AppDataStore, sess: &Session, pw: Zeroizing<String>) -> SshAuth {
@@ -7022,6 +7245,25 @@ fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
         _ => None,
     };
     let ct = sess.conn_type.to_ascii_lowercase();
+    if ct == "local" {
+        let Some(tab_mut) = s.tabs.get_mut(idx) else { return; };
+        if let TabBackend::Ssh(ssh) = &mut tab_mut.backend {
+            if let Some(old_h) = ssh.handle.take() {
+                old_h.close();
+            }
+            if let Some(mut cfg) = ssh.local_shell_cfg.clone() {
+                cfg.cols = u16::try_from(cols.clamp(2, u16::MAX as usize)).unwrap_or(80);
+                cfg.rows = u16::try_from(rows.clamp(2, u16::MAX as usize)).unwrap_or(24);
+                let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                let new_h = LocalSessionHandle::start(cfg, Arc::clone(&ssh.engine), ev_tx);
+                ssh.handle = Some(TerminalTransport::Local(new_h));
+                ssh.events = Some(TerminalEventRx::Local(ev_rx));
+                tab_mut.status_kind = 1;
+                tab_mut.status_label = "Starting".to_string();
+            }
+        }
+        return;
+    }
     let ssh_cfg = if ct != "telnet" && ct != "serial" {
         Some(build_ssh_connect_config(&s.store, &sess, &pw, existing_log.clone(), cols, rows))
     } else {
@@ -7291,7 +7533,7 @@ fn close_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
 fn sync_workspace_tabs(store: &mut AppDataStore, tabs: &[TabRuntime], active: usize) {
     store.workspace.sessions = tabs
         .iter()
-        .filter(|t| !t.session.id.is_empty())
+        .filter(|t| !t.session.id.is_empty() && t.session.conn_type != "local")
         .map(|t| t.session.id.clone())
         .collect();
     store.workspace.active = active;
@@ -8206,6 +8448,7 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
     let is_macos = cfg!(target_os = "macos");
     let mut rows: Vec<PaletteRow> = Vec::new();
     let actions = [
+        ("action:local_terminal", "New Local Terminal", "PowerShell, CMD, Git Bash, WSL, Zsh, Bash", "action"),
         ("action:new_session", "New session", if is_macos { "Cmd+T" } else { "Ctrl+Shift+T" }, "action"),
         ("action:quick_connect", "Quick connect", if is_macos { "Cmd+Shift+Q" } else { "Ctrl+Shift+Q" }, "action"),
         ("action:settings", "Settings / Preferences", if is_macos { "Cmd+," } else { "Ctrl+," }, "action"),
@@ -8246,6 +8489,17 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         }
         if rows.len() >= 18 {
             break;
+        }
+    }
+    for sh in &s.local_shells {
+        let hay = format!("{} {} local terminal shell", sh.label, sh.description).to_ascii_lowercase();
+        if !q.is_empty() && hay.contains(&q) {
+            rows.push(PaletteRow {
+                id: format!("local:{}", sh.id).into(),
+                title: format!("Local: {}", sh.label).into(),
+                subtitle: sh.description.as_str().into(),
+                kind: "action".into(),
+            });
         }
     }
     for (id, title, sub, kind) in actions {
@@ -8940,6 +9194,8 @@ fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
         app.set_show_session_editor(false);
     } else if app.get_show_quick_connect() {
         app.set_show_quick_connect(false);
+    } else if app.get_show_local_terminal_modal() {
+        app.set_show_local_terminal_modal(false);
     } else if app.get_show_import_modal() {
         app.set_show_import_modal(false);
     } else if app.get_show_settings_modal() {
@@ -14844,6 +15100,7 @@ fn run_gui_self_test(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 reconnect_blocked: false,
                 tunnels: Vec::new(),
                 sftp,
+                local_shell_cfg: None,
             }),
         });
         s.toasts.clear();
@@ -15357,6 +15614,7 @@ volumes:
                     reconnect_blocked: i == 2,
                     tunnels: Vec::new(),
                     sftp,
+                    local_shell_cfg: None,
                 }),
             });
         }
@@ -15478,6 +15736,7 @@ volumes:
                         reconnect_blocked: false,
                         tunnels: Vec::new(),
                         sftp,
+                        local_shell_cfg: None,
                     }),
                 });
             }
@@ -15578,6 +15837,7 @@ volumes:
                         reconnect_blocked: false,
                         tunnels: Vec::new(),
                         sftp,
+                        local_shell_cfg: None,
                     }),
                 });
                 pane_ids.push(tid);
@@ -15744,6 +16004,7 @@ mod ui_tests {
                 reconnect_blocked: false,
                 tunnels: Vec::new(),
                 sftp,
+                local_shell_cfg: None,
             }),
         }];
         assert_eq!(find_open_serial_tab_index(&tabs, "com3"), Some(0));
@@ -15894,6 +16155,7 @@ mod ui_tests {
                     reconnect_blocked: false,
                     tunnels: Vec::new(),
                     sftp,
+                    local_shell_cfg: None,
                 }),
             }
         };

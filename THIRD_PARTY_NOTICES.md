@@ -34,6 +34,7 @@ Versions and SPDX license expressions below are taken from crate metadata resolv
 | `schannel` | 0.1.30 | `MIT` |
 | `fernet` | 0.2.2 | `MPL-2.0` |
 | `serialport` | 4.10.1 | `MPL-2.0` |
+| `portable-pty` | 0.9.0 | `MIT` |
 | `arboard` | 3.7.0 | `MIT OR Apache-2.0` |
 | `flate2` | 1.1.11 | `MIT OR Apache-2.0` |
 | `zune-jpeg` | 0.5.15 | `MIT OR Apache-2.0 OR Zlib` |
