@@ -73,6 +73,14 @@ enum LocalCommand {
     Close,
 }
 
+/// Periksa apakah nama distro WSL adalah distro internal Docker Desktop (bukan distro kerja pengguna).
+pub fn is_internal_wsl_distro(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "docker-desktop" | "docker-desktop-data"
+    )
+}
+
 /// Urai keluaran `wsl.exe -l -q` yang dapat berupa UTF-16LE (bawaan Windows) atau UTF-8.
 pub fn parse_wsl_list_output(raw: &[u8]) -> Vec<String> {
     if raw.is_empty() {
@@ -212,7 +220,7 @@ pub fn detect_available_shells() -> Vec<LocalShellInfo> {
         if wsl_path.is_file() {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let distros = std::process::Command::new(&wsl_path)
+            let raw_distros = std::process::Command::new(&wsl_path)
                 .args(["-l", "-q"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -221,7 +229,13 @@ pub fn detect_available_shells() -> Vec<LocalShellInfo> {
                 .map(|o| parse_wsl_list_output(&o.stdout))
                 .unwrap_or_default();
 
-            if distros.is_empty() {
+            let distros: Vec<String> = raw_distros
+                .iter()
+                .filter(|d| !is_internal_wsl_distro(d))
+                .cloned()
+                .collect();
+
+            if distros.is_empty() && raw_distros.is_empty() {
                 shells.push(LocalShellInfo {
                     id: "wsl".to_string(),
                     label: "WSL (Default)".to_string(),
@@ -569,6 +583,16 @@ mod tests {
             parse_wsl_list_output(utf8),
             vec!["Ubuntu-24.04", "Alpine"]
         );
+    }
+
+    #[test]
+    fn filter_internal_wsl_distros_excludes_docker_desktop() {
+        assert!(is_internal_wsl_distro("docker-desktop"));
+        assert!(is_internal_wsl_distro("Docker-Desktop-Data"));
+        assert!(is_internal_wsl_distro("  docker-desktop "));
+        assert!(!is_internal_wsl_distro("Ubuntu"));
+        assert!(!is_internal_wsl_distro("Ubuntu-24.04"));
+        assert!(!is_internal_wsl_distro("Debian"));
     }
 
     #[test]

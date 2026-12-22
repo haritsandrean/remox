@@ -204,7 +204,7 @@ impl AppDataStore {
     pub fn blank_session(proto: &str) -> Session {
         let lower = proto.trim().to_ascii_lowercase();
         let normalized_proto = match lower.as_str() {
-            "rdp" | "telnet" | "serial" | "vnc" => lower,
+            "rdp" | "telnet" | "serial" | "vnc" | "local" => lower,
             _ => "ssh".to_string(),
         };
         let default_port = match normalized_proto.as_str() {
@@ -212,6 +212,7 @@ impl AppDataStore {
             "telnet" => 23,
             "serial" => 9600,
             "vnc" => 5900,
+            "local" => 0,
             _ => 22,
         };
         Session {

@@ -298,6 +298,446 @@ component SplitPaneTile inherits Rectangle {
     }
 }
 
+component CompactStatusPill inherits Rectangle {
+    in property <int> status-kind: 0;
+    in property <string> status-label: "Idle";
+    height: 24px;
+    border-radius: 12px;
+    background: root.status-kind == 2 ? Theme.green-tint
+        : root.status-kind == 1 ? Theme.amber-tint
+        : root.status-kind == 3 ? Theme.red-tint
+        : Theme.surface;
+    animate background { duration: Theme.motion-fast; easing: ease-out; }
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 10px;
+        spacing: 6px;
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.status-kind == 2 ? Theme.green
+                : root.status-kind == 1 ? Theme.amber
+                : root.status-kind == 3 ? Theme.red
+                : Theme.faint;
+            drop-shadow-blur: root.status-kind == 2 ? 6px : 0px;
+            drop-shadow-color: Theme.green;
+        }
+        Text {
+            text: root.status-label;
+            color: root.status-kind == 2 ? Theme.green
+                : root.status-kind == 1 ? Theme.amber
+                : root.status-kind == 3 ? Theme.red
+                : Theme.muted;
+            font-size: 11.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SessionToolbarControls inherits HorizontalLayout {
+    in property <bool> show-host: true;
+    in property <bool> is-macos: false;
+    in property <string> active-tab-host: "";
+    in property <string> active-tab-proto: "SSH";
+    in property <bool> active-tab-is-desktop: false;
+    in property <bool> active-tab-is-vnc: false;
+    in property <bool> active-tab-vnc-view-only: false;
+    in property <string> vnc-scaling-mode: "fit";
+    in property <bool> rdp-smart-sizing: true;
+    in property <int> active-tab-status-kind: 0;
+    in property <string> active-tab-status-label: "Idle";
+    in property <bool> active-tab-recording: false;
+    in property <string> active-tab-recording-label: "";
+    in property <bool> sftp-open: false;
+    in property <bool> split-active: false;
+    in property <int> split-pane-count: 0;
+    in property <bool> split-popover-open: false;
+    in property <bool> broadcast-open: false;
+    in property <bool> broadcast-live-mode: false;
+    in property <bool> broadcast-paused: false;
+    in property <int> broadcast-selected-count: 0;
+    in property <bool> find-open: false;
+    in property <bool> settings-open: false;
+    in property <bool> focus-mode: false;
+
+    callback toggle-sftp-mode();
+    callback toggle-split-view();
+    callback toggle-split-popover();
+    callback toggle-broadcast();
+    callback toggle-find();
+    callback toggle-active-recording();
+    callback toggle-settings();
+    callback toggle-vnc-view-only();
+    callback toggle-rdp-smart-sizing();
+    callback open-rdp-keys-menu(length, length);
+    callback reconnect-active-tab();
+    callback toggle-focus-mode();
+    callback set-tip(bool, string, length, length);
+
+    spacing: 3px;
+    alignment: end;
+
+    if root.show-host : Text {
+        text: root.active-tab-host;
+        color: Theme.faint;
+        font-size: 11px;
+        font-family: Theme.mono-font;
+        vertical-alignment: center;
+        overflow: elide;
+        max-width: 160px;
+    }
+
+    CompactStatusPill {
+        y: (parent.height - self.height) / 2;
+        status-kind: root.active-tab-status-kind;
+        status-label: root.active-tab-status-label;
+    }
+
+    if root.active-tab-proto == "SSH" : Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 26px;
+        preferred-width: sw-row.preferred-width + 4px;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.surface;
+
+        sw-row := HorizontalLayout {
+            padding: 2px;
+            spacing: 2px;
+
+            Rectangle {
+                height: 20px;
+                preferred-width: st-t.preferred-width + 14px;
+                border-radius: 5px;
+                background: !root.sftp-open ? Theme.accent-tint : transparent;
+                border-width: !root.sftp-open ? 1px : 0px;
+                border-color: Theme.accent;
+                st-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { if (root.sftp-open) { root.toggle-sftp-mode(); } }
+                }
+                st-t := HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 4px;
+                    Image {
+                        width: 12px; height: 12px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/terminal.svg");
+                        colorize: !root.sftp-open ? Theme.accent2 : Theme.muted;
+                    }
+                    Text {
+                        text: "Terminal";
+                        color: !root.sftp-open ? Theme.text : Theme.muted;
+                        font-size: 11px;
+                        font-weight: !root.sftp-open ? 600 : 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 20px;
+                preferred-width: sf-t.preferred-width + 14px;
+                border-radius: 5px;
+                background: root.sftp-open ? Theme.accent-tint : transparent;
+                border-width: root.sftp-open ? 1px : 0px;
+                border-color: Theme.accent;
+                sf-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { if (!root.sftp-open) { root.toggle-sftp-mode(); } }
+                }
+                sf-t := HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 4px;
+                    Image {
+                        width: 12px; height: 12px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/folder.svg");
+                        colorize: root.sftp-open ? Theme.accent2 : Theme.muted;
+                    }
+                    Text {
+                        text: "SFTP";
+                        color: root.sftp-open ? Theme.text : Theme.muted;
+                        font-size: 11px;
+                        font-weight: root.sftp-open ? 600 : 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.active-tab-is-desktop && !root.sftp-open : Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 26px;
+        preferred-width: sp-pill-row.preferred-width;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: root.split-active ? Theme.accent : Theme.border;
+        background: root.split-active
+            ? Theme.accent-tint
+            : (sp-main-ta.has-hover || sp-drop-ta.has-hover ? Theme.surface2 : Theme.surface);
+        animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+        sp-pill-row := HorizontalLayout {
+            spacing: 0px;
+
+            Rectangle {
+                preferred-width: sp-main-inner.preferred-width;
+                height: parent.height;
+                sp-main-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-split-view(); }
+                    changed has-hover => {
+                        root.set-tip(
+                            self.has-hover,
+                            root.split-active ? "Exit Split View" : "Split terminal tabs (2-6 panes)",
+                            self.absolute-position.x + self.width / 2,
+                            self.absolute-position.y + self.height + 6px
+                        );
+                    }
+                }
+                sp-main-inner := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 6px;
+                    spacing: 5px;
+                    Image {
+                        width: 12px;
+                        height: 12px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/grid.svg");
+                        colorize: root.split-active ? Theme.accent2 : Theme.muted;
+                    }
+                    Text {
+                        text: root.split-active
+                            ? ("Split (" + root.split-pane-count + ")")
+                            : "Split";
+                        color: root.split-active ? Theme.text : (sp-main-ta.has-hover ? Theme.text : Theme.muted);
+                        font-size: 11px;
+                        font-weight: root.split-active ? 600 : 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                background: root.split-active ? Theme.accent.transparentize(0.55) : Theme.border;
+            }
+
+            Rectangle {
+                width: 22px;
+                height: parent.height;
+                sp-drop-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-split-popover(); }
+                    changed has-hover => {
+                        root.set-tip(
+                            self.has-hover,
+                            "Choose Split layout & panes",
+                            self.absolute-position.x + self.width / 2,
+                            self.absolute-position.y + self.height + 6px
+                        );
+                    }
+                }
+                Image {
+                    width: 11px;
+                    height: 11px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("../assets/icons/chevron-down.svg");
+                    colorize: root.split-popover-open || root.split-active ? Theme.accent2 : Theme.muted;
+                }
+            }
+        }
+    }
+
+    if !root.active-tab-is-desktop && !root.sftp-open : Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 26px;
+        preferred-width: bc-pill-row.preferred-width;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: root.broadcast-open
+            ? ((root.broadcast-live-mode && !root.broadcast-paused) ? Theme.amber : Theme.accent)
+            : Theme.border;
+        background: root.broadcast-open
+            ? ((root.broadcast-live-mode && !root.broadcast-paused) ? Theme.amber-tint : Theme.accent-tint)
+            : (bc-pill-ta.has-hover ? Theme.surface2 : Theme.surface);
+        animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+
+        bc-pill-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggle-broadcast(); }
+            changed has-hover => {
+                root.set-tip(
+                    self.has-hover,
+                    root.is-macos ? "Broadcast command to SSH tabs (Cmd+Shift+B)" : "Broadcast command to SSH tabs (Ctrl+Shift+B)",
+                    self.absolute-position.x + self.width / 2,
+                    self.absolute-position.y + self.height + 6px
+                );
+            }
+        }
+
+        bc-pill-row := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 5px;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 3px;
+                background: root.broadcast-open ? Theme.amber : Theme.faint;
+            }
+            Text {
+                text: root.broadcast-open
+                    ? ("Broadcast (" + root.broadcast-selected-count + ")")
+                    : "Broadcast";
+                color: root.broadcast-open ? Theme.text : (bc-pill-ta.has-hover ? Theme.text : Theme.muted);
+                font-size: 11px;
+                font-weight: root.broadcast-open ? 600 : 500;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if !root.active-tab-is-desktop && !root.sftp-open : RemoxIconButton {
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../assets/icons/search.svg");
+        active: root.find-open;
+        tooltip: root.is-macos ? "Find in terminal (Cmd+F)" : "Find in terminal (Ctrl+Shift+F)";
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+        clicked => { root.toggle-find(); }
+    }
+    if !root.active-tab-is-desktop : RemoxIconButton {
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../assets/icons/rec.svg");
+        icon-size: 13px;
+        danger-active: root.active-tab-recording;
+        tooltip: root.active-tab-recording ? root.active-tab-recording-label + " (click to stop)" : "Record session log";
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+        clicked => { root.toggle-active-recording(); }
+    }
+    if !root.active-tab-is-desktop && !root.sftp-open : RemoxIconButton {
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../assets/icons/settings.svg");
+        active: root.settings-open;
+        tooltip: "Terminal settings";
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+        clicked => { root.toggle-settings(); }
+    }
+    if root.active-tab-is-vnc : Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: 44px;
+        height: 24px;
+        border-radius: 7px;
+        background: root.active-tab-vnc-view-only ? Theme.accent-tint : (vo-ta.has-hover ? Theme.panel : transparent);
+        border-width: 1px;
+        border-color: root.active-tab-vnc-view-only ? Theme.amber : Theme.border;
+        Text {
+            text: "View";
+            color: root.active-tab-vnc-view-only ? Theme.amber : Theme.muted;
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        vo-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggle-vnc-view-only(); }
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.set-tip(
+                        true,
+                        root.active-tab-vnc-view-only ? "View-only mode: ON (click for interactive)" : "View-only mode: OFF (click to lock input)",
+                        self.absolute-position.x + self.width / 2,
+                        self.absolute-position.y + self.height + 6px
+                    );
+                } else {
+                    root.set-tip(false, "", 0px, 0px);
+                }
+            }
+        }
+    }
+    if root.active-tab-is-desktop : Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: root.active-tab-is-vnc && root.vnc-scaling-mode == "remote" ? 44px : 36px;
+        height: 24px;
+        border-radius: 7px;
+        property <bool> scale-active: root.active-tab-is-vnc ? (root.vnc-scaling-mode != "actual") : root.rdp-smart-sizing;
+        background: self.scale-active ? Theme.accent-tint : (fit-ta.has-hover ? Theme.panel : transparent);
+        border-width: 1px;
+        border-color: self.scale-active ? Theme.accent2 : Theme.border;
+        Text {
+            text: root.active-tab-is-vnc
+                ? (root.vnc-scaling-mode == "remote" ? "Auto" : (root.vnc-scaling-mode == "actual" ? "1:1" : "Fit"))
+                : (root.rdp-smart-sizing ? "Fit" : "1:1");
+            color: parent.scale-active ? Theme.accent2 : Theme.muted;
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        fit-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggle-rdp-smart-sizing(); }
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.set-tip(
+                        true,
+                        root.active-tab-is-vnc
+                            ? (root.vnc-scaling-mode == "remote"
+                                ? "Scaling: Resize remote desktop (click to cycle)"
+                                : (root.vnc-scaling-mode == "actual"
+                                    ? "Scaling: Actual 1:1 size (click to cycle)"
+                                    : "Scaling: Fit to window (click to cycle)"))
+                            : (root.rdp-smart-sizing
+                                ? "Smart sizing: Fit (click for 1:1)"
+                                : "Actual size: 1:1 (click for Smart sizing)"),
+                        self.absolute-position.x + self.width / 2,
+                        self.absolute-position.y + self.height + 6px
+                    );
+                } else {
+                    root.set-tip(false, "", 0px, 0px);
+                }
+            }
+        }
+    }
+    if root.active-tab-is-desktop : RemoxIconButton {
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../assets/icons/keyboard.svg");
+        tooltip: "Send keys & clipboard";
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+        clicked => {
+            root.open-rdp-keys-menu(max(12px, self.absolute-position.x - 160px), self.absolute-position.y + self.height + 6px);
+        }
+    }
+    RemoxIconButton {
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../assets/icons/refresh.svg");
+        tooltip: "Reconnect";
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+        clicked => { root.reconnect-active-tab(); }
+    }
+    RemoxIconButton {
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../assets/icons/focus.svg");
+        active: root.focus-mode;
+        tooltip: "Focus mode";
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+        clicked => { root.toggle-focus-mode(); }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Remox";
     icon: @image-url("../assets/remox-icon.png");
@@ -431,6 +871,8 @@ export component AppWindow inherits Window {
     in-out property <string> status-text: "Ready. Select a profile in the sidebar or click Quick Connect.";
     in-out property <string> renderer-badge: "Balanced (Skia)";
     in-out property <string> renderer-pref: "balanced";
+    in-out property <string> toolbar-layout: "inline"; // inline | hud-top | hud-bottom | two-row
+    in-out property <bool> toolbar-collapsed: false;
     in-out property <bool> ssh-cursor-visible: false;
     in-out property <length> ssh-cursor-x: 0px;
     in-out property <length> ssh-cursor-y: 0px;
@@ -751,6 +1193,8 @@ export component AppWindow inherits Window {
     callback close-ctx();
     callback apply-reduced-motion-changed(bool);
     callback set-renderer-pref(string);
+    callback set-toolbar-layout(string);
+    callback toggle-toolbar-collapsed();
     callback open-vault-or-creds();
     callback vault-modal-closed();
     callback open-command-palette();
@@ -1764,7 +2208,8 @@ export component AppWindow inherits Window {
 
                         island-rect := Rectangle {
                             property <color> island-bg: Theme.light-mode ? Theme.surface : Theme.panel;
-                            property <bool> tabs-overflow: tab-row.preferred-width > (island-rect.width - right-tools-box.width - 24px) || tab-flick.content-x < -1px;
+                            property <length> right-reserve: (root.toolbar-layout == "inline" || root.toolbar-layout == "two-row") ? right-tools-box.width : 0px;
+                            property <bool> tabs-overflow: tab-row.preferred-width > (island-rect.width - self.right-reserve - 24px) || tab-flick.content-x < -1px;
                             height: 46px;
                             background: island-bg;
                             border-radius: 13px;
@@ -1978,413 +2423,158 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Toolbar sesi kanan (Host monospace + status pill + ikon 30x30)
+                            // Toolbar sesi kanan (mode inline & tombol toggle mode two-row)
                             right-tools-box := Rectangle {
+                                property <bool> shown: root.toolbar-layout == "inline" || root.toolbar-layout == "two-row";
+                                visible: self.shown;
                                 horizontal-stretch: 0;
-                                width: right-tools.preferred-width;
+                                width: self.shown ? right-tools.preferred-width : 0px;
                                 height: 100%;
 
-                            right-tools := HorizontalLayout {
-                                x: 0px;
-                                y: 0px;
-                                width: 100%;
-                                height: 100%;
-                                spacing: 3px;
-                                alignment: end;
+                                right-tools := HorizontalLayout {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 100%;
+                                    height: 100%;
+                                    spacing: 4px;
+                                    alignment: end;
 
-                                Text {
-                                    text: root.active-tab-host;
-                                    color: Theme.faint;
-                                    font-size: 11px;
-                                    font-family: Theme.mono-font;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    max-width: 160px;
-                                }
-
-                                // Status Pill
-                                Rectangle {
-                                    height: 24px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 12px;
-                                    background: root.active-tab-status-kind == 2 ? Theme.green-tint
-                                        : root.active-tab-status-kind == 1 ? Theme.amber-tint
-                                        : root.active-tab-status-kind == 3 ? Theme.red-tint
-                                        : Theme.surface;
-                                    animate background { duration: Theme.motion-fast; easing: ease-out; }
-                                    HorizontalLayout {
-                                        padding-left: 9px;
-                                        padding-right: 10px;
-                                        spacing: 6px;
-                                        Rectangle {
-                                            width: 7px;
-                                            height: 7px;
-                                            y: (parent.height - self.height) / 2;
-                                            border-radius: 4px;
-                                            background: root.active-tab-status-kind == 2 ? Theme.green
-                                                : root.active-tab-status-kind == 1 ? Theme.amber
-                                                : root.active-tab-status-kind == 3 ? Theme.red
-                                                : Theme.faint;
-                                            drop-shadow-blur: root.active-tab-status-kind == 2 ? 6px : 0px;
-                                            drop-shadow-color: Theme.green;
-                                        }
-                                        Text {
-                                            text: root.active-tab-status-label;
-                                            color: root.active-tab-status-kind == 2 ? Theme.green
-                                                : root.active-tab-status-kind == 1 ? Theme.amber
-                                                : root.active-tab-status-kind == 3 ? Theme.red
-                                                : Theme.muted;
-                                            font-size: 11.5px;
-                                            font-weight: 500;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-
-                                // Switcher Terminal / SFTP
-                                if root.active-tab-proto == "SSH" : Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    height: 26px;
-                                    preferred-width: sw-row.preferred-width + 4px;
-                                    border-radius: 7px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
-                                    background: Theme.surface;
-
-                                    sw-row := HorizontalLayout {
-                                        padding: 2px;
-                                        spacing: 2px;
-
-                                        Rectangle {
-                                            height: 20px;
-                                            preferred-width: st-t.preferred-width + 14px;
-                                            border-radius: 5px;
-                                            background: !root.sftp-open ? Theme.accent-tint : transparent;
-                                            border-width: !root.sftp-open ? 1px : 0px;
-                                            border-color: Theme.accent;
-                                            st-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { if (root.sftp-open) { root.toggle-sftp-mode(); } }
-                                            }
-                                            st-t := HorizontalLayout {
-                                                padding-left: 6px;
-                                                padding-right: 6px;
-                                                spacing: 4px;
-                                                Image {
-                                                    width: 12px; height: 12px;
-                                                    y: (parent.height - self.height) / 2;
-                                                    source: @image-url("../assets/icons/terminal.svg");
-                                                    colorize: !root.sftp-open ? Theme.accent2 : Theme.muted;
-                                                }
-                                                Text {
-                                                    text: "Terminal";
-                                                    color: !root.sftp-open ? Theme.text : Theme.muted;
-                                                    font-size: 11px;
-                                                    font-weight: !root.sftp-open ? 600 : 500;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                        }
-
-                                        Rectangle {
-                                            height: 20px;
-                                            preferred-width: sf-t.preferred-width + 14px;
-                                            border-radius: 5px;
-                                            background: root.sftp-open ? Theme.accent-tint : transparent;
-                                            border-width: root.sftp-open ? 1px : 0px;
-                                            border-color: Theme.accent;
-                                            sf-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { if (!root.sftp-open) { root.toggle-sftp-mode(); } }
-                                            }
-                                            sf-t := HorizontalLayout {
-                                                padding-left: 6px;
-                                                padding-right: 6px;
-                                                spacing: 4px;
-                                                Image {
-                                                    width: 12px; height: 12px;
-                                                    y: (parent.height - self.height) / 2;
-                                                    source: @image-url("../assets/icons/folder.svg");
-                                                    colorize: root.sftp-open ? Theme.accent2 : Theme.muted;
-                                                }
-                                                Text {
-                                                    text: "SFTP";
-                                                    color: root.sftp-open ? Theme.text : Theme.muted;
-                                                    font-size: 11px;
-                                                    font-weight: root.sftp-open ? 600 : 500;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Split View pill (1-click auto split + layout popover chevron)
-                                if !root.active-tab-is-desktop && !root.sftp-open : Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    height: 26px;
-                                    preferred-width: sp-pill-row.preferred-width;
-                                    border-radius: 7px;
-                                    border-width: 1px;
-                                    border-color: root.split-active ? Theme.accent : Theme.border;
-                                    background: root.split-active
-                                        ? Theme.accent-tint
-                                        : (sp-main-ta.has-hover || sp-drop-ta.has-hover ? Theme.surface2 : Theme.surface);
-                                    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
-
-                                    sp-pill-row := HorizontalLayout {
-                                        spacing: 0px;
-
-                                        Rectangle {
-                                            preferred-width: sp-main-inner.preferred-width;
-                                            height: parent.height;
-                                            sp-main-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.toggle-split-view(); }
-                                                changed has-hover => {
-                                                    root.set-tip(
-                                                        self.has-hover,
-                                                        root.split-active ? "Exit Split View" : "Split terminal tabs (2-6 panes)",
-                                                        self.absolute-position.x + self.width / 2,
-                                                        self.absolute-position.y + self.height + 6px
-                                                    );
-                                                }
-                                            }
-                                            sp-main-inner := HorizontalLayout {
-                                                padding-left: 8px;
-                                                padding-right: 6px;
-                                                spacing: 5px;
-                                                Image {
-                                                    width: 12px;
-                                                    height: 12px;
-                                                    y: (parent.height - self.height) / 2;
-                                                    source: @image-url("../assets/icons/grid.svg");
-                                                    colorize: root.split-active ? Theme.accent2 : Theme.muted;
-                                                }
-                                                Text {
-                                                    text: root.split-active
-                                                        ? ("Split (" + root.split-pane-count + ")")
-                                                        : "Split";
-                                                    color: root.split-active ? Theme.text : (sp-main-ta.has-hover ? Theme.text : Theme.muted);
-                                                    font-size: 11px;
-                                                    font-weight: root.split-active ? 600 : 500;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                        }
-
-                                        Rectangle {
-                                            width: 1px;
-                                            height: 14px;
-                                            y: (parent.height - self.height) / 2;
-                                            background: root.split-active ? Theme.accent.transparentize(0.55) : Theme.border;
-                                        }
-
-                                        Rectangle {
-                                            width: 22px;
-                                            height: parent.height;
-                                            sp-drop-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.split-popover-open = !root.split-popover-open; }
-                                                changed has-hover => {
-                                                    root.set-tip(
-                                                        self.has-hover,
-                                                        "Choose Split layout & panes",
-                                                        self.absolute-position.x + self.width / 2,
-                                                        self.absolute-position.y + self.height + 6px
-                                                    );
-                                                }
-                                            }
-                                            Image {
-                                                width: 11px;
-                                                height: 11px;
-                                                x: (parent.width - self.width) / 2;
-                                                y: (parent.height - self.height) / 2;
-                                                source: @image-url("../assets/icons/chevron-down.svg");
-                                                colorize: root.split-popover-open || root.split-active ? Theme.accent2 : Theme.muted;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if !root.active-tab-is-desktop && !root.sftp-open : Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    height: 26px;
-                                    preferred-width: bc-pill-row.preferred-width;
-                                    border-radius: 7px;
-                                    border-width: 1px;
-                                    border-color: root.broadcast-open
-                                        ? ((root.broadcast-live-mode && !root.broadcast-paused) ? Theme.amber : Theme.accent)
-                                        : Theme.border;
-                                    background: root.broadcast-open
-                                        ? ((root.broadcast-live-mode && !root.broadcast-paused) ? Theme.amber-tint : Theme.accent-tint)
-                                        : (bc-pill-ta.has-hover ? Theme.surface2 : Theme.surface);
-                                    animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
-
-                                    bc-pill-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.toggle-broadcast(); }
-                                        changed has-hover => {
-                                            root.set-tip(
-                                                self.has-hover,
-                                                root.is-macos ? "Broadcast command to SSH tabs (Cmd+Shift+B)" : "Broadcast command to SSH tabs (Ctrl+Shift+B)",
-                                                self.absolute-position.x + self.width / 2,
-                                                self.absolute-position.y + self.height + 6px
-                                            );
-                                        }
+                                    if root.toolbar-layout == "inline" && !root.toolbar-collapsed : SessionToolbarControls {
+                                        show-host: true;
+                                        is-macos: root.is-macos;
+                                        active-tab-host: root.active-tab-host;
+                                        active-tab-proto: root.active-tab-proto;
+                                        active-tab-is-desktop: root.active-tab-is-desktop;
+                                        active-tab-is-vnc: root.active-tab-is-vnc;
+                                        active-tab-vnc-view-only: root.active-tab-vnc-view-only;
+                                        vnc-scaling-mode: root.vnc-scaling-mode;
+                                        rdp-smart-sizing: root.rdp-smart-sizing;
+                                        active-tab-status-kind: root.active-tab-status-kind;
+                                        active-tab-status-label: root.active-tab-status-label;
+                                        active-tab-recording: root.active-tab-recording;
+                                        active-tab-recording-label: root.active-tab-recording-label;
+                                        sftp-open: root.sftp-open;
+                                        split-active: root.split-active;
+                                        split-pane-count: root.split-pane-count;
+                                        split-popover-open: root.split-popover-open;
+                                        broadcast-open: root.broadcast-open;
+                                        broadcast-live-mode: root.broadcast-live-mode;
+                                        broadcast-paused: root.broadcast-paused;
+                                        broadcast-selected-count: root.broadcast-selected-count;
+                                        find-open: root.find-open;
+                                        settings-open: root.settings-open;
+                                        focus-mode: root.focus-mode;
+                                        toggle-sftp-mode => { root.toggle-sftp-mode(); }
+                                        toggle-split-view => { root.toggle-split-view(); }
+                                        toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
+                                        toggle-broadcast => { root.toggle-broadcast(); }
+                                        toggle-find => { root.find-open = !root.find-open; }
+                                        toggle-active-recording => { root.toggle-active-recording(); }
+                                        toggle-settings => { root.settings-open = !root.settings-open; }
+                                        toggle-vnc-view-only => { root.toggle-vnc-view-only(); }
+                                        toggle-rdp-smart-sizing => { root.toggle-rdp-smart-sizing(); }
+                                        open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
+                                        reconnect-active-tab => { root.reconnect-active-tab(); }
+                                        toggle-focus-mode => { root.toggle-focus-mode(); }
+                                        set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                     }
 
-                                    bc-pill-row := HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        spacing: 5px;
-                                        Rectangle {
-                                            width: 6px;
-                                            height: 6px;
-                                            y: (parent.height - self.height) / 2;
-                                            border-radius: 3px;
-                                            background: root.broadcast-open ? Theme.amber : Theme.faint;
-                                        }
-                                        Text {
-                                            text: root.broadcast-open
-                                                ? ("Broadcast (" + root.broadcast-selected-count + ")")
-                                                : "Broadcast";
-                                            color: root.broadcast-open ? Theme.text : (bc-pill-ta.has-hover ? Theme.text : Theme.muted);
-                                            font-size: 11px;
-                                            font-weight: root.broadcast-open ? 600 : 500;
-                                            vertical-alignment: center;
-                                        }
+                                    if root.toolbar-layout == "inline" && root.toolbar-collapsed : CompactStatusPill {
+                                        y: (parent.height - self.height) / 2;
+                                        status-kind: root.active-tab-status-kind;
+                                        status-label: root.active-tab-status-label;
+                                    }
+
+                                    if root.toolbar-layout == "inline" : RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 26px;
+                                        height: 26px;
+                                        bordered: true;
+                                        icon: root.toolbar-collapsed
+                                            ? @image-url("../assets/icons/chevron-left.svg")
+                                            : @image-url("../assets/icons/chevron-right.svg");
+                                        icon-size: 12px;
+                                        tooltip: root.toolbar-collapsed ? "Expand session toolbar" : "Collapse session toolbar";
+                                        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        clicked => { root.toggle-toolbar-collapsed(); }
+                                    }
+
+                                    if root.toolbar-layout == "two-row" : RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 28px;
+                                        height: 26px;
+                                        bordered: true;
+                                        active: !root.toolbar-collapsed;
+                                        icon: root.toolbar-collapsed
+                                            ? @image-url("../assets/icons/chevron-down.svg")
+                                            : @image-url("../assets/icons/arrow-up.svg");
+                                        icon-size: 12px;
+                                        tooltip: root.toolbar-collapsed ? "Show toolbar row" : "Hide toolbar row";
+                                        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        clicked => { root.toggle-toolbar-collapsed(); }
                                     }
                                 }
-                                if !root.active-tab-is-desktop && !root.sftp-open : RemoxIconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: @image-url("../assets/icons/search.svg");
-                                    active: root.find-open;
-                                    tooltip: root.is-macos ? "Find in terminal (Cmd+F)" : "Find in terminal (Ctrl+Shift+F)";
-                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                                    clicked => { root.find-open = !root.find-open; }
-                                }
-                                if !root.active-tab-is-desktop : RemoxIconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: @image-url("../assets/icons/rec.svg");
-                                    icon-size: 13px;
-                                    danger-active: root.active-tab-recording;
-                                    tooltip: root.active-tab-recording ? root.active-tab-recording-label + " (click to stop)" : "Record session log";
-                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                                    clicked => { root.toggle-active-recording(); }
-                                }
-                                if !root.active-tab-is-desktop && !root.sftp-open : RemoxIconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: @image-url("../assets/icons/settings.svg");
-                                    active: root.settings-open;
-                                    tooltip: "Terminal settings";
-                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                                    clicked => { root.settings-open = !root.settings-open; }
-                                }
-                                if root.active-tab-is-vnc : Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    width: 44px;
-                                    height: 24px;
-                                    border-radius: 7px;
-                                    background: root.active-tab-vnc-view-only ? Theme.accent-tint : (vo-ta.has-hover ? Theme.panel : transparent);
-                                    border-width: 1px;
-                                    border-color: root.active-tab-vnc-view-only ? Theme.amber : Theme.border;
-                                    Text {
-                                        text: "View";
-                                        color: root.active-tab-vnc-view-only ? Theme.amber : Theme.muted;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    vo-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.toggle-vnc-view-only(); }
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.set-tip(
-                                                    true,
-                                                    root.active-tab-vnc-view-only ? "View-only mode: ON (click for interactive)" : "View-only mode: OFF (click to lock input)",
-                                                    self.absolute-position.x + self.width / 2,
-                                                    self.absolute-position.y + self.height + 6px
-                                                );
-                                            } else {
-                                                root.set-tip(false, "", 0px, 0px);
-                                            }
-                                        }
-                                    }
-                                }
-                                if root.active-tab-is-desktop : Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    width: root.active-tab-is-vnc && root.vnc-scaling-mode == "remote" ? 44px : 36px;
-                                    height: 24px;
-                                    border-radius: 7px;
-                                    property <bool> scale-active: root.active-tab-is-vnc ? (root.vnc-scaling-mode != "actual") : root.rdp-smart-sizing;
-                                    background: self.scale-active ? Theme.accent-tint : (fit-ta.has-hover ? Theme.panel : transparent);
-                                    border-width: 1px;
-                                    border-color: self.scale-active ? Theme.accent2 : Theme.border;
-                                    Text {
-                                        text: root.active-tab-is-vnc
-                                            ? (root.vnc-scaling-mode == "remote" ? "Auto" : (root.vnc-scaling-mode == "actual" ? "1:1" : "Fit"))
-                                            : (root.rdp-smart-sizing ? "Fit" : "1:1");
-                                        color: parent.scale-active ? Theme.accent2 : Theme.muted;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    fit-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.toggle-rdp-smart-sizing(); }
-                                        changed has-hover => {
-                                            if (self.has-hover) {
-                                                root.set-tip(
-                                                    true,
-                                                    root.active-tab-is-vnc
-                                                        ? (root.vnc-scaling-mode == "remote"
-                                                            ? "Scaling: Resize remote desktop (click to cycle)"
-                                                            : (root.vnc-scaling-mode == "actual"
-                                                                ? "Scaling: Actual 1:1 size (click to cycle)"
-                                                                : "Scaling: Fit to window (click to cycle)"))
-                                                        : (root.rdp-smart-sizing
-                                                            ? "Smart sizing: Fit (click for 1:1)"
-                                                            : "Actual size: 1:1 (click for Smart sizing)"),
-                                                    self.absolute-position.x + self.width / 2,
-                                                    self.absolute-position.y + self.height + 6px
-                                                );
-                                            } else {
-                                                root.set-tip(false, "", 0px, 0px);
-                                            }
-                                        }
-                                    }
-                                }
-                                if root.active-tab-is-desktop : RemoxIconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: @image-url("../assets/icons/keyboard.svg");
-                                    tooltip: "Send keys & clipboard";
-                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                                    clicked => {
-                                        root.open-rdp-keys-menu(max(12px, self.absolute-position.x - 160px), self.absolute-position.y + self.height + 6px);
-                                    }
-                                }
-                                RemoxIconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: @image-url("../assets/icons/refresh.svg");
-                                    tooltip: "Reconnect";
-                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                                    clicked => { root.reconnect-active-tab(); }
-                                }
-                                RemoxIconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: @image-url("../assets/icons/focus.svg");
-                                    active: root.focus-mode;
-                                    tooltip: "Focus mode";
-                                    hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                                    clicked => { root.toggle-focus-mode(); }
-                                }
-                            }
                             }
                         }
+                        }
+                    }
+
+                    // BARIS TOOLBAR KE-2 (mode two-row)
+                    if root.tabs.length > 0 && root.toolbar-layout == "two-row" && !root.toolbar-collapsed : VerticalLayout {
+                        height: 40px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-bottom: 4px;
+                        Rectangle {
+                            height: 36px;
+                            background: Theme.light-mode ? Theme.surface : Theme.panel;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: end;
+                                SessionToolbarControls {
+                                    show-host: true;
+                                    is-macos: root.is-macos;
+                                    active-tab-host: root.active-tab-host;
+                                    active-tab-proto: root.active-tab-proto;
+                                    active-tab-is-desktop: root.active-tab-is-desktop;
+                                    active-tab-is-vnc: root.active-tab-is-vnc;
+                                    active-tab-vnc-view-only: root.active-tab-vnc-view-only;
+                                    vnc-scaling-mode: root.vnc-scaling-mode;
+                                    rdp-smart-sizing: root.rdp-smart-sizing;
+                                    active-tab-status-kind: root.active-tab-status-kind;
+                                    active-tab-status-label: root.active-tab-status-label;
+                                    active-tab-recording: root.active-tab-recording;
+                                    active-tab-recording-label: root.active-tab-recording-label;
+                                    sftp-open: root.sftp-open;
+                                    split-active: root.split-active;
+                                    split-pane-count: root.split-pane-count;
+                                    split-popover-open: root.split-popover-open;
+                                    broadcast-open: root.broadcast-open;
+                                    broadcast-live-mode: root.broadcast-live-mode;
+                                    broadcast-paused: root.broadcast-paused;
+                                    broadcast-selected-count: root.broadcast-selected-count;
+                                    find-open: root.find-open;
+                                    settings-open: root.settings-open;
+                                    focus-mode: root.focus-mode;
+                                    toggle-sftp-mode => { root.toggle-sftp-mode(); }
+                                    toggle-split-view => { root.toggle-split-view(); }
+                                    toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
+                                    toggle-broadcast => { root.toggle-broadcast(); }
+                                    toggle-find => { root.find-open = !root.find-open; }
+                                    toggle-active-recording => { root.toggle-active-recording(); }
+                                    toggle-settings => { root.settings-open = !root.settings-open; }
+                                    toggle-vnc-view-only => { root.toggle-vnc-view-only(); }
+                                    toggle-rdp-smart-sizing => { root.toggle-rdp-smart-sizing(); }
+                                    open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
+                                    reconnect-active-tab => { root.reconnect-active-tab(); }
+                                    toggle-focus-mode => { root.toggle-focus-mode(); }
+                                    set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                }
+                            }
                         }
                     }
 
@@ -3569,6 +3759,99 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+
+                            // FLOATING HUD TOOLBAR (mode hud-top & hud-bottom)
+                            if root.tabs.length > 0 && (root.toolbar-layout == "hud-top" || root.toolbar-layout == "hud-bottom") : hud-box := Rectangle {
+                                property <bool> is-top: root.toolbar-layout == "hud-top";
+                                width: hud-inner.preferred-width + 16px;
+                                height: 36px;
+                                x: self.is-top || root.toolbar-collapsed
+                                    ? (parent.width - self.width - 12px)
+                                    : (parent.width - self.width) / 2;
+                                y: self.is-top
+                                    ? 10px
+                                    : (parent.height - self.height - 12px);
+                                border-radius: 18px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: (Theme.light-mode ? Theme.surface : Theme.panel).transparentize(0.06);
+                                drop-shadow-blur: 14px;
+                                drop-shadow-offset-y: self.is-top ? 4px : 2px;
+                                drop-shadow-color: Theme.light-mode ? #19233322 : #00000078;
+
+                                hud-inner := HorizontalLayout {
+                                    x: 8px;
+                                    y: 0px;
+                                    width: parent.width - 16px;
+                                    height: 100%;
+                                    spacing: 4px;
+                                    alignment: center;
+
+                                    if !root.toolbar-collapsed : SessionToolbarControls {
+                                        show-host: false;
+                                        is-macos: root.is-macos;
+                                        active-tab-host: root.active-tab-host;
+                                        active-tab-proto: root.active-tab-proto;
+                                        active-tab-is-desktop: root.active-tab-is-desktop;
+                                        active-tab-is-vnc: root.active-tab-is-vnc;
+                                        active-tab-vnc-view-only: root.active-tab-vnc-view-only;
+                                        vnc-scaling-mode: root.vnc-scaling-mode;
+                                        rdp-smart-sizing: root.rdp-smart-sizing;
+                                        active-tab-status-kind: root.active-tab-status-kind;
+                                        active-tab-status-label: root.active-tab-status-label;
+                                        active-tab-recording: root.active-tab-recording;
+                                        active-tab-recording-label: root.active-tab-recording-label;
+                                        sftp-open: root.sftp-open;
+                                        split-active: root.split-active;
+                                        split-pane-count: root.split-pane-count;
+                                        split-popover-open: root.split-popover-open;
+                                        broadcast-open: root.broadcast-open;
+                                        broadcast-live-mode: root.broadcast-live-mode;
+                                        broadcast-paused: root.broadcast-paused;
+                                        broadcast-selected-count: root.broadcast-selected-count;
+                                        find-open: root.find-open;
+                                        settings-open: root.settings-open;
+                                        focus-mode: root.focus-mode;
+                                        toggle-sftp-mode => { root.toggle-sftp-mode(); }
+                                        toggle-split-view => { root.toggle-split-view(); }
+                                        toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
+                                        toggle-broadcast => { root.toggle-broadcast(); }
+                                        toggle-find => { root.find-open = !root.find-open; }
+                                        toggle-active-recording => { root.toggle-active-recording(); }
+                                        toggle-settings => { root.settings-open = !root.settings-open; }
+                                        toggle-vnc-view-only => { root.toggle-vnc-view-only(); }
+                                        toggle-rdp-smart-sizing => { root.toggle-rdp-smart-sizing(); }
+                                        open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
+                                        reconnect-active-tab => { root.reconnect-active-tab(); }
+                                        toggle-focus-mode => { root.toggle-focus-mode(); }
+                                        set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                    }
+
+                                    if root.toolbar-collapsed : CompactStatusPill {
+                                        y: (parent.height - self.height) / 2;
+                                        status-kind: root.active-tab-status-kind;
+                                        status-label: root.active-tab-status-label;
+                                    }
+
+                                    RemoxIconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 24px;
+                                        height: 24px;
+                                        bordered: true;
+                                        icon: root.toolbar-collapsed
+                                            ? (hud-box.is-top
+                                                ? @image-url("../assets/icons/chevron-down.svg")
+                                                : @image-url("../assets/icons/arrow-up.svg"))
+                                            : (hud-box.is-top
+                                                ? @image-url("../assets/icons/arrow-up.svg")
+                                                : @image-url("../assets/icons/chevron-down.svg"));
+                                        icon-size: 11px;
+                                        tooltip: root.toolbar-collapsed ? "Expand toolbar HUD" : "Hide toolbar HUD";
+                                        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                                        clicked => { root.toggle-toolbar-collapsed(); }
+                                    }
+                                }
+                            }
                         }
 
                         // 3. PANEL KANAN: SESSION DETAILS (248px, Theme.panel, animated drawer)
@@ -4170,6 +4453,7 @@ export component AppWindow inherits Window {
         log-dir-text: root.log-dir-text;
         renderer-text: root.renderer-badge;
         renderer-pref <=> root.renderer-pref;
+        toolbar-layout <=> root.toolbar-layout;
         toggle-ui-theme => { root.toggle-ui-theme(); }
         cycle-terminal-theme => { root.cycle-terminal-theme(); }
         adjust-terminal-font(d) => { root.adjust-terminal-font(d); }
@@ -4182,6 +4466,7 @@ export component AppWindow inherits Window {
         browse-log-dir => { root.browse-log-dir(); }
         open-logs-dir => { root.open-session-logs(); }
         set-renderer-pref(p) => { root.set-renderer-pref(p); }
+        set-toolbar-layout(m) => { root.set-toolbar-layout(m); }
         close-requested => { root.show-settings-modal = false; }
     }
 

@@ -756,6 +756,7 @@ struct AppState {
     sftp_editor: SftpEditorState,
     se_tunnels: Vec<PortForwardRule>,
     local_shells: Vec<LocalShellInfo>,
+    pending_ensure_tab_visible: Option<usize>,
 }
 
 fn shutdown_tokio_runtime_bounded(rt: tokio::runtime::Runtime, timeout: Duration) {
@@ -854,6 +855,13 @@ fn init_app_runtime(
             }
         });
     app.set_renderer_pref(saved_pref.into());
+    let saved_toolbar = store
+        .settings
+        .toolbar_layout
+        .as_deref()
+        .map(normalize_toolbar_layout)
+        .unwrap_or("inline");
+    app.set_toolbar_layout(saved_toolbar.into());
     app.set_dpi_badge(format!("DPI: {:.0}%", initial_scale * 100.0).into());
     app.set_data_dir_display(data_dir.to_string_lossy().as_ref().into());
 
@@ -985,6 +993,7 @@ fn init_app_runtime(
         sftp_editor: SftpEditorState::default(),
         se_tunnels: Vec::new(),
         local_shells: Vec::new(),
+        pending_ensure_tab_visible: None,
     }));
 
     refresh_all_ui_models(app, &state.borrow());
@@ -1124,6 +1133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && s.active_mfa.is_none()
                 && s.mfa_queue.is_empty()
                 && s.pending_resize_deadline.is_none()
+                && s.pending_ensure_tab_visible.is_none()
                 && s.os_drop_flush_at.is_none()
                 && !app.get_show_sftp_editor_modal();
             s.tick_is_idle = idle_now;
@@ -1254,6 +1264,48 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             };
             app.set_status_text(msg.into());
             push_toast(&app, &mut s, "info", msg);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_toolbar_layout(move |layout| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let norm = normalize_toolbar_layout(&layout);
+            app.set_toolbar_layout(norm.into());
+            app.set_toolbar_collapsed(false);
+            let mut s = st.borrow_mut();
+            s.store.settings.toolbar_layout = Some(norm.to_string());
+            let _ = s.store.save_settings();
+            s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
+            s.pending_ensure_tab_visible = s.active_tab_idx;
+            let label = match norm {
+                "hud-top" => "Floating HUD (Top)",
+                "hud-bottom" => "Floating HUD (Bottom)",
+                "two-row" => "Two-Row Bar",
+                _ => "Inline (Collapsible)",
+            };
+            push_toast(
+                &app,
+                &mut s,
+                "info",
+                format!("Session toolbar layout: {label}."),
+            );
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_toggle_toolbar_collapsed(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let next = !app.get_toolbar_collapsed();
+            app.set_toolbar_collapsed(next);
+            app.set_split_popover_open(false);
+            let mut s = st.borrow_mut();
+            s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
+            s.pending_ensure_tab_visible = s.active_tab_idx;
         });
     }
 
@@ -1447,6 +1499,16 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 app.invoke_set_renderer_pref("software".into());
             } else if id == "action:renderer_gpu" {
                 app.invoke_set_renderer_pref("gpu".into());
+            } else if id == "action:toolbar_inline" {
+                app.invoke_set_toolbar_layout("inline".into());
+            } else if id == "action:toolbar_hud_top" {
+                app.invoke_set_toolbar_layout("hud-top".into());
+            } else if id == "action:toolbar_hud_bottom" {
+                app.invoke_set_toolbar_layout("hud-bottom".into());
+            } else if id == "action:toolbar_two_row" {
+                app.invoke_set_toolbar_layout("two-row".into());
+            } else if id == "action:toolbar_toggle_collapse" {
+                app.invoke_toggle_toolbar_collapsed();
             } else if id == "action:open_vault" {
                 app.invoke_open_vault_or_creds();
             } else if id == "action:import" {
@@ -5061,6 +5123,9 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 }
 
 fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
+    if let Some(idx) = s.pending_ensure_tab_visible.take() {
+        app.invoke_ensure_tab_visible(idx as i32);
+    }
     if s.window_center_attempts < 5 {
         if center_window_on_monitor(app) {
             s.window_center_attempts = u8::MAX;
@@ -6956,6 +7021,15 @@ fn open_local_terminal_tab(
     app.set_status_text(format!("Opened local terminal: {}", shell.label).into());
 }
 
+fn normalize_toolbar_layout(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hud-top" | "hud_top" => "hud-top",
+        "hud-bottom" | "hud_bottom" => "hud-bottom",
+        "two-row" | "two_row" => "two-row",
+        _ => "inline",
+    }
+}
+
 fn build_ssh_auth(store: &AppDataStore, sess: &Session, pw: Zeroizing<String>) -> SshAuth {
     let auth_lower = sess.auth_type.to_ascii_lowercase();
     let key_path = store.resolve_key_file(sess);
@@ -7474,6 +7548,7 @@ fn select_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
     sync_active_tab_props(app, s);
     sync_split_ui(app, s, false);
     app.invoke_ensure_tab_visible(idx as i32);
+    s.pending_ensure_tab_visible = Some(idx);
     s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
     app.invoke_focus_active_stage();
 }
@@ -8457,6 +8532,11 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:renderer_balanced", "Renderer: Balanced (Skia)", "Sharp fonts, low RAM (~60-120 MB) · Restart to apply", "action"),
         ("action:renderer_gpu", "Renderer: GPU (Skia)", "Hardware accelerated (OpenGL / Metal) · Restart to apply", "action"),
         ("action:renderer_software", "Renderer: Low RAM (Software)", "Minimal RAM / RDP fallback · Restart to apply", "action"),
+        ("action:toolbar_inline", "Toolbar: Inline (Collapsible)", "Single top bar with collapse toggle", "action"),
+        ("action:toolbar_hud_top", "Toolbar: Floating HUD (Top)", "Full-width tab bar + top-right floating pill", "action"),
+        ("action:toolbar_hud_bottom", "Toolbar: Floating HUD (Bottom)", "Full-width tab bar + bottom-center floating pill", "action"),
+        ("action:toolbar_two_row", "Toolbar: Two-Row Bar", "Full-width tab bar + collapsible sub-toolbar", "action"),
+        ("action:toolbar_toggle_collapse", "Toggle Session Toolbar Collapse", "Show or hide session toolbar controls", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
         ("action:toggle_broadcast", "Toggle Broadcast Command", if is_macos { "Cmd+Shift+B" } else { "Ctrl+Shift+B" }, "action"),
@@ -9841,6 +9921,10 @@ fn sync_active_tab_props(app: &AppWindow, s: &AppState) {
         );
         app.set_active_tab_user("-".into());
         app.set_active_tab_auth("serial".into());
+    } else if ct == "local" {
+        app.set_active_tab_host(tab.session.host.as_str().into());
+        app.set_active_tab_user("-".into());
+        app.set_active_tab_auth("local".into());
     } else if ct == "telnet" {
         let port = if tab.session.port > 0 { tab.session.port } else { 23 };
         app.set_active_tab_host(format!("{}:{port}", tab.session.host).into());
