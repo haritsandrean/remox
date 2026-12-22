@@ -92,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/
 Pin a specific release version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.3.2
+curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash -s -- --version 0.4.0
 ```
 
 Install from an already-downloaded local DMG (or export `GITHUB_TOKEN` when pulling from a private repository):
@@ -158,7 +158,7 @@ Prebuilt **Windows x64** (`.exe` installer and portable `.zip`) and **macOS arm6
   ```
 - **macOS (`.app` & `.dmg`):** must be run on macOS (Darwin):
   ```bash
-  ./tools/package_macos.sh 0.3.2
+  ./tools/package_macos.sh 0.4.0
   ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) if you would like to test on macOS or contribute improvements.
