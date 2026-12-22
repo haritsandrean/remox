@@ -1225,6 +1225,82 @@ fn default_snippets() -> Vec<Snippet> {
     ]
 }
 
+/// Enkripsi ulang `vault.dat` dan seluruh token password inline/root di `sessions.json` dengan master password baru.
+/// Bila ada token gagal didekripsi, tidak ada berkas yang diubah. Bila penulisan `sessions.json` gagal,
+/// `vault.dat` dipulihkan dari `vault.dat.bak`.
+pub fn rekey_vault_and_sessions(
+    vault_path: &Path,
+    sessions_path: &Path,
+    sessions: &[Session],
+    folders: &[String],
+    current_master: &str,
+    new_master: &str,
+    new_salt: Vec<u8>,
+) -> Result<(CredentialVault, Vec<Session>), String> {
+    if current_master.trim().is_empty() {
+        return Err("Current master password cannot be empty.".to_string());
+    }
+    if new_master.trim().is_empty() {
+        return Err("New master password cannot be empty.".to_string());
+    }
+
+    let mut old_vault = CredentialVault::open_from_path(vault_path)
+        .map_err(|e| format!("Failed to open vault.dat: {e}"))?;
+    old_vault
+        .unlock(current_master)
+        .map_err(|e| match e {
+            VaultError::WrongPassword => "Current master password is incorrect.".to_string(),
+            other => format!("Failed to unlock vault: {other}"),
+        })?;
+
+    let mut new_vault = old_vault
+        .build_rekeyed(current_master, new_master, new_salt)
+        .map_err(|e| format!("Failed to build rekeyed vault: {e}"))?;
+
+    let mut updated_sessions = sessions.to_vec();
+    for s in &mut updated_sessions {
+        if !s.enc_password.trim().is_empty() {
+            let plain = old_vault.decrypt_token(&s.enc_password).map_err(|e| {
+                format!(
+                    "Failed to decrypt inline password for session '{}': {e}",
+                    s.name
+                )
+            })?;
+            s.enc_password = new_vault
+                .encrypt_token(plain.as_str())
+                .map_err(|e| format!("Failed to re-encrypt inline password: {e}"))?;
+        }
+        if !s.enc_root_password.trim().is_empty() {
+            let plain = old_vault.decrypt_token(&s.enc_root_password).map_err(|e| {
+                format!(
+                    "Failed to decrypt root password for session '{}': {e}",
+                    s.name
+                )
+            })?;
+            s.enc_root_password = new_vault
+                .encrypt_token(plain.as_str())
+                .map_err(|e| format!("Failed to re-encrypt root password: {e}"))?;
+        }
+    }
+
+    new_vault
+        .save_atomic(vault_path)
+        .map_err(|e| format!("Failed to save rekeyed vault.dat: {e}"))?;
+
+    if let Err(err) = save_sessions_atomic(sessions_path, &updated_sessions, folders) {
+        let bak_path = vault_path.with_file_name("vault.dat.bak");
+        if bak_path.exists() {
+            let _ = fs::copy(&bak_path, vault_path);
+            let _ = remox_vault::restrict_file_permissions(vault_path);
+        }
+        return Err(format!(
+            "Failed to save re-encrypted sessions.json (vault.dat restored from backup): {err}"
+        ));
+    }
+
+    Ok((new_vault, updated_sessions))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,5 +1538,89 @@ mod tests {
         assert!(path_is_inside_or_same(&root, &root));
         assert!(path_is_inside_or_same(&root.join("child").join("nested"), &root));
         assert!(!path_is_inside_or_same(&root.parent().unwrap(), &root));
+    }
+
+    #[test]
+    fn rekey_vault_and_sessions_reencrypts_inline_and_root_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.dat");
+        let sessions_path = dir.path().join("sessions.json");
+
+        let mut vault = CredentialVault::new();
+        vault
+            .create_with_salt("old-master-pw", vec![10u8; 16])
+            .unwrap();
+        let mut sess = AppDataStore::blank_session("ssh");
+        sess.id = "s-rekey".to_string();
+        sess.name = "Core Node".to_string();
+        sess.host = "192.0.2.10".to_string();
+        sess.enc_password = vault.encrypt_token("inline-pw").unwrap();
+        sess.enc_root_password = vault.encrypt_token("root-pw").unwrap();
+        vault.save_atomic(&vault_path).unwrap();
+        save_sessions_atomic(&sessions_path, &[sess.clone()], &["Prod".to_string()]).unwrap();
+
+        let orig_vault_bytes = fs::read(&vault_path).unwrap();
+        let orig_sess_bytes = fs::read(&sessions_path).unwrap();
+
+        // Password lama salah: tidak boleh mengubah file di disk.
+        let err = rekey_vault_and_sessions(
+            &vault_path,
+            &sessions_path,
+            &[sess.clone()],
+            &["Prod".to_string()],
+            "wrong-old-pw",
+            "new-master-pw",
+            vec![20u8; 16],
+        );
+        assert!(err.is_err());
+        assert_eq!(fs::read(&vault_path).unwrap(), orig_vault_bytes);
+        assert_eq!(fs::read(&sessions_path).unwrap(), orig_sess_bytes);
+
+        // Password lama benar: vault dan kedua token terenkripsi ulang.
+        let (_new_v, updated) = rekey_vault_and_sessions(
+            &vault_path,
+            &sessions_path,
+            &[sess],
+            &["Prod".to_string()],
+            "old-master-pw",
+            "new-master-pw",
+            vec![20u8; 16],
+        )
+        .unwrap();
+
+        let mut reopened = CredentialVault::open_from_path(&vault_path).unwrap();
+        assert!(matches!(
+            reopened.unlock("old-master-pw"),
+            Err(VaultError::WrongPassword)
+        ));
+        reopened.unlock("new-master-pw").unwrap();
+        assert_eq!(
+            reopened.decrypt_token(&updated[0].enc_password).unwrap().as_str(),
+            "inline-pw"
+        );
+        assert_eq!(
+            reopened
+                .decrypt_token(&updated[0].enc_root_password)
+                .unwrap()
+                .as_str(),
+            "root-pw"
+        );
+
+        let loaded = load_sessions(&sessions_path, false).unwrap();
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(
+            reopened
+                .decrypt_token(&loaded.sessions[0].enc_password)
+                .unwrap()
+                .as_str(),
+            "inline-pw"
+        );
+        assert_eq!(
+            reopened
+                .decrypt_token(&loaded.sessions[0].enc_root_password)
+                .unwrap()
+                .as_str(),
+            "root-pw"
+        );
     }
 }

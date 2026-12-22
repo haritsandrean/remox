@@ -60,6 +60,7 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 ## Security & Data Storage
 
 - Session metadata, known hosts/certificates, and encrypted credentials live in `.netshell` outside the application install directory (`sessions.json`, `vault.dat`, `known_hosts`, `rdp_known_certs.json`, `vnc_known_hosts.json`, `webui.json`, `workspace.json`).
+- On macOS/Linux, sensitive data files (`vault.dat`, backups, `sessions.json`, and plaintext session logs) are restricted to owner-only permissions (`0600` for files, `0700` for directories); on Windows, user-profile ACLs apply by default (avoid pointing `--data-dir` at world-readable shared folders).
 - Unknown or changed SSH host keys, RealVNC server keys, and RDP certificates pause for explicit user trust before credentials are sent.
 - To report a security issue, please follow [SECURITY.md](SECURITY.md).
 

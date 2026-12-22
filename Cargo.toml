@@ -63,7 +63,7 @@ socket2 = "0.6"
 swash = "0.2.10"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs", "macros"] }
 tokio-native-tls = "0.3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7"
@@ -73,3 +73,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", 
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 zeroize = { version = "1", features = ["derive"] }
 zune-jpeg = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

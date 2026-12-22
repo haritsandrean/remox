@@ -17,6 +17,9 @@ use zeroize::{Zeroize, Zeroizing};
 /// Jumlah iterasi PBKDF2 default sesuai standar OWASP dan Remox `main.PBKDF2_ITERS`.
 pub const PBKDF2_ITERS: u32 = 600_000;
 
+/// Batas bawah iterasi PBKDF2 yang diterima saat membaca `vault.dat` untuk mencegah downgrade KDF.
+pub const MIN_PBKDF2_ITERS: u32 = 100_000;
+
 /// Metadata berkas `vault.dat` versi 1.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultMeta {
@@ -156,8 +159,10 @@ impl CredentialVault {
         let salt = STANDARD
             .decode(meta.salt.trim())
             .map_err(|e| VaultError::Damaged(format!("invalid base64 salt: {e}")))?;
-        if meta.iterations < 1 {
-            return Err(VaultError::Damaged("invalid iterations".to_string()));
+        if meta.iterations < MIN_PBKDF2_ITERS {
+            return Err(VaultError::Damaged(format!(
+                "iterations below minimum ({MIN_PBKDF2_ITERS})"
+            )));
         }
 
         let key = derive_fernet_key(master, &salt, meta.iterations);
@@ -180,6 +185,46 @@ impl CredentialVault {
         self.key_b64 = Some(key);
         self.credentials = creds;
         Ok(())
+    }
+
+    /// Verifikasi master password terhadap kunci vault yang sedang terbuka (perbandingan waktu konstan).
+    pub fn verify_master_password(&self, master: &str) -> Result<(), VaultError> {
+        let key = self.key_b64.as_ref().ok_or(VaultError::Locked)?;
+        let salt = self.salt.as_ref().ok_or(VaultError::Locked)?;
+        let candidate = derive_fernet_key(master, salt, self.iterations);
+        let a = key.as_bytes();
+        let b = candidate.as_bytes();
+        if a.len() != b.len() {
+            return Err(VaultError::WrongPassword);
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        if diff == 0 {
+            Ok(())
+        } else {
+            Err(VaultError::WrongPassword)
+        }
+    }
+
+    /// Bangun instance vault baru dengan master password dan salt baru tanpa memodifikasi `self`.
+    pub fn build_rekeyed(
+        &self,
+        current_master: &str,
+        new_master: &str,
+        new_salt: Vec<u8>,
+    ) -> Result<Self, VaultError> {
+        self.verify_master_password(current_master)?;
+        if new_master.trim().is_empty() {
+            return Err(VaultError::Damaged(
+                "new master password cannot be empty".to_string(),
+            ));
+        }
+        let mut next = Self::new();
+        next.create_with_salt(new_master, new_salt)?;
+        next.credentials = self.credentials.clone();
+        Ok(next)
     }
 
     /// Dekripsi token Fernet individual (`enc_password` atau `enc_root_password`).
@@ -212,8 +257,9 @@ impl CredentialVault {
     pub fn save_atomic(&mut self, path: &Path) -> Result<(), VaultError> {
         let key = self.key_b64.as_ref().ok_or(VaultError::Locked)?;
         let salt = self.salt.as_ref().ok_or(VaultError::Locked)?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
+            restrict_dir_permissions(parent)?;
         }
         let payload = Zeroizing::new(
             serde_json::to_vec(&self.credentials)
@@ -232,7 +278,9 @@ impl CredentialVault {
 
         if path.exists() && !self.damaged {
             let bak = backup_path(path);
-            let _ = fs::copy(path, bak);
+            if fs::copy(path, &bak).is_ok() {
+                let _ = restrict_file_permissions(&bak);
+            }
         }
         atomic_write_string(path, &encoded, "vault-")?;
         self.meta = Some(meta);
@@ -250,7 +298,7 @@ fn backup_path(path: &Path) -> PathBuf {
 fn parse_vault_meta(text: &str) -> Result<VaultMeta, VaultError> {
     let meta: VaultMeta =
         serde_json::from_str(text).map_err(|e| VaultError::Damaged(e.to_string()))?;
-    if meta.blob.is_empty() || meta.iterations < 1 {
+    if meta.blob.is_empty() || meta.iterations < MIN_PBKDF2_ITERS {
         return Err(VaultError::Damaged("invalid fields".to_string()));
     }
     STANDARD
@@ -259,18 +307,47 @@ fn parse_vault_meta(text: &str) -> Result<VaultMeta, VaultError> {
     Ok(meta)
 }
 
+/// Batasi izin direktori data sensitif ke pemilik saja (`0700`) pada Unix.
+#[cfg(unix)]
+pub fn restrict_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+/// No-op pada non-Unix karena ACL profil pengguna Windows berlaku secara bawaan.
+#[cfg(not(unix))]
+pub fn restrict_dir_permissions(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+/// Batasi izin berkas sensitif ke pemilik saja (`0600`) pada Unix.
+#[cfg(unix)]
+pub fn restrict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+/// No-op pada non-Unix karena ACL profil pengguna Windows berlaku secara bawaan.
+#[cfg(not(unix))]
+pub fn restrict_file_permissions(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
 fn atomic_write_string(path: &Path, content: &str, prefix: &str) -> Result<(), std::io::Error> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    restrict_dir_permissions(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     let _ = prefix;
+    restrict_file_permissions(tmp.path())?;
     tmp.write_all(content.as_bytes())?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
+    restrict_file_permissions(path)?;
     Ok(())
 }
 
@@ -308,5 +385,73 @@ mod tests {
         reopened.unlock("test-master-password").unwrap();
         assert_eq!(reopened.credentials.len(), 1);
         assert_eq!(reopened.credentials[0].password, "secret-value");
+    }
+
+    #[test]
+    fn rekey_master_password_roundtrip_and_rejects_wrong_old_password() {
+        let mut vault = CredentialVault::new();
+        vault
+            .create_with_salt("old-master-pw", vec![2u8; 16])
+            .unwrap();
+        vault.credentials.push(Credential {
+            id: "c1".into(),
+            name: "Prod".into(),
+            username: "admin".into(),
+            auth_type: "password".into(),
+            password: "pw-1".into(),
+            key_file: String::new(),
+            key_pass: String::new(),
+            notes: String::new(),
+            color: "#79c0ff".into(),
+        });
+
+        assert!(matches!(
+            vault.build_rekeyed("wrong-old", "new-master-pw", vec![3u8; 16]),
+            Err(VaultError::WrongPassword)
+        ));
+        assert!(vault.build_rekeyed("old-master-pw", "   ", vec![3u8; 16]).is_err());
+
+        let mut rekeyed = vault
+            .build_rekeyed("old-master-pw", "new-master-pw", vec![3u8; 16])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.dat");
+        vault.save_atomic(&vpath).unwrap();
+        rekeyed.save_atomic(&vpath).unwrap();
+
+        let mut reopened = CredentialVault::open_from_path(&vpath).unwrap();
+        assert!(matches!(
+            reopened.unlock("old-master-pw"),
+            Err(VaultError::WrongPassword)
+        ));
+        reopened.unlock("new-master-pw").unwrap();
+        assert_eq!(reopened.credentials.len(), 1);
+        assert_eq!(reopened.credentials[0].password, "pw-1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let vmode = fs::metadata(&vpath).unwrap().permissions().mode() & 0o777;
+            let bmode = fs::metadata(backup_path(&vpath)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(vmode, 0o600);
+            assert_eq!(bmode, 0o600);
+        }
+    }
+
+    #[test]
+    fn rejects_iterations_below_minimum_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let vpath = dir.path().join("vault.dat");
+        let meta = VaultMeta {
+            version: 1,
+            salt: STANDARD.encode([1u8; 16]),
+            iterations: MIN_PBKDF2_ITERS - 1,
+            blob: "placeholder".to_string(),
+        };
+        fs::write(&vpath, serde_json::to_string(&meta).unwrap()).unwrap();
+        assert!(matches!(
+            CredentialVault::open_from_path(&vpath),
+            Err(VaultError::Damaged(_))
+        ));
     }
 }

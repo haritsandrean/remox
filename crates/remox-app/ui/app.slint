@@ -640,6 +640,10 @@ export component AppWindow inherits Window {
     // Properti Vault / HostKey / MFA / Paste / Import / Palette
     in-out property <string> vault-master-input: "";
     in-out property <string> vault-confirm-input: "";
+    in-out property <bool> vault-show-change-pw: false;
+    in-out property <string> vault-chg-current-input: "";
+    in-out property <string> vault-chg-new-input: "";
+    in-out property <string> vault-chg-confirm-input: "";
     in-out property <string> new-cred-name: "";
     in-out property <string> new-cred-user: "";
     in-out property <string> new-cred-auth: "password";
@@ -764,6 +768,7 @@ export component AppWindow inherits Window {
     callback vault-unlock-or-create();
     callback vault-reset-create();
     callback vault-lock();
+    callback vault-change-master-password();
     callback vault-add-cred();
     callback vault-delete-cred(string);
     callback vault-start-edit-cred(string);
@@ -4032,8 +4037,13 @@ export component AppWindow inherits Window {
 
     CredentialModal {
         open: root.show-cred-modal;
+        busy: root.vault-busy;
         status-msg: root.vault-status-msg;
         credentials: root.cred-rows;
+        show-change-pw <=> root.vault-show-change-pw;
+        chg-current-pw <=> root.vault-chg-current-input;
+        chg-new-pw <=> root.vault-chg-new-input;
+        chg-confirm-pw <=> root.vault-chg-confirm-input;
         editing-cred-id <=> root.editing-cred-id;
         new-cred-name <=> root.new-cred-name;
         new-cred-user <=> root.new-cred-user;
@@ -4041,8 +4051,15 @@ export component AppWindow inherits Window {
         new-cred-pass <=> root.new-cred-pass;
         new-cred-key-file <=> root.new-cred-key-file;
         new-cred-key-pass <=> root.new-cred-key-pass;
-        close-requested => { root.show-cred-modal = false; }
+        close-requested => {
+            root.vault-show-change-pw = false;
+            root.vault-chg-current-input = "";
+            root.vault-chg-new-input = "";
+            root.vault-chg-confirm-input = "";
+            root.show-cred-modal = false;
+        }
         lock-vault => { root.vault-lock(); }
+        change-master-password => { root.vault-change-master-password(); }
         add-credential => { root.vault-add-cred(); }
         delete-credential(cid) => { root.vault-delete-cred(cid); }
         start-edit-credential(cid) => { root.vault-start-edit-cred(cid); }

@@ -53,6 +53,28 @@ pub struct LoadedRdpNames {
     pub rejected_keys: Vec<String>,
 }
 
+#[cfg(unix)]
+fn restrict_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
 /// Tulis berkas teks secara atomik (`NamedTempFile` + `flush` + `sync_all` + `persist`).
 pub fn atomic_write_text(path: &Path, text: &str) -> Result<(), std::io::Error> {
     let parent = path
@@ -60,11 +82,14 @@ pub fn atomic_write_text(path: &Path, text: &str) -> Result<(), std::io::Error> 
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    restrict_dir_permissions(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
+    restrict_file_permissions(tmp.path())?;
     tmp.write_all(text.as_bytes())?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
+    restrict_file_permissions(path)?;
     Ok(())
 }
 
@@ -98,6 +123,7 @@ pub fn preserve_unreadable(path: &Path) -> Result<Option<String>, std::io::Error
     let backup_name = format!("{prefix}{ts}");
     let target = parent.join(&backup_name);
     fs::copy(path, &target)?;
+    let _ = restrict_file_permissions(&target);
     Ok(Some(backup_name))
 }
 

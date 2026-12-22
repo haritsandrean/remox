@@ -2302,8 +2302,13 @@ export component CredentialModal inherits ModalShell {
     has-icon: true;
     header-icon: @image-url("../assets/icons/key.svg");
 
+    in property <bool> busy: false;
     in property <string> status-msg: "";
     in property <[CredRow]> credentials: [];
+    in-out property <bool> show-change-pw: false;
+    in-out property <string> chg-current-pw: "";
+    in-out property <string> chg-new-pw: "";
+    in-out property <string> chg-confirm-pw: "";
     in-out property <string> editing-cred-id: "";
     in-out property <string> confirm-delete-id: "";
     in-out property <string> confirm-delete-name: "";
@@ -2316,6 +2321,7 @@ export component CredentialModal inherits ModalShell {
     in-out property <string> new-cred-key-pass: "";
 
     callback lock-vault();
+    callback change-master-password();
     callback add-credential();
     callback delete-credential(string);
     callback start-edit-credential(string);
@@ -2351,14 +2357,95 @@ export component CredentialModal inherits ModalShell {
                 font-weight: 600;
                 vertical-alignment: center;
             }
-            RemoxButton {
-                text: "Lock vault";
-                height: 30px;
-                has-icon: true;
-                icon: @image-url("../assets/icons/lock.svg");
-                clicked => {
-                    root.confirm-delete-id = "";
-                    root.lock-vault();
+            HorizontalLayout {
+                spacing: 8px;
+                RemoxButton {
+                    text: "Change password";
+                    height: 30px;
+                    busy: root.busy;
+                    clicked => {
+                        root.confirm-delete-id = "";
+                        root.show-change-pw = !root.show-change-pw;
+                        if !root.show-change-pw {
+                            root.chg-current-pw = "";
+                            root.chg-new-pw = "";
+                            root.chg-confirm-pw = "";
+                        }
+                    }
+                }
+                RemoxButton {
+                    text: "Lock vault";
+                    height: 30px;
+                    has-icon: true;
+                    icon: @image-url("../assets/icons/lock.svg");
+                    clicked => {
+                        root.confirm-delete-id = "";
+                        root.show-change-pw = false;
+                        root.chg-current-pw = "";
+                        root.chg-new-pw = "";
+                        root.chg-confirm-pw = "";
+                        root.lock-vault();
+                    }
+                }
+            }
+        }
+
+        if root.show-change-pw : Rectangle {
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                SectionHeading { text: "CHANGE MASTER PASSWORD"; }
+                Text {
+                    text: "Re-encrypts vault.dat and saved session passwords atomically without resetting credentials.";
+                    color: Theme.faint;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+                RemoxInput {
+                    text <=> root.chg-current-pw;
+                    placeholder-text: "Current master password";
+                    input-type: InputType.password;
+                }
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 8px;
+                    RemoxInput {
+                        text <=> root.chg-new-pw;
+                        placeholder-text: "New master password";
+                        input-type: InputType.password;
+                    }
+                    RemoxInput {
+                        text <=> root.chg-confirm-pw;
+                        placeholder-text: "Confirm new password";
+                        input-type: InputType.password;
+                        accepted => { root.change-master-password(); }
+                    }
+                }
+                HorizontalLayout {
+                    height: 30px;
+                    alignment: end;
+                    spacing: 8px;
+                    RemoxButton {
+                        text: "Cancel";
+                        height: 28px;
+                        clicked => {
+                            root.show-change-pw = false;
+                            root.chg-current-pw = "";
+                            root.chg-new-pw = "";
+                            root.chg-confirm-pw = "";
+                        }
+                    }
+                    RemoxButton {
+                        text: root.busy ? "Updating..." : "Update password";
+                        primary: true;
+                        height: 28px;
+                        busy: root.busy;
+                        clicked => { root.change-master-password(); }
+                    }
                 }
             }
         }
@@ -2545,6 +2632,10 @@ export component CredentialModal inherits ModalShell {
                 text: "Close";
                 clicked => {
                     root.confirm-delete-id = "";
+                    root.show-change-pw = false;
+                    root.chg-current-pw = "";
+                    root.chg-new-pw = "";
+                    root.chg-confirm-pw = "";
                     root.close-requested();
                 }
             }

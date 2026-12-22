@@ -476,6 +476,10 @@ struct PasteReview {
 enum VaultJobResult {
     Unlocked(CredentialVault),
     Created(CredentialVault),
+    Rekeyed {
+        vault: CredentialVault,
+        sessions: Vec<Session>,
+    },
     Error(String),
 }
 
@@ -3525,7 +3529,9 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             st.borrow().rt().spawn_blocking(move || {
                 if vault_path.exists() {
                     let bak_reset = vault_path.with_file_name("vault.dat.bak-reset");
-                    let _ = std::fs::copy(&vault_path, bak_reset);
+                    if std::fs::copy(&vault_path, &bak_reset).is_ok() {
+                        let _ = remox_vault::restrict_file_permissions(&bak_reset);
+                    }
                 }
                 let mut v = CredentialVault::new();
                 let salt = Uuid::new_v4().as_bytes().to_vec();
@@ -3548,6 +3554,68 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
             lock_vault_internal(&app, &mut s, None);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_vault_change_master_password(move || {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let current = Zeroizing::new(app.get_vault_chg_current_input().to_string());
+            let next_pw = Zeroizing::new(app.get_vault_chg_new_input().to_string());
+            let confirm = Zeroizing::new(app.get_vault_chg_confirm_input().to_string());
+            if current.trim().is_empty() || next_pw.trim().is_empty() {
+                app.set_vault_status_msg(
+                    "Current and new master passwords cannot be empty.".into(),
+                );
+                return;
+            }
+            if next_pw.as_str() != confirm.as_str() {
+                app.set_vault_status_msg("New master password confirmation does not match.".into());
+                return;
+            }
+            if next_pw.as_str() == current.as_str() {
+                app.set_vault_status_msg(
+                    "New master password must be different from the current password.".into(),
+                );
+                return;
+            }
+            let s = st.borrow();
+            if !s.store.vault.unlocked() {
+                app.set_vault_status_msg("Unlock the Vault first.".into());
+                return;
+            }
+            if s.vault_rx.is_some() {
+                app.set_vault_status_msg("PBKDF2 key derivation in progress...".into());
+                return;
+            }
+            let vault_path = s.store.data_dir.join("vault.dat");
+            let sessions_path = s.store.data_dir.join("sessions.json");
+            let sessions = s.store.sessions.clone();
+            let folders = s.store.folders.clone();
+            let new_salt = Uuid::new_v4().as_bytes().to_vec();
+            let (tx, rx) = mpsc::unbounded_channel();
+            drop(s);
+
+            st.borrow_mut().vault_rx = Some(rx);
+            app.set_vault_busy(true);
+            app.set_vault_status_msg("Re-encrypting vault and session passwords...".into());
+            st.borrow().rt().spawn_blocking(move || {
+                let res = match session_mgr::rekey_vault_and_sessions(
+                    &vault_path,
+                    &sessions_path,
+                    &sessions,
+                    &folders,
+                    &current,
+                    &next_pw,
+                    new_salt,
+                ) {
+                    Ok((vault, sessions)) => VaultJobResult::Rekeyed { vault, sessions },
+                    Err(err) => VaultJobResult::Error(err),
+                };
+                let _ = tx.send(res);
+            });
         });
     }
 
@@ -4996,6 +5064,19 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                     app.set_show_vault_modal(false);
                     push_toast(app, s, "ok", "New vault created and unlocked.");
                     run_pending_after_unlock(app, s);
+                }
+                VaultJobResult::Rekeyed { vault, sessions } => {
+                    s.store.vault = vault;
+                    s.store.sessions = sessions;
+                    s.store.vault_exists = true;
+                    s.store.vault_damaged = false;
+                    s.last_activity_at = now;
+                    clear_vault_change_pw_inputs(app);
+                    refresh_vault_ui(app, s);
+                    refresh_sidebar_model(app, s);
+                    app.set_vault_status_msg("Master password updated.".into());
+                    app.set_status_text("Master password updated.".into());
+                    push_toast(app, s, "ok", "Master password updated.");
                 }
                 VaultJobResult::Error(msg) => {
                     app.set_vault_status_msg(msg.as_str().into());
@@ -8851,6 +8932,7 @@ fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
     } else if app.get_show_paste_modal() {
         app.invoke_paste_cancel();
     } else if app.get_show_cred_modal() {
+        clear_vault_change_pw_inputs(app);
         app.set_show_cred_modal(false);
     } else if app.get_show_vault_modal() {
         app.set_show_vault_modal(false);
@@ -9375,6 +9457,13 @@ fn clear_cred_form(app: &AppWindow) {
     app.set_new_cred_key_pass("".into());
 }
 
+fn clear_vault_change_pw_inputs(app: &AppWindow) {
+    app.set_vault_show_change_pw(false);
+    app.set_vault_chg_current_input("".into());
+    app.set_vault_chg_new_input("".into());
+    app.set_vault_chg_confirm_input("".into());
+}
+
 fn lock_vault_internal(app: &AppWindow, s: &mut AppState, reason: Option<String>) {
     if s.store.vault_exists {
         s.store.vault = CredentialVault::open_from_path(&s.store.data_dir.join("vault.dat"))
@@ -9386,6 +9475,7 @@ fn lock_vault_internal(app: &AppWindow, s: &mut AppState, reason: Option<String>
     app.set_show_cred_modal(false);
     app.set_vault_master_input("".into());
     app.set_vault_confirm_input("".into());
+    clear_vault_change_pw_inputs(app);
     clear_cred_form(app);
     refresh_vault_ui(app, s);
     let msg = reason.unwrap_or_else(|| "Vault locked.".to_string());
