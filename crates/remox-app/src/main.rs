@@ -4515,6 +4515,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     s.scale_factor = next_scale;
                     s.force_ssh_redraw = true;
                     app.set_dpi_badge(format!("DPI: {:.0}%", next_scale * 100.0).into());
+                    app.set_display_scale(next_scale);
                 }
                 s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
                 app.window().request_redraw();
@@ -6220,6 +6221,8 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         app.set_dpi_badge(format!("DPI: {:.0}%", live_scale * 100.0).into());
         app.set_display_scale(live_scale);
         s.force_ssh_redraw = true;
+    } else if (app.get_display_scale() - live_scale).abs() > 0.001 {
+        app.set_display_scale(live_scale);
     }
 
     // Render ulang viewport aktif saja (maksimal 1 frame per 16 ms tick).
@@ -6320,6 +6323,9 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                     &s.find_matches_cache,
                     false,
                 );
+                if (app.get_display_scale() - scale).abs() > 0.001 {
+                    app.set_display_scale(scale);
+                }
                 app.set_ssh_image(Image::from_rgba8(pix));
             }
 
@@ -13533,6 +13539,9 @@ fn render_split_panes_tick(
     scale_changed: bool,
     cursor_blink_on: bool,
 ) {
+    if (app.get_display_scale() - scale).abs() > 0.001 {
+        app.set_display_scale(scale);
+    }
     let (stage_w, stage_h) = split_stage_logical_size(app);
     let pane_ids = s.split.pane_tab_ids.clone();
     let count = pane_ids.len().min(MAX_SPLIT_PANES);
