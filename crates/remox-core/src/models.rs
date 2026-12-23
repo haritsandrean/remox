@@ -307,6 +307,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub toolbar_layout: Option<String>,
     #[serde(default)]
+    pub toolbar_density: Option<String>,
+    #[serde(default)]
     pub dark_terminal_theme: Option<String>,
     #[serde(default)]
     pub light_terminal_theme: Option<String>,

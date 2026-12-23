@@ -20,6 +20,7 @@ import { SftpWorkspace, SftpAccessModal, SftpPromptModal, SftpFileEditorModal } 
 component SplitPaneTile inherits Rectangle {
     in property <SplitPaneSlot> slot;
     in property <image> term-image;
+    in property <float> display-scale: 1.0;
     in property <bool> broadcast-open: false;
     in property <bool> broadcast-live-active: false;
     in property <length> container-w: 800px;
@@ -223,13 +224,14 @@ component SplitPaneTile inherits Rectangle {
         // Terminal Canvas
         Rectangle {
             vertical-stretch: 1;
+            background: Theme.term;
             clip: true;
 
             Image {
                 x: 0px;
                 y: 0px;
-                width: 100%;
-                height: 100%;
+                width: root.term-image.width > 0 ? (root.term-image.width / max(0.5, root.display-scale)) * 1px : parent.width;
+                height: root.term-image.height > 0 ? (root.term-image.height / max(0.5, root.display-scale)) * 1px : parent.height;
                 source: root.term-image;
                 image-fit: fill;
                 image-rendering: pixelated;
@@ -298,9 +300,49 @@ component SplitPaneTile inherits Rectangle {
     }
 }
 
+component AnimatedPillLabel inherits Rectangle {
+    in property <bool> shown: true;
+    in property <string> text: "";
+    in property <color> text-color: Theme.text;
+    in property <length> font-size: 11px;
+    in property <int> font-weight: 500;
+    in property <length> leading-gap: 4px;
+
+    width: root.shown ? (lbl.preferred-width + root.leading-gap) : 0px;
+    height: lbl.preferred-height;
+    clip: true;
+    opacity: root.shown ? 1.0 : 0.0;
+
+    animate width {
+        duration: Theme.reduced-motion ? 0ms : 200ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    animate opacity {
+        duration: Theme.reduced-motion ? 0ms : 160ms;
+        easing: ease-out;
+    }
+
+    lbl := Text {
+        x: root.leading-gap;
+        y: 0px;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        vertical-alignment: center;
+    }
+}
+
 component CompactStatusPill inherits Rectangle {
     in property <int> status-kind: 0;
     in property <string> status-label: "Idle";
+    in property <bool> compact: false;
+    in property <bool> expanded: false;
+    callback toggle-expanded();
+    callback hover-tip(bool, string, length, length);
+
+    property <bool> show-label: !root.compact || root.expanded || root.status-kind != 2;
+
     height: 24px;
     border-radius: 12px;
     background: root.status-kind == 2 ? Theme.green-tint
@@ -308,10 +350,29 @@ component CompactStatusPill inherits Rectangle {
         : root.status-kind == 3 ? Theme.red-tint
         : Theme.surface;
     animate background { duration: Theme.motion-fast; easing: ease-out; }
+    TouchArea {
+        mouse-cursor: (root.compact && root.status-kind == 2) ? pointer : default;
+        clicked => {
+            if (root.compact && root.status-kind == 2) {
+                root.toggle-expanded();
+            }
+        }
+        changed has-hover => {
+            root.hover-tip(
+                self.has-hover,
+                (root.compact && root.status-kind == 2)
+                    ? (root.expanded ? (root.status-label + " (click to compact)") : (root.status-label + " (click to expand)"))
+                    : root.status-label,
+                self.absolute-position.x + self.width / 2,
+                self.absolute-position.y + self.height + 6px
+            );
+        }
+    }
     HorizontalLayout {
-        padding-left: 9px;
-        padding-right: 10px;
-        spacing: 6px;
+        padding-left: 8.5px;
+        padding-right: 8.5px;
+        spacing: 0px;
+        alignment: center;
         Rectangle {
             width: 7px;
             height: 7px;
@@ -324,15 +385,17 @@ component CompactStatusPill inherits Rectangle {
             drop-shadow-blur: root.status-kind == 2 ? 6px : 0px;
             drop-shadow-color: Theme.green;
         }
-        Text {
+        AnimatedPillLabel {
+            y: (parent.height - self.height) / 2;
+            shown: root.show-label;
             text: root.status-label;
-            color: root.status-kind == 2 ? Theme.green
+            text-color: root.status-kind == 2 ? Theme.green
                 : root.status-kind == 1 ? Theme.amber
                 : root.status-kind == 3 ? Theme.red
                 : Theme.muted;
             font-size: 11.5px;
             font-weight: 500;
-            vertical-alignment: center;
+            leading-gap: 6px;
         }
     }
 }
@@ -362,6 +425,19 @@ component SessionToolbarControls inherits HorizontalLayout {
     in property <bool> find-open: false;
     in property <bool> settings-open: false;
     in property <bool> focus-mode: false;
+    in property <string> toolbar-density: "full"; // full | adaptive | icon-only
+    in property <bool> status-expanded: false;
+
+    property <bool> is-full: root.toolbar-density == "full";
+    property <bool> is-adaptive: root.toolbar-density == "adaptive";
+    property <bool> is-icon-only: root.toolbar-density == "icon-only";
+    property <bool> show-term-label: root.is-full || (root.is-adaptive && !root.sftp-open);
+    property <bool> show-sftp-label: root.is-full || (root.is-adaptive && root.sftp-open);
+    property <bool> show-split-label: root.is-full || (root.is-adaptive && root.split-active);
+    property <bool> show-split-count: root.is-icon-only && root.split-active;
+    property <bool> show-bc-label: root.is-full || (root.is-adaptive && root.broadcast-open);
+    property <bool> show-bc-count: root.is-icon-only && root.broadcast-open;
+    property <bool> show-vo-label: root.is-full || (root.is-adaptive && root.active-tab-vnc-view-only);
 
     callback toggle-sftp-mode();
     callback toggle-split-view();
@@ -375,12 +451,13 @@ component SessionToolbarControls inherits HorizontalLayout {
     callback open-rdp-keys-menu(length, length);
     callback reconnect-active-tab();
     callback toggle-focus-mode();
+    callback toggle-status-expanded();
     callback set-tip(bool, string, length, length);
 
     spacing: 3px;
     alignment: end;
 
-    if root.show-host : Text {
+    if root.show-host && !root.is-icon-only : Text {
         text: root.active-tab-host;
         color: Theme.faint;
         font-size: 11px;
@@ -394,6 +471,10 @@ component SessionToolbarControls inherits HorizontalLayout {
         y: (parent.height - self.height) / 2;
         status-kind: root.active-tab-status-kind;
         status-label: root.active-tab-status-label;
+        compact: !root.is-full;
+        expanded: root.status-expanded;
+        toggle-expanded => { root.toggle-status-expanded(); }
+        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
     }
 
     if root.active-tab-proto == "SSH" : Rectangle {
@@ -411,62 +492,88 @@ component SessionToolbarControls inherits HorizontalLayout {
 
             Rectangle {
                 height: 20px;
-                preferred-width: st-t.preferred-width + 14px;
+                width: st-t.preferred-width;
                 border-radius: 5px;
                 background: !root.sftp-open ? Theme.accent-tint : transparent;
                 border-width: !root.sftp-open ? 1px : 0px;
                 border-color: Theme.accent;
+                animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
                 st-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { if (root.sftp-open) { root.toggle-sftp-mode(); } }
+                    changed has-hover => {
+                        root.set-tip(
+                            self.has-hover,
+                            root.sftp-open ? "Switch to Terminal" : "Terminal",
+                            self.absolute-position.x + self.width / 2,
+                            self.absolute-position.y + self.height + 6px
+                        );
+                    }
                 }
                 st-t := HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 0px;
+                    alignment: center;
                     Image {
                         width: 12px; height: 12px;
                         y: (parent.height - self.height) / 2;
                         source: @image-url("../assets/icons/terminal.svg");
                         colorize: !root.sftp-open ? Theme.accent2 : Theme.muted;
+                        animate colorize { duration: Theme.motion-fast; easing: ease-out; }
                     }
-                    Text {
+                    AnimatedPillLabel {
+                        y: (parent.height - self.height) / 2;
+                        shown: root.show-term-label;
                         text: "Terminal";
-                        color: !root.sftp-open ? Theme.text : Theme.muted;
+                        text-color: !root.sftp-open ? Theme.text : Theme.muted;
                         font-size: 11px;
                         font-weight: !root.sftp-open ? 600 : 500;
-                        vertical-alignment: center;
+                        leading-gap: 4px;
                     }
                 }
             }
 
             Rectangle {
                 height: 20px;
-                preferred-width: sf-t.preferred-width + 14px;
+                width: sf-t.preferred-width;
                 border-radius: 5px;
                 background: root.sftp-open ? Theme.accent-tint : transparent;
                 border-width: root.sftp-open ? 1px : 0px;
                 border-color: Theme.accent;
+                animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
                 sf-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { if (!root.sftp-open) { root.toggle-sftp-mode(); } }
+                    changed has-hover => {
+                        root.set-tip(
+                            self.has-hover,
+                            root.sftp-open ? "SFTP file browser" : "Switch to SFTP",
+                            self.absolute-position.x + self.width / 2,
+                            self.absolute-position.y + self.height + 6px
+                        );
+                    }
                 }
                 sf-t := HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 4px;
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 0px;
+                    alignment: center;
                     Image {
                         width: 12px; height: 12px;
                         y: (parent.height - self.height) / 2;
                         source: @image-url("../assets/icons/folder.svg");
                         colorize: root.sftp-open ? Theme.accent2 : Theme.muted;
+                        animate colorize { duration: Theme.motion-fast; easing: ease-out; }
                     }
-                    Text {
+                    AnimatedPillLabel {
+                        y: (parent.height - self.height) / 2;
+                        shown: root.show-sftp-label;
                         text: "SFTP";
-                        color: root.sftp-open ? Theme.text : Theme.muted;
+                        text-color: root.sftp-open ? Theme.text : Theme.muted;
                         font-size: 11px;
                         font-weight: root.sftp-open ? 600 : 500;
-                        vertical-alignment: center;
+                        leading-gap: 4px;
                     }
                 }
             }
@@ -504,24 +611,28 @@ component SessionToolbarControls inherits HorizontalLayout {
                     }
                 }
                 sp-main-inner := HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 6px;
-                    spacing: 5px;
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 0px;
+                    alignment: center;
                     Image {
                         width: 12px;
                         height: 12px;
                         y: (parent.height - self.height) / 2;
                         source: @image-url("../assets/icons/grid.svg");
                         colorize: root.split-active ? Theme.accent2 : Theme.muted;
+                        animate colorize { duration: Theme.motion-fast; easing: ease-out; }
                     }
-                    Text {
-                        text: root.split-active
-                            ? ("Split (" + root.split-pane-count + ")")
-                            : "Split";
-                        color: root.split-active ? Theme.text : (sp-main-ta.has-hover ? Theme.text : Theme.muted);
+                    AnimatedPillLabel {
+                        y: (parent.height - self.height) / 2;
+                        shown: root.show-split-label || root.show-split-count;
+                        text: root.show-split-label
+                            ? (root.split-active ? ("Split (" + root.split-pane-count + ")") : "Split")
+                            : root.split-pane-count;
+                        text-color: root.split-active ? Theme.text : (sp-main-ta.has-hover ? Theme.text : Theme.muted);
                         font-size: 11px;
                         font-weight: root.split-active ? 600 : 500;
-                        vertical-alignment: center;
+                        leading-gap: 5px;
                     }
                 }
             }
@@ -580,7 +691,9 @@ component SessionToolbarControls inherits HorizontalLayout {
             changed has-hover => {
                 root.set-tip(
                     self.has-hover,
-                    root.is-macos ? "Broadcast command to SSH tabs (Cmd+Shift+B)" : "Broadcast command to SSH tabs (Ctrl+Shift+B)",
+                    root.broadcast-open
+                        ? ("Broadcast active (" + root.broadcast-selected-count + " tabs) — click to close")
+                        : (root.is-macos ? "Broadcast command to SSH tabs (Cmd+Shift+B)" : "Broadcast command to SSH tabs (Ctrl+Shift+B)"),
                     self.absolute-position.x + self.width / 2,
                     self.absolute-position.y + self.height + 6px
                 );
@@ -588,24 +701,30 @@ component SessionToolbarControls inherits HorizontalLayout {
         }
 
         bc-pill-row := HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            spacing: 5px;
-            Rectangle {
-                width: 6px;
-                height: 6px;
+            padding-left: 7px;
+            padding-right: 7px;
+            spacing: 0px;
+            alignment: center;
+            Image {
+                width: 13px;
+                height: 13px;
                 y: (parent.height - self.height) / 2;
-                border-radius: 3px;
-                background: root.broadcast-open ? Theme.amber : Theme.faint;
+                source: @image-url("../assets/icons/broadcast.svg");
+                colorize: root.broadcast-open
+                    ? ((root.broadcast-live-mode && !root.broadcast-paused) ? Theme.amber : Theme.accent2)
+                    : (bc-pill-ta.has-hover ? Theme.text : Theme.muted);
+                animate colorize { duration: Theme.motion-fast; easing: ease-out; }
             }
-            Text {
-                text: root.broadcast-open
-                    ? ("Broadcast (" + root.broadcast-selected-count + ")")
-                    : "Broadcast";
-                color: root.broadcast-open ? Theme.text : (bc-pill-ta.has-hover ? Theme.text : Theme.muted);
+            AnimatedPillLabel {
+                y: (parent.height - self.height) / 2;
+                shown: root.show-bc-label || root.show-bc-count;
+                text: root.show-bc-label
+                    ? (root.broadcast-open ? ("Broadcast (" + root.broadcast-selected-count + ")") : "Broadcast")
+                    : root.broadcast-selected-count;
+                text-color: root.broadcast-open ? Theme.text : (bc-pill-ta.has-hover ? Theme.text : Theme.muted);
                 font-size: 11px;
                 font-weight: root.broadcast-open ? 600 : 500;
-                vertical-alignment: center;
+                leading-gap: 5px;
             }
         }
     }
@@ -637,19 +756,37 @@ component SessionToolbarControls inherits HorizontalLayout {
     }
     if root.active-tab-is-vnc : Rectangle {
         y: (parent.height - self.height) / 2;
-        width: 44px;
+        width: vo-row.preferred-width;
         height: 24px;
         border-radius: 7px;
         background: root.active-tab-vnc-view-only ? Theme.accent-tint : (vo-ta.has-hover ? Theme.panel : transparent);
         border-width: 1px;
         border-color: root.active-tab-vnc-view-only ? Theme.amber : Theme.border;
-        Text {
-            text: "View";
-            color: root.active-tab-vnc-view-only ? Theme.amber : Theme.muted;
-            font-size: 11px;
-            font-weight: 600;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+        animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
+        vo-row := HorizontalLayout {
+            padding-left: 7px;
+            padding-right: 7px;
+            spacing: 0px;
+            alignment: center;
+            Image {
+                width: 12px;
+                height: 12px;
+                y: (parent.height - self.height) / 2;
+                source: root.active-tab-vnc-view-only
+                    ? @image-url("../assets/icons/eye-off.svg")
+                    : @image-url("../assets/icons/eye.svg");
+                colorize: root.active-tab-vnc-view-only ? Theme.amber : Theme.muted;
+                animate colorize { duration: Theme.motion-fast; easing: ease-out; }
+            }
+            AnimatedPillLabel {
+                y: (parent.height - self.height) / 2;
+                shown: root.show-vo-label;
+                text: "View";
+                text-color: root.active-tab-vnc-view-only ? Theme.amber : Theme.muted;
+                font-size: 11px;
+                font-weight: 600;
+                leading-gap: 4px;
+            }
         }
         vo-ta := TouchArea {
             mouse-cursor: pointer;
@@ -872,6 +1009,8 @@ export component AppWindow inherits Window {
     in-out property <string> renderer-badge: "Balanced (Skia)";
     in-out property <string> renderer-pref: "balanced";
     in-out property <string> toolbar-layout: "inline"; // inline | hud-top | hud-bottom | two-row
+    in-out property <string> toolbar-density: "full"; // full | adaptive | icon-only
+    in-out property <bool> status-pill-expanded: false;
     in-out property <bool> toolbar-collapsed: false;
     in-out property <bool> ssh-cursor-visible: false;
     in-out property <length> ssh-cursor-x: 0px;
@@ -880,6 +1019,7 @@ export component AppWindow inherits Window {
     in-out property <length> ssh-cursor-h: 16px;
     in-out property <color> ssh-cursor-color: #6b8fff;
     in-out property <string> dpi-badge: "DPI: 100%";
+    in-out property <float> display-scale: 1.0;
     in-out property <string> perf-badge: "UI p95: 0.0 ms";
     in-out property <string> term-theme-label: "Graphite";
     in-out property <string> data-dir-display: "";
@@ -1194,6 +1334,7 @@ export component AppWindow inherits Window {
     callback apply-reduced-motion-changed(bool);
     callback set-renderer-pref(string);
     callback set-toolbar-layout(string);
+    callback set-toolbar-density(string);
     callback toggle-toolbar-collapsed();
     callback open-vault-or-creds();
     callback vault-modal-closed();
@@ -1408,11 +1549,12 @@ export component AppWindow inherits Window {
             HorizontalLayout {
                 padding-left: 8px;
                 padding-right: root.is-macos ? 8px : 4px;
-                padding-top: 5px;
-                padding-bottom: 5px;
+                padding-top: 3px;
+                padding-bottom: 3px;
                 spacing: 4px;
 
                 if root.is-macos : Rectangle {
+                    y: (parent.height - self.height) / 2;
                     property <bool> lights-hover: mac-close-ta.has-hover || mac-min-ta.has-hover || mac-max-ta.has-hover;
                     width: mac-lights-row.preferred-width;
                     height: 28px;
@@ -1514,6 +1656,7 @@ export component AppWindow inherits Window {
                 }
 
                 app-menu-btn := RemoxIconButton {
+                    y: (parent.height - self.height) / 2;
                     width: 30px;
                     height: 28px;
                     icon: @image-url("../assets/icons/menu.svg");
@@ -1528,6 +1671,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 RemoxIconButton {
+                    y: (parent.height - self.height) / 2;
                     width: 30px;
                     height: 28px;
                     icon: @image-url("../assets/icons/sidebar.svg");
@@ -1538,6 +1682,7 @@ export component AppWindow inherits Window {
                     clicked => { root.toggle-sidebar(); }
                 }
                 RemoxIconButton {
+                    y: (parent.height - self.height) / 2;
                     width: 30px;
                     height: 28px;
                     icon: @image-url("../assets/icons/search.svg");
@@ -1549,14 +1694,108 @@ export component AppWindow inherits Window {
 
                 Rectangle {
                     horizontal-stretch: 1;
+                    min-width: 12px;
+                    background: transparent;
+                }
+
+                if root.tabs.length > 0 && root.toolbar-layout == "hud-top" : titlebar-hud := Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 32px;
+                    preferred-width: tb-hud-inner.preferred-width + 14px;
+                    horizontal-stretch: 0;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: (Theme.light-mode ? Theme.surface : Theme.panel).transparentize(0.06);
+                    clip: true;
+
+                    // Cegah drag jendela tidak sengaja saat klik celah antar tombol di dalam pill HUD
+                    TouchArea { }
+
+                    tb-hud-inner := HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        spacing: 4px;
+                        alignment: center;
+
+                        if !root.toolbar-collapsed : SessionToolbarControls {
+                            show-host: false;
+                            is-macos: root.is-macos;
+                            active-tab-host: root.active-tab-host;
+                            active-tab-proto: root.active-tab-proto;
+                            active-tab-is-desktop: root.active-tab-is-desktop;
+                            active-tab-is-vnc: root.active-tab-is-vnc;
+                            active-tab-vnc-view-only: root.active-tab-vnc-view-only;
+                            vnc-scaling-mode: root.vnc-scaling-mode;
+                            rdp-smart-sizing: root.rdp-smart-sizing;
+                            active-tab-status-kind: root.active-tab-status-kind;
+                            active-tab-status-label: root.active-tab-status-label;
+                            active-tab-recording: root.active-tab-recording;
+                            active-tab-recording-label: root.active-tab-recording-label;
+                            sftp-open: root.sftp-open;
+                            split-active: root.split-active;
+                            split-pane-count: root.split-pane-count;
+                            split-popover-open: root.split-popover-open;
+                            broadcast-open: root.broadcast-open;
+                            broadcast-live-mode: root.broadcast-live-mode;
+                            broadcast-paused: root.broadcast-paused;
+                            broadcast-selected-count: root.broadcast-selected-count;
+                            find-open: root.find-open;
+                            settings-open: root.settings-open;
+                            focus-mode: root.focus-mode;
+                            toolbar-density: root.toolbar-density;
+                            status-expanded: root.status-pill-expanded;
+                            toggle-sftp-mode => { root.toggle-sftp-mode(); }
+                            toggle-split-view => { root.toggle-split-view(); }
+                            toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
+                            toggle-broadcast => { root.toggle-broadcast(); }
+                            toggle-find => { root.find-open = !root.find-open; }
+                            toggle-active-recording => { root.toggle-active-recording(); }
+                            toggle-settings => { root.settings-open = !root.settings-open; }
+                            toggle-vnc-view-only => { root.toggle-vnc-view-only(); }
+                            toggle-rdp-smart-sizing => { root.toggle-rdp-smart-sizing(); }
+                            open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
+                            reconnect-active-tab => { root.reconnect-active-tab(); }
+                            toggle-focus-mode => { root.toggle-focus-mode(); }
+                            toggle-status-expanded => { root.status-pill-expanded = !root.status-pill-expanded; }
+                            set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                        }
+
+                        if root.toolbar-collapsed : CompactStatusPill {
+                            y: (parent.height - self.height) / 2;
+                            status-kind: root.active-tab-status-kind;
+                            status-label: root.active-tab-status-label;
+                        }
+
+                        RemoxIconButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 24px;
+                            height: 24px;
+                            bordered: true;
+                            icon: root.toolbar-collapsed
+                                ? @image-url("../assets/icons/chevron-down.svg")
+                                : @image-url("../assets/icons/arrow-up.svg");
+                            icon-size: 11px;
+                            tooltip: root.toolbar-collapsed ? "Expand toolbar HUD" : "Hide toolbar HUD";
+                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                            clicked => { root.toggle-toolbar-collapsed(); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 12px;
                     background: transparent;
                 }
 
                 RemoxThemeToggle {
+                    y: (parent.height - self.height) / 2;
                     hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                     clicked => { root.toggle-ui-theme(); }
                 }
                 RemoxIconButton {
+                    y: (parent.height - self.height) / 2;
                     width: 30px;
                     height: 28px;
                     icon: @image-url("../assets/icons/panel-right.svg");
@@ -1568,6 +1807,8 @@ export component AppWindow inherits Window {
                     clicked => { root.toggle-details(); }
                 }
                 if !root.is-macos : HorizontalLayout {
+                    y: (parent.height - self.height) / 2;
+                    height: 28px;
                     spacing: 4px;
                     RemoxIconButton {
                         width: 36px;
@@ -2464,6 +2705,8 @@ export component AppWindow inherits Window {
                                         find-open: root.find-open;
                                         settings-open: root.settings-open;
                                         focus-mode: root.focus-mode;
+                                        toolbar-density: root.toolbar-density;
+                                        status-expanded: root.status-pill-expanded;
                                         toggle-sftp-mode => { root.toggle-sftp-mode(); }
                                         toggle-split-view => { root.toggle-split-view(); }
                                         toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
@@ -2476,6 +2719,7 @@ export component AppWindow inherits Window {
                                         open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
                                         reconnect-active-tab => { root.reconnect-active-tab(); }
                                         toggle-focus-mode => { root.toggle-focus-mode(); }
+                                        toggle-status-expanded => { root.status-pill-expanded = !root.status-pill-expanded; }
                                         set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                     }
 
@@ -2560,6 +2804,8 @@ export component AppWindow inherits Window {
                                     find-open: root.find-open;
                                     settings-open: root.settings-open;
                                     focus-mode: root.focus-mode;
+                                    toolbar-density: root.toolbar-density;
+                                    status-expanded: root.status-pill-expanded;
                                     toggle-sftp-mode => { root.toggle-sftp-mode(); }
                                     toggle-split-view => { root.toggle-split-view(); }
                                     toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
@@ -2572,6 +2818,7 @@ export component AppWindow inherits Window {
                                     open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
                                     reconnect-active-tab => { root.reconnect-active-tab(); }
                                     toggle-focus-mode => { root.toggle-focus-mode(); }
+                                    toggle-status-expanded => { root.status-pill-expanded = !root.status-pill-expanded; }
                                     set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                 }
                             }
@@ -2837,12 +3084,14 @@ export component AppWindow inherits Window {
                                         visible: !root.split-active;
                                         width: 100%;
                                         height: 100%;
+                                        background: Theme.term;
+                                        clip: true;
 
                                         Image {
                                             x: 0px;
                                             y: 0px;
-                                            width: 100%;
-                                            height: 100%;
+                                            width: root.ssh-image.width > 0 ? (root.ssh-image.width / max(0.5, root.display-scale)) * 1px : parent.width;
+                                            height: root.ssh-image.height > 0 ? (root.ssh-image.height / max(0.5, root.display-scale)) * 1px : parent.height;
                                             source: root.ssh-image;
                                             image-fit: fill;
                                             image-rendering: pixelated;
@@ -2935,6 +3184,7 @@ export component AppWindow inherits Window {
                                             broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
                                             container-w: split-stage.width;
                                             container-h: split-stage.height;
+                                            display-scale: root.display-scale;
                                             focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
                                             pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
                                             pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
@@ -2953,6 +3203,7 @@ export component AppWindow inherits Window {
                                             broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
                                             container-w: split-stage.width;
                                             container-h: split-stage.height;
+                                            display-scale: root.display-scale;
                                             focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
                                             pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
                                             pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
@@ -2971,6 +3222,7 @@ export component AppWindow inherits Window {
                                             broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
                                             container-w: split-stage.width;
                                             container-h: split-stage.height;
+                                            display-scale: root.display-scale;
                                             focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
                                             pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
                                             pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
@@ -2989,6 +3241,7 @@ export component AppWindow inherits Window {
                                             broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
                                             container-w: split-stage.width;
                                             container-h: split-stage.height;
+                                            display-scale: root.display-scale;
                                             focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
                                             pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
                                             pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
@@ -3007,6 +3260,7 @@ export component AppWindow inherits Window {
                                             broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
                                             container-w: split-stage.width;
                                             container-h: split-stage.height;
+                                            display-scale: root.display-scale;
                                             focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
                                             pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
                                             pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
@@ -3025,6 +3279,7 @@ export component AppWindow inherits Window {
                                             broadcast-live-active: root.broadcast-open && root.broadcast-live-mode && !root.broadcast-paused;
                                             container-w: split-stage.width;
                                             container-h: split-stage.height;
+                                            display-scale: root.display-scale;
                                             focus-pane(i) => { ssh-focus.focus(); root.split-focus-pane(i); }
                                             pointer-down(i, nx, ny) => { ssh-focus.focus(); root.split-pane-pointer-down(i, nx, ny); }
                                             pointer-move(i, nx, ny) => { root.split-pane-pointer-move(i, nx, ny); }
@@ -3605,7 +3860,9 @@ export component AppWindow inherits Window {
                                 visible: self.shown || self.opacity > 0.01;
                                 opacity: self.shown ? 1.0 : 0.0;
                                 animate opacity { duration: Theme.motion-fast; easing: ease-out; }
-                                x: max(10px, parent.width - self.width - 14px);
+                                x: (root.toolbar-layout == "hud-top" && !root.focus-mode)
+                                    ? max(10px, (parent.width - self.width) / 2)
+                                    : max(10px, parent.width - self.width - 14px);
                                 y: self.shown ? 8px : 2px;
                                 animate y { duration: Theme.motion-fast; easing: ease-out; }
                                 width: 262px;
@@ -3760,8 +4017,8 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // FLOATING HUD TOOLBAR (mode hud-top & hud-bottom)
-                            if root.tabs.length > 0 && (root.toolbar-layout == "hud-top" || root.toolbar-layout == "hud-bottom") : hud-box := Rectangle {
+                            // FLOATING HUD TOOLBAR (mode hud-bottom, atau fallback hud-top saat focus-mode)
+                            if root.tabs.length > 0 && (root.toolbar-layout == "hud-bottom" || (root.toolbar-layout == "hud-top" && root.focus-mode)) : hud-box := Rectangle {
                                 property <bool> is-top: root.toolbar-layout == "hud-top";
                                 width: hud-inner.preferred-width + 16px;
                                 height: 36px;
@@ -3812,6 +4069,8 @@ export component AppWindow inherits Window {
                                         find-open: root.find-open;
                                         settings-open: root.settings-open;
                                         focus-mode: root.focus-mode;
+                                        toolbar-density: root.toolbar-density;
+                                        status-expanded: root.status-pill-expanded;
                                         toggle-sftp-mode => { root.toggle-sftp-mode(); }
                                         toggle-split-view => { root.toggle-split-view(); }
                                         toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
@@ -3824,6 +4083,7 @@ export component AppWindow inherits Window {
                                         open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
                                         reconnect-active-tab => { root.reconnect-active-tab(); }
                                         toggle-focus-mode => { root.toggle-focus-mode(); }
+                                        toggle-status-expanded => { root.status-pill-expanded = !root.status-pill-expanded; }
                                         set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                                     }
 
@@ -4454,6 +4714,7 @@ export component AppWindow inherits Window {
         renderer-text: root.renderer-badge;
         renderer-pref <=> root.renderer-pref;
         toolbar-layout <=> root.toolbar-layout;
+        toolbar-density <=> root.toolbar-density;
         toggle-ui-theme => { root.toggle-ui-theme(); }
         cycle-terminal-theme => { root.cycle-terminal-theme(); }
         adjust-terminal-font(d) => { root.adjust-terminal-font(d); }
@@ -4467,6 +4728,7 @@ export component AppWindow inherits Window {
         open-logs-dir => { root.open-session-logs(); }
         set-renderer-pref(p) => { root.set-renderer-pref(p); }
         set-toolbar-layout(m) => { root.set-toolbar-layout(m); }
+        set-toolbar-density(d) => { root.set-toolbar-density(d); }
         close-requested => { root.show-settings-modal = false; }
     }
 
@@ -4550,8 +4812,10 @@ export component AppWindow inherits Window {
     }
 
     if root.split-popover-open : Rectangle {
-        x: clamp(root.stage-x + root.stage-w - 348px, 12px, max(12px, parent.width - self.width - 12px));
-        y: root.stage-y + 8px;
+        x: (root.toolbar-layout == "hud-top" && !root.focus-mode)
+            ? clamp((parent.width - self.width) / 2, 12px, max(12px, parent.width - self.width - 12px))
+            : clamp(root.stage-x + root.stage-w - 348px, 12px, max(12px, parent.width - self.width - 12px));
+        y: (root.toolbar-layout == "hud-top" && !root.focus-mode) ? 42px : (root.stage-y + 8px);
         width: 340px;
         height: sp-pop-box.preferred-height;
         border-radius: 12px;

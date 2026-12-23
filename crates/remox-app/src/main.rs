@@ -862,7 +862,15 @@ fn init_app_runtime(
         .map(normalize_toolbar_layout)
         .unwrap_or("inline");
     app.set_toolbar_layout(saved_toolbar.into());
+    let saved_density = store
+        .settings
+        .toolbar_density
+        .as_deref()
+        .map(normalize_toolbar_density)
+        .unwrap_or("full");
+    app.set_toolbar_density(saved_density.into());
     app.set_dpi_badge(format!("DPI: {:.0}%", initial_scale * 100.0).into());
+    app.set_display_scale(initial_scale);
     app.set_data_dir_display(data_dir.to_string_lossy().as_ref().into());
 
     let light_ui = store
@@ -1281,7 +1289,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             s.pending_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
             s.pending_ensure_tab_visible = s.active_tab_idx;
             let label = match norm {
-                "hud-top" => "Floating HUD (Top)",
+                "hud-top" => "Titlebar HUD (Top)",
                 "hud-bottom" => "Floating HUD (Bottom)",
                 "two-row" => "Two-Row Bar",
                 _ => "Inline (Collapsible)",
@@ -1291,6 +1299,32 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 &mut s,
                 "info",
                 format!("Session toolbar layout: {label}."),
+            );
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let st = Rc::clone(state);
+        app.on_set_toolbar_density(move |density| {
+            let Some(app) = app_weak.upgrade() else { return; };
+            let norm = normalize_toolbar_density(&density);
+            app.set_toolbar_density(norm.into());
+            app.set_status_pill_expanded(false);
+            let mut s = st.borrow_mut();
+            s.store.settings.toolbar_density = Some(norm.to_string());
+            let _ = s.store.save_settings();
+            s.pending_ensure_tab_visible = s.active_tab_idx;
+            let label = match norm {
+                "adaptive" => "Adaptive (Active Expands)",
+                "icon-only" => "Icon-Only",
+                _ => "Full (Icon + Text)",
+            };
+            push_toast(
+                &app,
+                &mut s,
+                "info",
+                format!("Toolbar button style: {label}."),
             );
         });
     }
@@ -1507,6 +1541,12 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 app.invoke_set_toolbar_layout("hud-bottom".into());
             } else if id == "action:toolbar_two_row" {
                 app.invoke_set_toolbar_layout("two-row".into());
+            } else if id == "action:toolbar_density_full" {
+                app.invoke_set_toolbar_density("full".into());
+            } else if id == "action:toolbar_density_adaptive" {
+                app.invoke_set_toolbar_density("adaptive".into());
+            } else if id == "action:toolbar_density_icon_only" {
+                app.invoke_set_toolbar_density("icon-only".into());
             } else if id == "action:toolbar_toggle_collapse" {
                 app.invoke_toggle_toolbar_collapsed();
             } else if id == "action:open_vault" {
@@ -4485,6 +4525,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 if (live_scale - s.scale_factor).abs() > 0.001 {
                     s.scale_factor = live_scale;
                     app.set_dpi_badge(format!("DPI: {:.0}%", live_scale * 100.0).into());
+                    app.set_display_scale(live_scale);
                 }
                 if (live_scale - s.last_rendered_scale).abs() > 0.001 {
                     s.force_ssh_redraw = true;
@@ -6177,6 +6218,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     if (live_scale - s.scale_factor).abs() > 0.001 {
         s.scale_factor = live_scale;
         app.set_dpi_badge(format!("DPI: {:.0}%", live_scale * 100.0).into());
+        app.set_display_scale(live_scale);
         s.force_ssh_redraw = true;
     }
 
@@ -7027,6 +7069,14 @@ fn normalize_toolbar_layout(raw: &str) -> &'static str {
         "hud-bottom" | "hud_bottom" => "hud-bottom",
         "two-row" | "two_row" => "two-row",
         _ => "inline",
+    }
+}
+
+fn normalize_toolbar_density(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "adaptive" | "smart" => "adaptive",
+        "icon-only" | "icon_only" | "icons" | "compact" => "icon-only",
+        _ => "full",
     }
 }
 
@@ -8533,9 +8583,12 @@ fn refresh_palette_rows(app: &AppWindow, s: &AppState, query: &str) {
         ("action:renderer_gpu", "Renderer: GPU (Skia)", "Hardware accelerated (OpenGL / Metal) · Restart to apply", "action"),
         ("action:renderer_software", "Renderer: Low RAM (Software)", "Minimal RAM / RDP fallback · Restart to apply", "action"),
         ("action:toolbar_inline", "Toolbar: Inline (Collapsible)", "Single top bar with collapse toggle", "action"),
-        ("action:toolbar_hud_top", "Toolbar: Floating HUD (Top)", "Full-width tab bar + top-right floating pill", "action"),
+        ("action:toolbar_hud_top", "Toolbar: Titlebar HUD (Top)", "Full-width tab bar + centered HUD pill in top titlebar", "action"),
         ("action:toolbar_hud_bottom", "Toolbar: Floating HUD (Bottom)", "Full-width tab bar + bottom-center floating pill", "action"),
         ("action:toolbar_two_row", "Toolbar: Two-Row Bar", "Full-width tab bar + collapsible sub-toolbar", "action"),
+        ("action:toolbar_density_full", "Toolbar Style: Full (Icon + Text)", "Show icon and label on every toolbar button", "action"),
+        ("action:toolbar_density_adaptive", "Toolbar Style: Adaptive (Active Expands)", "Compact Connected dot + active button expands to text", "action"),
+        ("action:toolbar_density_icon_only", "Toolbar Style: Icon-Only", "Show icons only with tooltips and active counts", "action"),
         ("action:toolbar_toggle_collapse", "Toggle Session Toolbar Collapse", "Show or hide session toolbar controls", "action"),
         ("action:open_vault", "Credentials / Vault", "Manage secrets", "action"),
         ("action:toggle_sidebar", "Toggle sidebar", "Workspace", "action"),
@@ -12999,6 +13052,18 @@ fn set_split_image(app: &AppWindow, slot: usize, img: Image) {
     }
 }
 
+fn get_split_image(app: &AppWindow, slot: usize) -> Image {
+    match slot {
+        0 => app.get_split_img_0(),
+        1 => app.get_split_img_1(),
+        2 => app.get_split_img_2(),
+        3 => app.get_split_img_3(),
+        4 => app.get_split_img_4(),
+        5 => app.get_split_img_5(),
+        _ => Image::default(),
+    }
+}
+
 fn split_slot_tab_index(s: &AppState, slot_idx: i32) -> Option<usize> {
     let tid = s.split.pane_tab_ids.get(usize::try_from(slot_idx).ok()?)?;
     s.tabs.iter().position(|t| t.tab_id == *tid)
@@ -13253,15 +13318,51 @@ fn begin_exit_split_view(app: &AppWindow, s: &mut AppState) {
     s.split.exiting_until = Some(now + Duration::from_millis(225));
     s.suppress_resize_until = Some(now + Duration::from_millis(245));
     s.pending_resize_deadline = Some(now + Duration::from_millis(250));
+    if let Some(active_tid) = s
+        .active_tab_idx
+        .and_then(|i| s.tabs.get(i))
+        .map(|t| t.tab_id.clone())
+        .filter(|tid| s.split.contains(tid))
+        .or_else(|| s.split.pane_tab_ids.first().cloned())
+    {
+        let (stage_w, stage_h) = split_stage_logical_size(app);
+        let scale = app.window().scale_factor().max(0.5);
+        let full_rect = SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+        let (pw, ph) = pane_canvas_physical_size(stage_w, stage_h, full_rect, scale);
+        let (p_cols, p_rows) = s.term_renderer.grid_dimensions_for_pixels(pw, ph, scale);
+        if let Some(tab) = s.tabs.iter_mut().find(|t| t.tab_id == active_tid) {
+            if let TabBackend::Ssh(ssh) = &mut tab.backend {
+                ssh.engine.resize(p_cols, p_rows);
+                if let Some(h) = &ssh.handle {
+                    h.resize(p_cols as u32, p_rows as u32);
+                }
+                ssh.last_pane_phys = (0, 0);
+                ssh.last_rendered_gen = u64::MAX;
+            }
+        }
+        s.force_ssh_redraw = true;
+    }
     sync_split_ui(app, s, false);
 }
 
 fn complete_exit_split_view(app: &AppWindow, s: &mut AppState) {
+    if !app.get_sftp_open() && !app.get_active_tab_is_rdp() && !app.get_active_tab_is_vnc() {
+        let focused_slot = s
+            .active_tab_idx
+            .and_then(|i| s.tabs.get(i))
+            .and_then(|t| s.split.pane_tab_ids.iter().position(|id| id == &t.tab_id))
+            .unwrap_or(0);
+        let img = get_split_image(app, focused_slot);
+        if img.size().width > 0 && img.size().height > 0 {
+            app.set_ssh_image(img);
+        }
+    }
     s.split.active = false;
     s.split.exiting_until = None;
     s.split.pending_layout_commit = None;
     s.split.zoomed_tab_id = None;
     s.split.pane_tab_ids.clear();
+    s.last_ssh_grid = (0, 0);
     s.force_ssh_redraw = true;
     s.last_rendered_tab_id.clear();
     s.last_rendered_ssh_gen = u64::MAX;
@@ -13457,7 +13558,7 @@ fn render_split_panes_tick(
             continue;
         };
         let is_focused = active_tab_idx == Some(tab_idx);
-        let rect = if zoomed_id.as_deref() == Some(pane_tid.as_str()) {
+        let rect = if zoomed_id.as_deref() == Some(pane_tid.as_str()) || (exiting && is_focused) {
             SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
         } else {
             rects.get(slot_idx).copied().unwrap_or(SplitRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })
@@ -16640,5 +16741,24 @@ mod ui_tests {
         let visible = eng_plain.extract_visible_text();
         let non_empty: Vec<&str> = visible.lines().take(3).collect();
         assert_eq!(non_empty, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn toolbar_density_normalization_and_settings_roundtrip() {
+        assert_eq!(super::normalize_toolbar_density("full"), "full");
+        assert_eq!(super::normalize_toolbar_density("Adaptive"), "adaptive");
+        assert_eq!(super::normalize_toolbar_density("smart"), "adaptive");
+        assert_eq!(super::normalize_toolbar_density("icon-only"), "icon-only");
+        assert_eq!(super::normalize_toolbar_density("icon_only"), "icon-only");
+        assert_eq!(super::normalize_toolbar_density("icons"), "icon-only");
+        assert_eq!(super::normalize_toolbar_density("compact"), "icon-only");
+        assert_eq!(super::normalize_toolbar_density("unknown"), "full");
+
+        let mut settings = remox_core::models::AppSettings::default();
+        assert_eq!(settings.toolbar_density, None);
+        settings.toolbar_density = Some("adaptive".to_string());
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: remox_core::models::AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.toolbar_density.as_deref(), Some("adaptive"));
     }
 }

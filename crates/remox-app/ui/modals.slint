@@ -3310,6 +3310,7 @@ export component SettingsModal inherits ModalShell {
     in property <string> renderer-text: "";
     in-out property <string> renderer-pref: "software";
     in-out property <string> toolbar-layout: "inline";
+    in-out property <string> toolbar-density: "full";
 
     callback toggle-ui-theme();
     callback cycle-terminal-theme();
@@ -3324,6 +3325,7 @@ export component SettingsModal inherits ModalShell {
     callback open-logs-dir();
     callback set-renderer-pref(string);
     callback set-toolbar-layout(string);
+    callback set-toolbar-density(string);
 
     VerticalLayout {
         spacing: 12px;
@@ -3456,6 +3458,27 @@ export component SettingsModal inherits ModalShell {
                         clicked => {
                             root.toolbar-layout = opt.id;
                             root.set-toolbar-layout(opt.id);
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                FieldLabel { text: "Toolbar button style"; }
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 6px;
+                    for opt in [
+                        { id: "full", label: "Full" },
+                        { id: "adaptive", label: "Adaptive" },
+                        { id: "icon-only", label: "Icon-Only" },
+                    ] : ChoiceChip {
+                        label: opt.label;
+                        selected: root.toolbar-density == opt.id;
+                        clicked => {
+                            root.toolbar-density = opt.id;
+                            root.set-toolbar-density(opt.id);
                         }
                     }
                 }
