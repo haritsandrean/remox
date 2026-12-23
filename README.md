@@ -66,7 +66,7 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 
 ## System Requirements
 
-- **Windows (Tested):** Windows 10 (64-bit / x64) or Windows 11 (64-bit / x64), `x86_64` CPU; OpenGL GPU support optional (Remox automatically falls back to its built-in software renderer inside RDP sessions or if GPU initialization fails).
+- **Windows (Tested):** Windows 10 (64-bit / x64) or Windows 11 (64-bit / x64), `x86_64` CPU; requires **Microsoft Visual C++ 2015–2022 Redistributable (x64)** ([vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe)) for `MSVCP140.dll` / `VCRUNTIME140.dll` on clean machines. OpenGL GPU support optional (Remox automatically falls back to its built-in software renderer inside RDP sessions or if GPU initialization fails).
 - **macOS (Tested on Apple Silicon, Unsigned):** macOS 12 (Monterey) or later, Apple Silicon (`arm64`) for prebuilt `.dmg` releases (Intel `x86_64` can be built from source). Prebuilt releases are ad-hoc signed without Apple notarization and require one-time `xattr` quarantine removal after installation.
 - **Building from Source:** Stable Rust toolchain (`rustup` / `cargo`, Rust 2021 edition), Visual Studio C++ Build Tools (MSVC) on Windows or Xcode Command Line Tools on macOS.
 
@@ -74,8 +74,9 @@ Licensed under [GPL-3.0-only](LICENSE). Third-party crates and bundled font lice
 
 ### Windows (x64)
 
-- **Installer (`Remox-<version>-x64-Setup.exe`):** Per-user NSIS installer that installs Remox cleanly without administrator rights.
+- **Installer (`Remox-<version>-x64-Setup.exe`):** Per-user NSIS installer that installs Remox cleanly without administrator rights, checks for the Visual C++ runtime before setup, and offers a **Launch Remox** option when finished.
 - **Portable (`Remox-<version>-x64-portable.zip`):** Extract anywhere and run `remox.exe` directly.
+- **Prerequisite on clean Windows 10/11 PCs:** If `MSVCP140.dll` is not found when launching Remox (common on fresh installs without Visual Studio or other C++ apps), install the official [Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) once. The installer detects this automatically and provides a direct download prompt; portable ZIP users need to ensure it is installed.
 
 ### macOS (Apple Silicon `arm64`, Unsigned `.dmg`)
 

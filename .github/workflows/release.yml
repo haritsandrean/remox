@@ -138,7 +138,7 @@ jobs:
           ## Remox Release
 
           ### Downloads
-          - **Windows (x64, tested):** Per-user NSIS installer (`*-Setup.exe`) and portable ZIP (`*-portable.zip`), verified with `SHA256SUMS.txt`.
+          - **Windows (x64, tested):** Per-user NSIS installer (`*-Setup.exe`) and portable ZIP (`*-portable.zip`), verified with `SHA256SUMS.txt`. Clean Windows 10/11 PCs without `MSVCP140.dll` require the official [Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) (the installer checks for it automatically).
           - **macOS (arm64, Apple Silicon, tested, ad-hoc signed):** Disk image (`*-macOS-arm64.dmg`), verified with `SHA256SUMS-macOS-arm64.txt`. Install in one command:
             ```bash
             curl -fsSL https://raw.githubusercontent.com/haritsandrean/remox/main/installer/install_macos.sh | bash

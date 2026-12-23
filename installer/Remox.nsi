@@ -31,6 +31,9 @@ ShowUninstDetails show
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${__FILEDIR__}\..\LICENSE"
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Remox.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch Remox"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -44,10 +47,41 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "0.1.0.0"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "GPL-3.0-only"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${APP_VERSION}"
 
+Var VcRedistMissing
+
+Function CheckVcRedistX64
+  StrCpy $VcRedistMissing "0"
+  ${DisableX64FSRedirection}
+  ${IfNot} ${FileExists} "$SYSDIR\msvcp140.dll"
+  ${OrIfNot} ${FileExists} "$SYSDIR\vcruntime140.dll"
+    StrCpy $VcRedistMissing "1"
+  ${EndIf}
+  ${EnableX64FSRedirection}
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "Remox requires 64-bit Windows."
     Abort
+  ${EndIf}
+
+  Call CheckVcRedistX64
+  ${If} $VcRedistMissing == "1"
+    MessageBox MB_YESNOCANCEL|MB_ICONEXCLAMATION \
+      "Remox requires the Microsoft Visual C++ 2015-2022 Redistributable (x64) (MSVCP140.dll was not found on this PC).$\r$\n$\r$\n- Click Yes to download the official Microsoft installer and exit setup for now.$\r$\n- Click No to continue installing Remox anyway (install the Visual C++ Redistributable before launching Remox).$\r$\n- Click Cancel to exit setup." \
+      /SD IDNO IDYES open_vcredist IDNO continue_install
+    Abort
+    open_vcredist:
+      ExecShell "open" "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+      Abort
+    continue_install:
+  ${EndIf}
+FunctionEnd
+
+Function FinishPageShow
+  Call CheckVcRedistX64
+  ${If} $VcRedistMissing == "1"
+    SendMessage $mui.FinishPage.Run ${BM_SETCHECK} ${BST_UNCHECKED} 0
   ${EndIf}
 FunctionEnd
 
