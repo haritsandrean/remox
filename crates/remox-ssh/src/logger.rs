@@ -2,10 +2,23 @@
 
 use chrono::Local;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 const MAX_LOG_LINE_CHARS: usize = 16_384;
+const MAX_OSC_SEQ_LEN: usize = 2048;
+const MAX_CSI_SEQ_LEN: usize = 64;
+
+fn is_disallowed_log_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
 
 /// Mode format penulisan file log sesi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,6 +68,7 @@ impl SessionLogMode {
 enum StripState {
     Normal,
     Esc,
+    Charset,
     Csi,
     Osc,
     OscEsc,
@@ -64,6 +78,7 @@ enum StripState {
 #[derive(Debug, Clone)]
 pub struct AnsiStripper {
     state: StripState,
+    seq_len: usize,
 }
 
 impl Default for AnsiStripper {
@@ -76,6 +91,7 @@ impl AnsiStripper {
     pub fn new() -> Self {
         Self {
             state: StripState::Normal,
+            seq_len: 0,
         }
     }
 
@@ -85,30 +101,54 @@ impl AnsiStripper {
         for ch in text.chars() {
             match self.state {
                 StripState::Normal => match ch {
-                    '\x1b' => self.state = StripState::Esc,
+                    '\x1b' => {
+                        self.state = StripState::Esc;
+                        self.seq_len = 0;
+                    }
                     '\r' => {}
                     '\n' | '\t' => out.push(ch),
-                    c if c.is_control() => {}
+                    c if is_disallowed_log_char(c) => {}
                     _ => out.push(ch),
                 },
                 StripState::Esc => match ch {
-                    '[' => self.state = StripState::Csi,
-                    ']' => self.state = StripState::Osc,
-                    '(' | ')' | '*' | '+' => self.state = StripState::Normal,
+                    '[' => {
+                        self.state = StripState::Csi;
+                        self.seq_len = 0;
+                    }
+                    ']' => {
+                        self.state = StripState::Osc;
+                        self.seq_len = 0;
+                    }
+                    '(' | ')' | '*' | '+' => self.state = StripState::Charset,
                     _ => self.state = StripState::Normal,
                 },
+                StripState::Charset => {
+                    self.state = StripState::Normal;
+                }
                 StripState::Csi => {
-                    if ('@'..='~').contains(&ch) {
+                    self.seq_len += 1;
+                    if ('@'..='~').contains(&ch) || matches!(ch, '\x18' | '\x1a') || self.seq_len > MAX_CSI_SEQ_LEN {
                         self.state = StripState::Normal;
+                        self.seq_len = 0;
                     }
                 }
                 StripState::Osc => match ch {
-                    '\x07' => self.state = StripState::Normal,
+                    '\x07' | '\x18' | '\x1a' => {
+                        self.state = StripState::Normal;
+                        self.seq_len = 0;
+                    }
                     '\x1b' => self.state = StripState::OscEsc,
-                    _ => {}
+                    _ => {
+                        self.seq_len += 1;
+                        if self.seq_len > MAX_OSC_SEQ_LEN {
+                            self.state = StripState::Normal;
+                            self.seq_len = 0;
+                        }
+                    }
                 },
                 StripState::OscEsc => {
                     self.state = StripState::Normal;
+                    self.seq_len = 0;
                 }
             }
         }
@@ -152,8 +192,9 @@ fn clean_pager_line(trimmed: &str) -> Option<&str> {
 
 /// Penulis log sesi terminal yang membersihkan ANSI, pager Cisco/network (`--More--`), dan overwrite baris.
 pub struct SessionLogger {
-    file: File,
+    file: BufWriter<File>,
     state: StripState,
+    seq_len: usize,
     csi_params: String,
     line_buf: Vec<char>,
     cursor: usize,
@@ -167,11 +208,23 @@ impl SessionLogger {
 
     pub fn open_with_mode(path: &Path, mode: SessionLogMode) -> std::io::Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let existed = parent.exists();
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
-            {
+            if !existed {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(not(unix))]
+            let _ = existed;
+        }
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing to write session log through a symlink.",
+                ));
             }
         }
         let mut opts = OpenOptions::new();
@@ -181,22 +234,25 @@ impl SessionLogger {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(path)?;
+        let file = opts.open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
+        let mut writer = BufWriter::new(file);
         if !mode.is_network_clean() {
             let header = format!(
                 "=== Remox session log started at {} ===\n",
                 Local::now().format("%Y-%m-%d %H:%M:%S")
             );
-            file.write_all(header.as_bytes())?;
+            writer.write_all(header.as_bytes())?;
+            writer.flush()?;
         }
         Ok(Self {
-            file,
+            file: writer,
             state: StripState::Normal,
+            seq_len: 0,
             csi_params: String::new(),
             line_buf: Vec::new(),
             cursor: 0,
@@ -289,33 +345,56 @@ impl SessionLogger {
                         self.flush_line_buf();
                     }
                     '\t' => self.write_char_at_cursor('\t'),
-                    c if c.is_control() => {}
+                    c if is_disallowed_log_char(c) => {}
                     c => self.write_char_at_cursor(c),
                 },
                 StripState::Esc => match ch {
                     '[' => {
                         self.csi_params.clear();
+                        self.seq_len = 0;
                         self.state = StripState::Csi;
                     }
-                    ']' => self.state = StripState::Osc,
-                    '(' | ')' | '*' | '+' => self.state = StripState::Normal,
+                    ']' => {
+                        self.seq_len = 0;
+                        self.state = StripState::Osc;
+                    }
+                    '(' | ')' | '*' | '+' => self.state = StripState::Charset,
                     _ => self.state = StripState::Normal,
                 },
+                StripState::Charset => {
+                    self.state = StripState::Normal;
+                }
                 StripState::Csi => {
+                    self.seq_len += 1;
                     if ('@'..='~').contains(&ch) {
                         self.apply_csi(ch);
                         self.state = StripState::Normal;
+                        self.seq_len = 0;
+                    } else if matches!(ch, '\x18' | '\x1a') || self.seq_len > MAX_CSI_SEQ_LEN {
+                        self.csi_params.clear();
+                        self.state = StripState::Normal;
+                        self.seq_len = 0;
                     } else if self.csi_params.len() < 32 {
                         self.csi_params.push(ch);
                     }
                 }
                 StripState::Osc => match ch {
-                    '\x07' => self.state = StripState::Normal,
+                    '\x07' | '\x18' | '\x1a' => {
+                        self.state = StripState::Normal;
+                        self.seq_len = 0;
+                    }
                     '\x1b' => self.state = StripState::OscEsc,
-                    _ => {}
+                    _ => {
+                        self.seq_len += 1;
+                        if self.seq_len > MAX_OSC_SEQ_LEN {
+                            self.state = StripState::Normal;
+                            self.seq_len = 0;
+                        }
+                    }
                 },
                 StripState::OscEsc => {
                     self.state = StripState::Normal;
+                    self.seq_len = 0;
                 }
             }
         }
@@ -363,6 +442,20 @@ mod tests {
         let p3 = stripper.push_bytes(b"\x1b]0;Window Title\x07!");
         let combined = format!("{p1}{p2}{p3}");
         assert_eq!(combined, "host ok\nnext!");
+    }
+
+    #[test]
+    fn ansi_stripper_recovers_from_unclosed_osc_overflow() {
+        let mut stripper = AnsiStripper::new();
+        let mut payload = Vec::with_capacity(MAX_OSC_SEQ_LEN + 64);
+        payload.extend_from_slice(b"\x1b]0;");
+        payload.extend(std::iter::repeat_n(b'A', MAX_OSC_SEQ_LEN + 16));
+        payload.extend_from_slice(b"after_overflow");
+        let out = stripper.push_bytes(&payload);
+        assert!(
+            out.ends_with("after_overflow"),
+            "output harus pulih setelah OSC overflow, dapat: {out:?}"
+        );
     }
 
     #[test]

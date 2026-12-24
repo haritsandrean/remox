@@ -2,11 +2,7 @@
 
 use chrono::Local;
 use remox_core::{validate_session, AppSettings, Session, Snippet, WorkspaceSnapshot};
-use remox_migrate::{
-    dry_run_migration, export_mobaxterm_file, export_remox_json, export_securecrt_dir,
-    import_mobaxterm_file, import_remox_json, import_securecrt_dir, DryRunReport, DryRunStatus,
-    PorterImportResult,
-};
+use remox_migrate::{dry_run_migration, DryRunReport, DryRunStatus, PorterImportResult};
 use remox_storage::{
     atomic_write_text, load_known_hosts, load_rdp_known_certs, load_rdp_server_names,
     load_sessions, load_settings, load_vnc_known_hosts, load_workspace, save_known_hosts_atomic,
@@ -237,6 +233,7 @@ impl AppDataStore {
             rdp_scale: "auto".to_string(),
             rdp_clipboard: true,
             rdp_drives: false,
+            rdp_drive_paths: Vec::new(),
             rdp_keyboard: "local".to_string(),
             vnc_scaling: "fit".to_string(),
             vnc_view_only: false,
@@ -994,7 +991,7 @@ impl AppDataStore {
         })
     }
 
-    fn merge_porter_import(&mut self, res: PorterImportResult) -> Result<(usize, usize), String> {
+    pub fn merge_porter_import(&mut self, res: PorterImportResult) -> Result<(usize, usize), String> {
         let imported = res.imported;
         let skipped = res.skipped;
         for f in res.folders {
@@ -1009,44 +1006,9 @@ impl AppDataStore {
         self.save_sessions()?;
         Ok((imported, skipped))
     }
-
-    pub fn import_remox_json_file(&mut self, path: &Path) -> Result<(usize, usize), String> {
-        let res = import_remox_json(path).map_err(|e| format!("failed to import Remox JSON: {e}"))?;
-        self.merge_porter_import(res)
-    }
-
-    pub fn export_remox_json_file(&self, path: &Path) -> Result<usize, String> {
-        guard_external_export_target(path, &self.data_dir)?;
-        export_remox_json(path, &self.sessions, &self.folders)
-            .map_err(|e| format!("failed to export Remox JSON: {e}"))
-    }
-
-    pub fn import_securecrt_folder(&mut self, root: &Path) -> Result<(usize, usize), String> {
-        let res =
-            import_securecrt_dir(root).map_err(|e| format!("failed to import SecureCRT: {e}"))?;
-        self.merge_porter_import(res)
-    }
-
-    pub fn export_securecrt_folder(&self, root: &Path) -> Result<usize, String> {
-        guard_external_export_target(root, &self.data_dir)?;
-        export_securecrt_dir(root, &self.sessions)
-            .map_err(|e| format!("failed to export SecureCRT: {e}"))
-    }
-
-    pub fn import_mobaxterm_file_path(&mut self, path: &Path) -> Result<(usize, usize), String> {
-        let res =
-            import_mobaxterm_file(path).map_err(|e| format!("failed to import MobaXterm: {e}"))?;
-        self.merge_porter_import(res)
-    }
-
-    pub fn export_mobaxterm_file_path(&self, path: &Path) -> Result<usize, String> {
-        guard_external_export_target(path, &self.data_dir)?;
-        export_mobaxterm_file(path, &self.sessions)
-            .map_err(|e| format!("failed to export MobaXterm: {e}"))
-    }
 }
 
-fn guard_external_export_target(target: &Path, preview_dir: &Path) -> Result<(), String> {
+pub fn guard_external_export_target(target: &Path, preview_dir: &Path) -> Result<(), String> {
     if target.to_string_lossy().trim().is_empty() {
         return Err("Destination path cannot be empty.".to_string());
     }
@@ -1285,7 +1247,7 @@ pub fn rekey_vault_and_sessions(
     }
 
     new_vault
-        .save_atomic(vault_path)
+        .save_atomic_without_legacy_backup(vault_path)
         .map_err(|e| format!("Failed to save rekeyed vault.dat: {e}"))?;
 
     if let Err(err) = save_sessions_atomic(sessions_path, &updated_sessions, folders) {

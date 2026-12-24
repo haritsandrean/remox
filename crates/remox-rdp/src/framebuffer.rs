@@ -59,21 +59,26 @@ impl LatestFrameBuffer {
             })
     }
 
-    /// Tulis frame RGBA baru dan naikkan penghitung generasi.
+    /// Tulis frame RGBA baru dan naikkan penghitung generasi hanya bila frame valid.
     pub fn publish_rgba(&self, width: u32, height: u32, rgba: Vec<u8>) -> u64 {
-        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let expected_len = (width as usize) * (height as usize) * 4;
-        if rgba.len() == expected_len && width > 0 && height > 0 {
-            if let Ok(mut guard) = self.inner.write() {
-                *guard = RgbaFrame {
-                    width,
-                    height,
-                    rgba,
-                    generation: next_gen,
-                };
-            }
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return self.generation();
+        };
+        if width > 0 && height > 0 && rgba.len() == expected_len {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            *guard = RgbaFrame {
+                width,
+                height,
+                rgba,
+                generation: next_gen,
+            };
+            return next_gen;
         }
-        next_gen
+        self.generation()
     }
 
     pub fn snapshot(&self) -> RgbaFrame {

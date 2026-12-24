@@ -1,16 +1,34 @@
 //! State machine terminal berbasis `alacritty_terminal` dengan bounded channel dan time-slice.
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event as AlacEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{point_to_viewport, Config, Term};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, StdSyncHandler};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
+
+/// Listener internal agar respons `Event::PtyWrite` (DSR/DA1/OSC) dapat dikirim balik ke transport.
+#[derive(Clone, Default)]
+struct PtyEventListener {
+    write_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+}
+
+impl EventListener for PtyEventListener {
+    fn send_event(&self, event: AlacEvent) {
+        if let AlacEvent::PtyWrite(text) = event {
+            if let Ok(guard) = self.write_tx.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(text.into_bytes());
+                }
+            }
+        }
+    }
+}
 
 const DATA_CHANNEL_CAPACITY: usize = 256;
 const MAX_BATCH_BYTES: usize = 64 * 1024;
@@ -221,9 +239,11 @@ enum TermControl {
 pub struct TerminalEngine {
     data_tx: mpsc::Sender<Vec<u8>>,
     ctrl_tx: mpsc::UnboundedSender<TermControl>,
-    snapshot: Arc<RwLock<TerminalSnapshot>>,
+    snapshot: Arc<RwLock<Arc<TerminalSnapshot>>>,
+    generation: Arc<AtomicU64>,
     dirty: Arc<AtomicBool>,
     cwd: Arc<RwLock<Option<TerminalCwd>>>,
+    pty_write_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
 }
 
 impl TerminalEngine {
@@ -233,16 +253,20 @@ impl TerminalEngine {
         let rows = rows.max(1);
         let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(DATA_CHANNEL_CAPACITY);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<TermControl>();
-        let snapshot = Arc::new(RwLock::new(TerminalSnapshot::empty(cols, rows)));
+        let snapshot = Arc::new(RwLock::new(Arc::new(TerminalSnapshot::empty(cols, rows))));
+        let generation = Arc::new(AtomicU64::new(0));
         let dirty = Arc::new(AtomicBool::new(true));
         let cwd = Arc::new(RwLock::new(None));
+        let pty_write_tx = Arc::new(Mutex::new(None));
 
         let engine = Arc::new(Self {
             data_tx,
             ctrl_tx,
             snapshot: Arc::clone(&snapshot),
+            generation: Arc::clone(&generation),
             dirty: Arc::clone(&dirty),
             cwd: Arc::clone(&cwd),
+            pty_write_tx: Arc::clone(&pty_write_tx),
         });
 
         rt.spawn(run_terminal_worker(
@@ -251,10 +275,23 @@ impl TerminalEngine {
             data_rx,
             ctrl_rx,
             snapshot,
+            generation,
             dirty,
             cwd,
+            pty_write_tx,
         ));
         engine
+    }
+
+    /// Pasang penerima respons writeback PTY (`DSR`, `DA1`, `OSC`) dari `alacritty_terminal`.
+    pub fn set_pty_write_sender(&self, tx: Option<mpsc::UnboundedSender<Vec<u8>>>) {
+        if let Ok(mut guard) = self.pty_write_tx.lock() {
+            *guard = tx;
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn current_cwd(&self) -> Option<TerminalCwd> {
@@ -268,6 +305,15 @@ impl TerminalEngine {
     pub async fn feed_bytes_async(&self, bytes: &[u8]) {
         for chunk in bytes.chunks(MAX_BATCH_BYTES) {
             if self.data_tx.send(chunk.to_vec()).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Kirim byte dari thread OS blocking dengan backpressure agar output deras tidak hilang.
+    pub fn feed_bytes_blocking(&self, bytes: &[u8]) {
+        for chunk in bytes.chunks(MAX_BATCH_BYTES) {
+            if self.data_tx.blocking_send(chunk.to_vec()).is_err() {
                 break;
             }
         }
@@ -329,10 +375,15 @@ impl TerminalEngine {
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
+        let arc = self.snapshot_arc();
+        (*arc).clone()
+    }
+
+    pub fn snapshot_arc(&self) -> Arc<TerminalSnapshot> {
         self.snapshot
             .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone())
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
     }
 
     pub fn input_modes(&self) -> TerminalInputModes {
@@ -380,10 +431,14 @@ impl TerminalEngine {
     }
 }
 
-fn make_term(cols: usize, rows: usize) -> Term<VoidListener> {
+fn make_term(
+    cols: usize,
+    rows: usize,
+    pty_write_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+) -> Term<PtyEventListener> {
     let mut cfg = Config::default();
     cfg.scrolling_history = SCROLLBACK_LINES;
-    Term::new(cfg, &TermSize::new(cols, rows), VoidListener)
+    Term::new(cfg, &TermSize::new(cols, rows), PtyEventListener { write_tx: pty_write_tx })
 }
 
 const MAX_OSC_BYTES: usize = 2048;
@@ -493,10 +548,16 @@ fn is_valid_tracked_path(p: &str) -> bool {
     if !(p.starts_with('/') || p == "~" || p.starts_with("~/")) {
         return false;
     }
-    if p.chars().any(|c| c.is_control()) {
+    if p.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '|' | ';' | '>' | '<' | '&' | '`' | '$' | '(' | ')' | '\'' | '"' | '\\' | '%' | '^'
+            )
+    }) {
         return false;
     }
-    if p.contains('|') || p.contains(';') || p.contains("&&") || p.contains('>') || p.contains('<') {
+    if p.split('/').any(|seg| seg == "..") {
         return false;
     }
     true
@@ -655,12 +716,14 @@ fn apply_term_control(
     ctrl: TermControl,
     cols: &mut usize,
     rows: &mut usize,
-    term: &mut Term<VoidListener>,
+    term: &mut Term<PtyEventListener>,
     processor: &mut Processor<StdSyncHandler>,
     data_rx: &mut mpsc::Receiver<Vec<u8>>,
-    snapshot: &Arc<RwLock<TerminalSnapshot>>,
+    snapshot: &Arc<RwLock<Arc<TerminalSnapshot>>>,
+    gen_atomic: &Arc<AtomicU64>,
     dirty: &Arc<AtomicBool>,
     cwd: &Arc<RwLock<Option<TerminalCwd>>>,
+    pty_write_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     osc_scanner: &mut OscCwdScanner,
     last_prompt_line: &mut String,
     generation: &mut u64,
@@ -678,6 +741,7 @@ fn apply_term_control(
             publish_snapshot(
                 term,
                 snapshot,
+                gen_atomic,
                 dirty,
                 cwd,
                 false,
@@ -694,6 +758,7 @@ fn apply_term_control(
             publish_snapshot(
                 term,
                 snapshot,
+                gen_atomic,
                 dirty,
                 cwd,
                 false,
@@ -710,6 +775,7 @@ fn apply_term_control(
             publish_snapshot(
                 term,
                 snapshot,
+                gen_atomic,
                 dirty,
                 cwd,
                 false,
@@ -722,7 +788,7 @@ fn apply_term_control(
             );
         }
         TermControl::Reset => {
-            *term = make_term(*cols, *rows);
+            *term = make_term(*cols, *rows, Arc::clone(pty_write_tx));
             osc_scanner.reset();
             last_prompt_line.clear();
             if let Ok(mut g) = cwd.write() {
@@ -731,6 +797,7 @@ fn apply_term_control(
             publish_snapshot(
                 term,
                 snapshot,
+                gen_atomic,
                 dirty,
                 cwd,
                 false,
@@ -758,6 +825,7 @@ fn apply_term_control(
             publish_snapshot(
                 term,
                 snapshot,
+                gen_atomic,
                 dirty,
                 cwd,
                 flushed_bytes,
@@ -776,7 +844,7 @@ fn apply_term_control(
     }
 }
 
-fn extract_grid_selection(term: &Term<VoidListener>, a: (usize, i32), b: (usize, i32)) -> String {
+fn extract_grid_selection(term: &Term<PtyEventListener>, a: (usize, i32), b: (usize, i32)) -> String {
     let grid = term.grid();
     let cols = grid.columns();
     let rows = grid.screen_lines();
@@ -825,16 +893,19 @@ fn extract_grid_selection(term: &Term<VoidListener>, a: (usize, i32), b: (usize,
     out_lines.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_terminal_worker(
     mut cols: usize,
     mut rows: usize,
     mut data_rx: mpsc::Receiver<Vec<u8>>,
     mut ctrl_rx: mpsc::UnboundedReceiver<TermControl>,
-    snapshot: Arc<RwLock<TerminalSnapshot>>,
+    snapshot: Arc<RwLock<Arc<TerminalSnapshot>>>,
+    gen_atomic: Arc<AtomicU64>,
     dirty: Arc<AtomicBool>,
     cwd: Arc<RwLock<Option<TerminalCwd>>>,
+    pty_write_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
 ) {
-    let mut term = make_term(cols, rows);
+    let mut term = make_term(cols, rows, Arc::clone(&pty_write_tx));
     let mut processor: Processor<StdSyncHandler> = Processor::new();
     let mut osc_scanner = OscCwdScanner::new();
     let mut last_prompt_line = String::new();
@@ -852,8 +923,10 @@ async fn run_terminal_worker(
                 &mut processor,
                 &mut data_rx,
                 &snapshot,
+                &gen_atomic,
                 &dirty,
                 &cwd,
+                &pty_write_tx,
                 &mut osc_scanner,
                 &mut last_prompt_line,
                 &mut generation,
@@ -873,8 +946,10 @@ async fn run_terminal_worker(
                     &mut processor,
                     &mut data_rx,
                     &snapshot,
+                    &gen_atomic,
                     &dirty,
                     &cwd,
+                    &pty_write_tx,
                     &mut osc_scanner,
                     &mut last_prompt_line,
                     &mut generation,
@@ -913,6 +988,7 @@ async fn run_terminal_worker(
                 publish_snapshot(
                     &term,
                     &snapshot,
+                    &gen_atomic,
                     &dirty,
                     &cwd,
                     true,
@@ -931,8 +1007,9 @@ async fn run_terminal_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn publish_snapshot(
-    term: &Term<VoidListener>,
-    snapshot: &Arc<RwLock<TerminalSnapshot>>,
+    term: &Term<PtyEventListener>,
+    snapshot: &Arc<RwLock<Arc<TerminalSnapshot>>>,
+    gen_atomic: &Arc<AtomicU64>,
     dirty: &Arc<AtomicBool>,
     cwd: &Arc<RwLock<Option<TerminalCwd>>>,
     check_prompt: bool,
@@ -960,8 +1037,9 @@ fn publish_snapshot(
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 let idx = vp.line * cols + vp.column.0;
+                let ch = if c.flags.contains(Flags::HIDDEN) { ' ' } else { c.c };
                 cells[idx] = TerminalCell {
-                    ch: c.c,
+                    ch,
                     fg,
                     bg,
                     bold: c.flags.intersects(Flags::BOLD | Flags::DIM_BOLD),
@@ -1027,8 +1105,9 @@ fn publish_snapshot(
     };
 
     if let Ok(mut guard) = snapshot.write() {
-        *guard = next;
+        *guard = Arc::new(next);
     }
+    gen_atomic.store(*generation, Ordering::Release);
     dirty.store(true, Ordering::Release);
 }
 

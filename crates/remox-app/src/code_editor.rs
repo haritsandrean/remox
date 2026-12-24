@@ -8,6 +8,7 @@ use cosmic_text::{
 };
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
@@ -15,7 +16,7 @@ use swash::zeno::{Format, Vector};
 use crate::term_render::uses_subpixel_lcd;
 
 const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/JetBrainsMono.ttf");
-const MAX_UNDO_HISTORY: usize = 200;
+const MAX_UNDO_HISTORY: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyntaxLang {
@@ -1029,6 +1030,24 @@ impl CodeEditorDoc {
         self.cursor = clamped;
     }
 
+    /// Hitung panjang byte UTF-8 dokumen (dengan pemisah LF) tanpa alokasi penuh.
+    pub fn byte_len_lf(&self) -> usize {
+        let content: usize = self.lines.iter().map(|l| l.len()).sum();
+        content + self.lines.len().saturating_sub(1)
+    }
+
+    /// Bandingkan isi dokumen terhadap teks asli (LF) tanpa alokasi `String` baru.
+    pub fn equals_text(&self, other: &str) -> bool {
+        let mut iter = other.split('\n');
+        for line in &self.lines {
+            match iter.next() {
+                Some(seg) if seg == line.as_str() => {}
+                _ => return false,
+            }
+        }
+        iter.next().is_none()
+    }
+
     fn push_undo(&mut self) {
         self.undo_stack.push(EditorSnapshot {
             lines: self.lines.clone(),
@@ -1694,6 +1713,7 @@ struct CachedGlyph {
 
 struct SrgbTables {
     to_lin: [f32; 256],
+    to_srgb: [u8; 4096],
 }
 
 fn srgb_tables() -> &'static SrgbTables {
@@ -1703,15 +1723,20 @@ fn srgb_tables() -> &'static SrgbTables {
         for (i, slot) in to_lin.iter_mut().enumerate() {
             *slot = (i as f32 / 255.0).powf(2.2);
         }
-        SrgbTables { to_lin }
+        let mut to_srgb = [0u8; 4096];
+        for (i, slot) in to_srgb.iter_mut().enumerate() {
+            *slot = ((i as f32 / 4095.0).powf(1.0 / 2.2) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        SrgbTables { to_lin, to_srgb }
     })
 }
 
 #[inline]
 fn lin_to_srgb_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0)
-        .round()
-        .clamp(0.0, 255.0) as u8
+    let idx = (v.clamp(0.0, 1.0) * 4095.0).round() as usize;
+    srgb_tables().to_srgb[idx.min(4095)]
 }
 
 /// Rasterizer `cosmic-text` + `swash` Subpixel LCD khusus code editor SFTP.
@@ -1719,7 +1744,7 @@ pub struct CodeEditorRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     swash_scale_ctx: ScaleContext,
-    glyph_cache: HashMap<(char, bool, u32, bool), Option<CachedGlyph>>,
+    glyph_cache: HashMap<(char, bool, u32, bool), Option<Rc<CachedGlyph>>>,
     advance_cache: HashMap<u32, usize>,
     last_scale_px: u32,
     pub font_size_pt: f32,
@@ -1829,7 +1854,7 @@ impl CodeEditorRenderer {
         bold: bool,
         font_px: f32,
         subpixel_lcd: bool,
-    ) -> Option<CachedGlyph> {
+    ) -> Option<Rc<CachedGlyph>> {
         let size_key = font_px.round() as u32;
         if self.last_scale_px != size_key || self.glyph_cache.len() > 2048 {
             self.glyph_cache.clear();
@@ -1853,7 +1878,7 @@ impl CodeEditorRenderer {
         buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
 
-        let mut out: Option<CachedGlyph> = None;
+        let mut out: Option<Rc<CachedGlyph>> = None;
         if let Some(run) = buf.layout_runs().next() {
             if let Some(glyph) = run.glyphs.first() {
                 let phys = glyph.physical((0.0, 0.0), 1.0);
@@ -1898,25 +1923,25 @@ impl CodeEditorRenderer {
                 };
 
                 if let Some(img) = img {
-                    out = Some(CachedGlyph {
+                    out = Some(Rc::new(CachedGlyph {
                         left: img.placement.left + phys.x,
                         top: img.placement.top - phys.y,
                         width: img.placement.width as usize,
                         height: img.placement.height as usize,
                         content: img.content,
                         data: img.data,
-                    });
+                    }));
                 } else if let Some(img) =
                     self.swash_cache.get_image(&mut self.font_system, phys.cache_key)
                 {
-                    out = Some(CachedGlyph {
+                    out = Some(Rc::new(CachedGlyph {
                         left: img.placement.left + phys.x,
                         top: img.placement.top - phys.y,
                         width: img.placement.width as usize,
                         height: img.placement.height as usize,
                         content: img.content,
                         data: img.data.clone(),
-                    });
+                    }));
                 }
             }
         }

@@ -4491,7 +4491,7 @@ export component AppWindow inherits Window {
         vault-unlocked: root.vault-unlocked;
         credentials: root.cred-rows;
         error-msg: root.qc-error-msg;
-        close-requested => { root.show-quick-connect = false; }
+        close-requested => { root.qc-password = ""; root.show-quick-connect = false; }
         submit => { root.submit-quick-connect(); }
     }
 
@@ -4564,7 +4564,7 @@ export component AppWindow inherits Window {
         error-msg: root.se-error-msg;
         vault-unlocked: root.vault-unlocked;
         credentials: root.cred-rows;
-        close-requested => { root.show-session-editor = false; }
+        close-requested => { root.se-password = ""; root.show-session-editor = false; }
         save => { root.save-session-editor(); }
         save-and-connect => { root.save-and-connect-session-editor(); }
         browse-key-file => { root.browse-se-key-file(); }
@@ -4597,7 +4597,12 @@ export component AppWindow inherits Window {
         status-msg: root.vault-status-msg;
         master-password <=> root.vault-master-input;
         confirm-password <=> root.vault-confirm-input;
-        close-requested => { root.show-vault-modal = false; root.vault-modal-closed(); }
+        close-requested => {
+            root.vault-master-input = "";
+            root.vault-confirm-input = "";
+            root.show-vault-modal = false;
+            root.vault-modal-closed();
+        }
         unlock-or-create => { root.vault-unlock-or-create(); }
         reset-and-create => { root.vault-reset-create(); }
     }
@@ -4623,6 +4628,8 @@ export component AppWindow inherits Window {
             root.vault-chg-current-input = "";
             root.vault-chg-new-input = "";
             root.vault-chg-confirm-input = "";
+            root.new-cred-pass = "";
+            root.new-cred-key-pass = "";
             root.show-cred-modal = false;
         }
         lock-vault => { root.vault-lock(); }
@@ -4676,7 +4683,7 @@ export component AppWindow inherits Window {
         master-password <=> root.import-master-password;
         export-dest-path <=> root.export-dest-path;
         report-text: root.import-report-text;
-        close-requested => { root.show-import-modal = false; }
+        close-requested => { root.import-master-password = ""; root.show-import-modal = false; }
         format-changed(fmt) => { root.import-format-changed(fmt); }
         browse-import-path => { root.import-browse(); }
         browse-export-path => { root.export-browse(); }
@@ -4749,7 +4756,7 @@ export component AppWindow inherits Window {
         su-password <=> root.sftp-access-su-pw;
         other-account <=> root.sftp-access-other-user;
         remember-for-session <=> root.sftp-access-remember;
-        close-requested => { root.show-sftp-access-modal = false; }
+        close-requested => { root.sftp-access-su-pw = ""; root.show-sftp-access-modal = false; }
         apply => { root.sftp-access-apply(); }
     }
 

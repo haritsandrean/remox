@@ -26,7 +26,7 @@ const OPT_SGA: u8 = 3;
 const OPT_NAWS: u8 = 31;
 
 /// Konfigurasi sesi Telnet.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelnetConnectConfig {
     pub host: String,
     pub port: u16,
@@ -44,6 +44,19 @@ pub struct TelnetConnectConfig {
     pub sudo_cmd: String,
     pub elevate_password: Option<Zeroizing<String>>,
     pub keep_alive_secs: u64,
+}
+
+impl std::fmt::Debug for TelnetConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelnetConnectConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("auto_sudo", &self.auto_sudo)
+            .field("elevate_password", &self.elevate_password.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TelnetConnectConfig {
@@ -144,6 +157,8 @@ impl TelnetAutoLoginRunner {
 
     fn cancel(&mut self) {
         self.tail_buf.clear();
+        self.password = None;
+        self.elevate_password = None;
         let mut done = PostLoginRunner::new_from_parts(false, "sudo", "", None, "", 0, "\r\n");
         done.cancel();
         self.phase = TelnetLoginPhase::PostLogin(done);
@@ -174,11 +189,13 @@ impl TelnetAutoLoginRunner {
 
     fn enter_post_login(&mut self) {
         self.tail_buf.clear();
+        let elev_pw = self.elevate_password.take();
+        self.password = None;
         self.phase = TelnetLoginPhase::PostLogin(PostLoginRunner::new_from_parts(
             self.auto_sudo,
             &self.elevate_method,
             &self.sudo_cmd,
-            self.elevate_password.clone(),
+            elev_pw,
             &self.post_login_cmd,
             self.post_login_delay_ms,
             "\r\n",
@@ -486,14 +503,24 @@ async fn run_telnet_worker(
 ) {
     let _ = events.send(TelnetEvent::StateChanged(SshState::Connecting));
     let port = if cfg.port == 0 { 23 } else { cfg.port };
-    let addr = format!("{}:{}", cfg.host.trim(), port);
+    let host_unbracketed = cfg
+        .host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(cfg.host.trim())
+        .to_string();
+    let addr_display = format!("{host_unbracketed}:{port}");
 
     let stream = tokio::select! {
         _ = cancel.cancelled() => {
             let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
             return;
         }
-        res = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr)) => {
+        res = tokio::time::timeout(
+            Duration::from_secs(15),
+            TcpStream::connect((host_unbracketed.as_str(), port)),
+        ) => {
             match res {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
@@ -502,7 +529,7 @@ async fn run_telnet_worker(
                     return;
                 }
                 Err(_) => {
-                    let _ = events.send(TelnetEvent::Error(format!("Telnet connection timed out for {addr}")));
+                    let _ = events.send(TelnetEvent::Error(format!("Telnet connection timed out for {addr_display}")));
                     let _ = events.send(TelnetEvent::StateChanged(SshState::Failed));
                     return;
                 }
@@ -535,10 +562,21 @@ async fn run_telnet_worker(
         iv
     });
 
+    let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    engine.set_pty_write_sender(Some(pty_write_tx));
+    let mut outbound_queue: std::collections::VecDeque<(Vec<u8>, u64)> = std::collections::VecDeque::new();
+    let mut next_paste_at: Option<tokio::time::Instant> = None;
+
     loop {
         let runner_timer = async {
             match auto_login.next_deadline() {
                 Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let paste_timer = async {
+            match next_paste_at {
+                Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -547,6 +585,27 @@ async fn run_telnet_worker(
             _ = cancel.cancelled() => {
                 let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
                 break;
+            }
+            Some(reply) = pty_write_rx.recv() => {
+                if writer.write_all(&reply).await.is_err() {
+                    let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
+                    break;
+                }
+            }
+            _ = paste_timer, if next_paste_at.is_some() => {
+                if let Some((chunk, delay_ms)) = outbound_queue.pop_front() {
+                    if writer.write_all(&chunk).await.is_err() {
+                        let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
+                        break;
+                    }
+                    next_paste_at = if outbound_queue.is_empty() {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms))
+                    };
+                } else {
+                    next_paste_at = None;
+                }
             }
             _ = runner_timer => {
                 if let Some(payload) = auto_login.on_timeout() {
@@ -585,7 +644,7 @@ async fn run_telnet_worker(
                             if let Some(lg) = logger.as_mut() {
                                 lg.write_chunk(&clean);
                             }
-                            engine.try_feed_bytes(&clean);
+                            engine.feed_bytes_async(&clean).await;
                             if let Some(payload) = auto_login.on_output(&clean) {
                                 let encoded = encode_telnet_output(payload.as_bytes());
                                 if writer.write_all(&encoded).await.is_err() {
@@ -608,27 +667,19 @@ async fn run_telnet_worker(
                         auto_login.cancel();
                         let encoded = encode_telnet_output(&bytes);
                         let cr_count = encoded.iter().filter(|&&b| b == b'\r').count();
-                        if encoded.len() <= 256 && cr_count <= 1 {
+                        if encoded.len() <= 256 && cr_count <= 1 && outbound_queue.is_empty() {
                             if writer.write_all(&encoded).await.is_err() {
                                 let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
                                 break;
                             }
                         } else {
-                            let mut disconnected = false;
                             let chunks = split_paced_chunks(&encoded, 128);
-                            for (idx, chunk) in chunks.iter().enumerate() {
-                                if writer.write_all(chunk).await.is_err() {
-                                    disconnected = true;
-                                    break;
-                                }
-                                if idx + 1 < chunks.len() {
-                                    let delay_ms = if chunk.last() == Some(&b'\r') { 12 } else { 4 };
-                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                }
+                            for chunk in chunks {
+                                let delay_ms = if chunk.last() == Some(&b'\r') { 12 } else { 4 };
+                                outbound_queue.push_back((chunk.to_vec(), delay_ms));
                             }
-                            if disconnected {
-                                let _ = events.send(TelnetEvent::StateChanged(SshState::Disconnected));
-                                break;
+                            if next_paste_at.is_none() {
+                                next_paste_at = Some(tokio::time::Instant::now());
                             }
                         }
                     }

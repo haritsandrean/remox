@@ -429,6 +429,12 @@ export component RemoxInput inherits Rectangle {
     callback edited(string);
     callback accepted();
 
+    changed text => {
+        if (root.text == "") {
+            root.reveal-secret = false;
+        }
+    }
+
     public function focus-input() {
         inp.focus();
     }

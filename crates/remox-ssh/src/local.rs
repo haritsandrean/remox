@@ -42,31 +42,6 @@ pub enum LocalEvent {
     Exited(Option<u32>),
 }
 
-/// Hitung permintaan DSR Cursor Position Report (`ESC [ 6 n`) lintas batas chunk.
-/// Windows ConPTY dengan `PSUEDOCONSOLE_INHERIT_CURSOR` menahan seluruh output sampai menerima balasan `ESC [ row ; col R`.
-fn count_dsr_cpr_queries(tail: &mut Vec<u8>, chunk: &[u8]) -> usize {
-    const NEEDLE: &[u8] = b"\x1b[6n";
-    let mut combined = Vec::with_capacity(tail.len() + chunk.len());
-    combined.extend_from_slice(tail);
-    combined.extend_from_slice(chunk);
-
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i + NEEDLE.len() <= combined.len() {
-        if &combined[i..i + NEEDLE.len()] == NEEDLE {
-            count += 1;
-            i += NEEDLE.len();
-        } else {
-            i += 1;
-        }
-    }
-
-    tail.clear();
-    let keep_from = i.max(combined.len().saturating_sub(NEEDLE.len() - 1));
-    tail.extend_from_slice(&combined[keep_from..]);
-    count
-}
-
 enum LocalCommand {
     SendBytes(Vec<u8>),
     Resize(u16, u16),
@@ -215,18 +190,44 @@ pub fn detect_available_shells() -> Vec<LocalShellInfo> {
             });
         }
 
-        // WSL distributions
+        // WSL distributions (dibatasi timeout 2 detik agar service WSL macet tidak membekukan UI).
         let wsl_path = sys_root.join("System32").join("wsl.exe");
         if wsl_path.is_file() {
+            use std::io::Read as _;
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let raw_distros = std::process::Command::new(&wsl_path)
                 .args(["-l", "-q"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .spawn()
                 .ok()
-                .filter(|o| o.status.success())
-                .map(|o| parse_wsl_list_output(&o.stdout))
+                .and_then(|mut child| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                if !status.success() {
+                                    return None;
+                                }
+                                let mut out = Vec::new();
+                                if let Some(mut stdout) = child.stdout.take() {
+                                    let _ = stdout.read_to_end(&mut out);
+                                }
+                                return Some(parse_wsl_list_output(&out));
+                            }
+                            Ok(None) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            _ => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return None;
+                            }
+                        }
+                    }
+                })
                 .unwrap_or_default();
 
             let distros: Vec<String> = raw_distros
@@ -440,31 +441,21 @@ impl LocalSessionHandle {
 
                 let _ = ev_tx.send(LocalEvent::StateChanged(SshState::Connected));
 
+                let (pty_write_tx, pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                engine.set_pty_write_sender(Some(pty_write_tx));
                 let engine_reader = Arc::clone(&engine);
+                let _ = cmd_tx_reader;
+                let reader_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let reader_done_bg = Arc::clone(&reader_done);
                 let reader_thread = std::thread::Builder::new()
                     .name("remox-local-pty-read".to_string())
                     .spawn(move || {
                         let mut buf = [0u8; 8192];
-                        let mut dsr_tail = Vec::with_capacity(4);
                         loop {
                             match reader.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    let dsr_count = count_dsr_cpr_queries(&mut dsr_tail, &buf[..n]);
-                                    if dsr_count > 0 {
-                                        let snap = engine_reader.snapshot();
-                                        let reply = format!(
-                                            "\x1b[{};{}R",
-                                            snap.cursor_row + 1,
-                                            snap.cursor_col + 1
-                                        )
-                                        .into_bytes();
-                                        for _ in 0..dsr_count {
-                                            let _ = cmd_tx_reader
-                                                .send(LocalCommand::SendBytes(reply.clone()));
-                                        }
-                                    }
-                                    engine_reader.try_feed_bytes(&buf[..n]);
+                                    engine_reader.feed_bytes_blocking(&buf[..n]);
                                     if let Ok(mut guard) = logger_reader.lock() {
                                         if let Some(l) = guard.as_mut() {
                                             l.write_chunk(&buf[..n]);
@@ -480,13 +471,19 @@ impl LocalSessionHandle {
                                 l.finish();
                             }
                         }
+                        reader_done_bg.store(true, std::sync::atomic::Ordering::Release);
                     });
 
+                let mut pty_write_rx = pty_write_rx;
                 let master = pair.master;
                 let mut closed_by_user = false;
                 let mut exit_code: Option<u32> = None;
                 loop {
-                    match cmd_rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                    while let Ok(reply) = pty_write_rx.try_recv() {
+                        let _ = writer.write_all(&reply);
+                        let _ = writer.flush();
+                    }
+                    match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
                         Ok(LocalCommand::SendBytes(bytes)) => {
                             if writer.write_all(&bytes).is_err() {
                                 break;
@@ -514,16 +511,39 @@ impl LocalSessionHandle {
                     }
                 }
 
+                engine.set_pty_write_sender(None);
+                drop(writer);
+                drop(master);
                 if closed_by_user {
                     let _ = child.kill();
                 }
                 if exit_code.is_none() {
-                    exit_code = child.wait().ok().map(|s| s.exit_code());
+                    let wait_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                exit_code = Some(status.exit_code());
+                                break;
+                            }
+                            Ok(None) if std::time::Instant::now() < wait_deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            _ => break,
+                        }
+                    }
                 }
-                drop(writer);
-                drop(master);
                 if let Ok(rt) = reader_thread {
-                    let _ = rt.join();
+                    let join_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    while !reader_done.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < join_deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    if reader_done.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = rt.join();
+                    }
                 }
                 let _ = ev_tx.send(LocalEvent::Exited(exit_code));
                 let _ = ev_tx.send(LocalEvent::StateChanged(SshState::Disconnected));

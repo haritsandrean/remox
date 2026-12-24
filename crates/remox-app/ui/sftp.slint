@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import {
     Theme, RemoxButton, RemoxIconButton, RemoxInput, KbdChip, ThemeCheckBox,
     SftpFileRow, SftpCrumb, SftpTransferRow
@@ -700,15 +700,17 @@ export component SftpWorkspace inherits Rectangle {
                             vertical-alignment: center;
                         }
 
-                        if root.local-rows.length > 0 && !root.local-grid : ScrollView {
+                        if root.local-rows.length > 0 && !root.local-grid : ListView {
                             width: 100%;
                             height: 100%;
 
-                            VerticalLayout {
-                                padding: 4px;
-                                spacing: 1px;
+                            for row[idx] in root.local-rows : Rectangle {
+                                height: 32px;
 
-                                for row[idx] in root.local-rows : Rectangle {
+                                Rectangle {
+                                    x: 4px;
+                                    y: 0px;
+                                    width: parent.width - 8px;
                                     height: 31px;
                                     border-radius: 6px;
                                     background: row.selected ? Theme.accent-tint : (lrow-ta.has-hover ? Theme.surface : transparent);
@@ -1488,15 +1490,17 @@ export component SftpWorkspace inherits Rectangle {
                             vertical-alignment: center;
                         }
 
-                        if root.sftp-running && root.remote-rows.length > 0 && !root.remote-grid : ScrollView {
+                        if root.sftp-running && root.remote-rows.length > 0 && !root.remote-grid : ListView {
                             width: 100%;
                             height: 100%;
 
-                            VerticalLayout {
-                                padding: 4px;
-                                spacing: 1px;
+                            for row[idx] in root.remote-rows : Rectangle {
+                                height: 32px;
 
-                                for row[idx] in root.remote-rows : Rectangle {
+                                Rectangle {
+                                    x: 4px;
+                                    y: 0px;
+                                    width: parent.width - 8px;
                                     height: 31px;
                                     border-radius: 6px;
                                     background: row.selected ? Theme.accent-tint : (rrow-ta.has-hover ? Theme.surface : transparent);

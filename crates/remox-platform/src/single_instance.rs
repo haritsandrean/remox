@@ -34,6 +34,7 @@ impl SingleInstanceGuard {
     /// Mengembalikan `Ok(Some(guard))` bila berhasil, atau `Ok(None)` bila instance lain sudah aktif.
     pub fn acquire(data_dir: &Path) -> io::Result<Option<Self>> {
         std::fs::create_dir_all(data_dir)?;
+        let _ = crate::data_dir::harden_private_dir(data_dir);
         let hash = data_dir_lock_id(data_dir);
 
         #[cfg(windows)]

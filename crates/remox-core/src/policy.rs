@@ -139,6 +139,17 @@ pub fn validate_session(raw: &Value) -> Result<(), PolicyError> {
         get_str_checked(obj, key)?;
     }
 
+    for key in ["name", "username", "folder"] {
+        if let Some(val) = get_str_checked(obj, key)? {
+            if val.chars().any(|c| (c as u32) <= 0x1f || c == '\x7f') {
+                return Err(PolicyError::Validation(format!(
+                    "{} cannot contain control characters.",
+                    capitalize_key(key)
+                )));
+            }
+        }
+    }
+
     if let Some(color) = get_str_checked(obj, "color")? {
         if !hex_color_re().is_match(color) {
             return Err(PolicyError::Validation("Invalid color.".to_string()));
@@ -158,12 +169,13 @@ pub fn validate_session(raw: &Value) -> Result<(), PolicyError> {
     let field = if ct == "serial" { "serial_port" } else { "host" };
     let host = obj.get(field).and_then(Value::as_str).unwrap_or("");
     let invalid_host_char = if ct == "serial" && posix_serial_re().is_match(host) {
-        host.chars().any(|c| c.is_whitespace() || c == '\\' || (c as u32) <= 0x1f)
+        host.chars()
+            .any(|c| c.is_whitespace() || c == '\\' || (c as u32) <= 0x1f || c == '\x7f')
     } else {
         host.trim().is_empty()
-            || host
-                .chars()
-                .any(|c| c.is_whitespace() || c == '/' || c == '\\' || (c as u32) <= 0x1f)
+            || host.chars().any(|c| {
+                c.is_whitespace() || c == '/' || c == '\\' || (c as u32) <= 0x1f || c == '\x7f'
+            })
     };
     if invalid_host_char {
         return Err(PolicyError::Validation(
@@ -384,7 +396,7 @@ pub fn parse_jump_spec(spec: &str) -> Result<(Option<String>, String, u16), Stri
 
 fn has_unsafe_host_chars(s: &str) -> bool {
     s.chars()
-        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || (c as u32) <= 0x1f)
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || (c as u32) <= 0x1f || c == '\x7f')
 }
 
 /// Validasi satu aturan port forwarding (`-L`, `-R`, `-D`).
@@ -576,10 +588,34 @@ pub fn sanitize_rdp_label(value: &str) -> Option<String> {
 
 /// Token host pada berkas `known_hosts` (`main.known_host_entry`).
 pub fn known_host_entry(host: &str, port: u16) -> String {
-    if port == 0 || port == 22 {
-        host.to_string()
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let canonical = if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        ip.to_string()
     } else {
-        format!("[{host}]:{port}")
+        unbracketed.to_ascii_lowercase()
+    };
+    if port == 0 || port == 22 {
+        canonical
+    } else {
+        format!("[{canonical}]:{port}")
+    }
+}
+
+/// Normalisasi kunci endpoint kanonik `host:port` atau `[ipv6]:port` untuk pinning RDP/VNC.
+pub fn normalize_endpoint_key(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]:{port}"),
+        Ok(std::net::IpAddr::V4(v4)) => format!("{v4}:{port}"),
+        Err(_) => format!("{}:{port}", unbracketed.to_ascii_lowercase()),
     }
 }
 

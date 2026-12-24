@@ -8,9 +8,10 @@ pub use models::{
     WorkspaceSnapshot,
 };
 pub use policy::{
-    format_port_forward_spec, known_host_entry, parse_jump_spec, parse_ssh_options,
-    realvnc_signature, sanitize_rdp_label, validate_port_forward, validate_session,
-    vnc_blob_fingerprint, PolicyError, SshOptionCategory, SshOptionEntry, SshOptionOp,
+    format_port_forward_spec, known_host_entry, normalize_endpoint_key, parse_jump_spec,
+    parse_ssh_options, realvnc_signature, sanitize_rdp_label, validate_port_forward,
+    validate_session, vnc_blob_fingerprint, PolicyError, SshOptionCategory, SshOptionEntry,
+    SshOptionOp,
 };
 
 #[cfg(unix)]

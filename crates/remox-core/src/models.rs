@@ -132,6 +132,8 @@ pub struct Session {
     pub rdp_clipboard: bool,
     #[serde(default)]
     pub rdp_drives: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdp_drive_paths: Vec<String>,
     #[serde(default = "default_rdp_keyboard")]
     pub rdp_keyboard: String,
     #[serde(default = "default_vnc_scaling")]
@@ -251,7 +253,7 @@ impl Session {
                         v.as_i64().is_some()
                     } else if k == "stop_bits" {
                         v.as_f64().is_some()
-                    } else if k == "port_forwards" {
+                    } else if k == "port_forwards" || k == "rdp_drive_paths" {
                         v.is_array()
                     } else {
                         true

@@ -6,10 +6,38 @@ use russh::client;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+const MAX_TUNNEL_CONNS: usize = 64;
+
+fn is_loopback_bind(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::TimedOut
+    ) || matches!(err.raw_os_error(), Some(24 | 23 | 105))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelStatusUpdate {
@@ -23,11 +51,13 @@ pub struct TunnelStatusUpdate {
 #[derive(Clone)]
 pub struct RemoteForwardTarget {
     pub id: String,
+    pub bind_host: String,
     pub target_host: String,
     pub target_port: u16,
     pub bound_port: u16,
     pub active_conns: Arc<AtomicU32>,
     pub event_tx: mpsc::UnboundedSender<SshEvent>,
+    pub cancel: CancellationToken,
 }
 
 /// Penjaga RAII agar jumlah koneksi aktif pada sebuah tunnel selalu akurat saat selesai atau dibatalkan.
@@ -36,6 +66,7 @@ pub struct ConnCounterGuard {
     bound_port: u16,
     counter: Arc<AtomicU32>,
     event_tx: mpsc::UnboundedSender<SshEvent>,
+    cancel: CancellationToken,
 }
 
 impl ConnCounterGuard {
@@ -44,20 +75,24 @@ impl ConnCounterGuard {
         bound_port: u16,
         counter: Arc<AtomicU32>,
         event_tx: mpsc::UnboundedSender<SshEvent>,
+        cancel: CancellationToken,
     ) -> Self {
         let count = counter.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
-            id: id.clone(),
-            active: true,
-            bound_port,
-            active_conns: count,
-            error: None,
-        }));
+        if !cancel.is_cancelled() {
+            let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                id: id.clone(),
+                active: true,
+                bound_port,
+                active_conns: count,
+                error: None,
+            }));
+        }
         Self {
             id,
             bound_port,
             counter,
             event_tx,
+            cancel,
         }
     }
 }
@@ -66,13 +101,16 @@ impl Drop for ConnCounterGuard {
     fn drop(&mut self) {
         let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
         let count = prev.saturating_sub(1);
-        let _ = self.event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
-            id: self.id.clone(),
-            active: true,
-            bound_port: self.bound_port,
-            active_conns: count,
-            error: None,
-        }));
+        // Jangan mengembalikan status UI ke active=true bila tunnel sudah dihentikan.
+        if !self.cancel.is_cancelled() {
+            let _ = self.event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                id: self.id.clone(),
+                active: true,
+                bound_port: self.bound_port,
+                active_conns: count,
+                error: None,
+            }));
+        }
     }
 }
 
@@ -230,6 +268,7 @@ pub(crate) fn spawn_local_forward(
             error: None,
         }));
 
+        let conn_sem = Arc::new(Semaphore::new(MAX_TUNNEL_CONNS));
         loop {
             let accepted = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -237,7 +276,14 @@ pub(crate) fn spawn_local_forward(
             };
             let (mut tcp, peer) = match accepted {
                 Ok(pair) => pair,
+                Err(e) if is_transient_accept_error(&e) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
                 Err(_) => break,
+            };
+            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                continue;
             };
             let _ = tcp.set_nodelay(true);
             let h = Arc::clone(&handle);
@@ -248,17 +294,21 @@ pub(crate) fn spawn_local_forward(
             let ev_tx = event_tx.clone();
             let conn_cancel = cancel.clone();
             tokio::spawn(async move {
-                let _guard = ConnCounterGuard::new(rule_id, bound_port, counter, ev_tx);
+                let _permit = permit;
+                let _guard = ConnCounterGuard::new(rule_id, bound_port, counter, ev_tx, conn_cancel.clone());
                 let ch = tokio::select! {
                     _ = conn_cancel.cancelled() => return,
-                    res = h.channel_open_direct_tcpip(
-                        target_host,
-                        target_port as u32,
-                        peer.ip().to_string(),
-                        peer.port() as u32,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        h.channel_open_direct_tcpip(
+                            target_host,
+                            target_port as u32,
+                            peer.ip().to_string(),
+                            peer.port() as u32,
+                        ),
                     ) => match res {
-                        Ok(ch) => ch,
-                        Err(_) => return,
+                        Ok(Ok(ch)) => ch,
+                        _ => return,
                     }
                 };
                 let mut ch_stream = ch.into_stream();
@@ -288,6 +338,18 @@ pub(crate) fn spawn_dynamic_socks5(
 ) {
     tokio::spawn(async move {
         let bind_host = normalized_bind_host(&rule.bind_host).to_string();
+        if !is_loopback_bind(&bind_host) {
+            let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                id: rule.id,
+                active: false,
+                bound_port: 0,
+                active_conns: 0,
+                error: Some(format!(
+                    "Unauthenticated SOCKS5 (-D) is restricted to loopback addresses (refused '{bind_host}')."
+                )),
+            }));
+            return;
+        }
         let listener = match TcpListener::bind((bind_host.as_str(), rule.bind_port)).await {
             Ok(l) => l,
             Err(e) => {
@@ -311,6 +373,7 @@ pub(crate) fn spawn_dynamic_socks5(
             error: None,
         }));
 
+        let conn_sem = Arc::new(Semaphore::new(MAX_TUNNEL_CONNS));
         loop {
             let accepted = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -318,7 +381,14 @@ pub(crate) fn spawn_dynamic_socks5(
             };
             let (mut tcp, peer) = match accepted {
                 Ok(pair) => pair,
+                Err(e) if is_transient_accept_error(&e) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
                 Err(_) => break,
+            };
+            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                continue;
             };
             let _ = tcp.set_nodelay(true);
             let h = Arc::clone(&handle);
@@ -327,24 +397,28 @@ pub(crate) fn spawn_dynamic_socks5(
             let ev_tx = event_tx.clone();
             let conn_cancel = cancel.clone();
             tokio::spawn(async move {
-                let _guard = ConnCounterGuard::new(rule_id, bound_port, counter, ev_tx);
+                let _permit = permit;
+                let _guard = ConnCounterGuard::new(rule_id, bound_port, counter, ev_tx, conn_cancel.clone());
                 let (dst_host, dst_port) = tokio::select! {
                     _ = conn_cancel.cancelled() => return,
-                    res = socks5_handshake(&mut tcp) => match res {
-                        Ok(target) => target,
-                        Err(_) => return,
+                    res = tokio::time::timeout(Duration::from_secs(10), socks5_handshake(&mut tcp)) => match res {
+                        Ok(Ok(target)) => target,
+                        _ => return,
                     }
                 };
                 let ch = tokio::select! {
                     _ = conn_cancel.cancelled() => return,
-                    res = h.channel_open_direct_tcpip(
-                        dst_host,
-                        dst_port as u32,
-                        peer.ip().to_string(),
-                        peer.port() as u32,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        h.channel_open_direct_tcpip(
+                            dst_host,
+                            dst_port as u32,
+                            peer.ip().to_string(),
+                            peer.port() as u32,
+                        ),
                     ) => match res {
-                        Ok(ch) => ch,
-                        Err(_) => {
+                        Ok(Ok(ch)) => ch,
+                        _ => {
                             let _ = send_socks5_reply(&mut tcp, 0x05).await;
                             return;
                         }
@@ -374,6 +448,20 @@ pub(crate) fn spawn_dynamic_socks5(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_loopback_bind_accepts_only_loopback_hosts() {
+        assert!(is_loopback_bind("127.0.0.1"));
+        assert!(is_loopback_bind("127.0.0.42"));
+        assert!(is_loopback_bind("::1"));
+        assert!(is_loopback_bind("[::1]"));
+        assert!(is_loopback_bind("localhost"));
+        assert!(is_loopback_bind("LOCALHOST"));
+        assert!(!is_loopback_bind("0.0.0.0"));
+        assert!(!is_loopback_bind("::"));
+        assert!(!is_loopback_bind("192.168.1.10"));
+        assert!(!is_loopback_bind("example.com"));
+    }
 
     #[tokio::test]
     async fn socks5_handshake_parses_ipv4_domain_and_ipv6() {

@@ -10,7 +10,7 @@ pub mod windows_env;
 pub use clipboard::{
     decode_dropfiles, encode_dropfiles_wide, ClipboardContent, ClipboardError, ClipboardService,
 };
-pub use data_dir::resolve_preview_data_dir;
+pub use data_dir::{harden_private_dir, harden_private_file, resolve_preview_data_dir};
 pub use dialogs::{pick_folder, pick_open_file, pick_save_file};
 pub use keyboard::{
     classify_terminal_shortcut, classify_terminal_shortcut_with_super, encode_terminal_paste,

@@ -26,6 +26,7 @@ use tokio_rustls::rustls::client::danger::{
 };
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub const SEC_INVALID: u8 = 0;
 pub const SEC_NONE: u8 = 1;
@@ -58,7 +59,7 @@ pub struct NegotiatedSecurity {
 }
 
 const MIN_KEY_BITS: u32 = 1024;
-const MAX_KEY_BITS: u32 = 8192;
+const MAX_KEY_BITS: u32 = 4096;
 const RA2_MAX_MESSAGE: usize = 8192;
 const TAG_SIZE: usize = 16;
 
@@ -219,13 +220,16 @@ pub fn eax_decrypt(
 }
 
 pub struct Ra2MessageCipher {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     counter: u128,
 }
 
 impl Ra2MessageCipher {
     pub fn new(key: Vec<u8>) -> Self {
-        Self { key, counter: 0 }
+        Self {
+            key: Zeroizing::new(key),
+            counter: 0,
+        }
     }
 
     fn next_nonce(&mut self) -> [u8; 16] {
@@ -265,12 +269,12 @@ impl Ra2MessageCipher {
 /// Enkripsi tantangan 16 byte VncAuth (DES 8-byte key dengan urutan bit tiap byte dibalik sesuai RFB).
 pub fn vnc_des_encrypt_challenge(challenge: &[u8; 16], password: &str) -> Result<[u8; 16], String> {
     let pw = password.as_bytes();
-    let mut key = [0u8; 8];
+    let mut key = Zeroizing::new([0u8; 8]);
     for i in 0..8 {
         let b = pw.get(i).copied().unwrap_or(0);
         key[i] = b.reverse_bits();
     }
-    let cipher = Des::new_from_slice(&key).map_err(|e| format!("DES key init failed: {e}"))?;
+    let cipher = Des::new_from_slice(&key[..]).map_err(|e| format!("DES key init failed: {e}"))?;
     let mut out = *challenge;
     let mut blk1 = Array::from([
         out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
@@ -523,7 +527,10 @@ async fn read_rfb_string(
 ) -> Result<String, String> {
     let mut lb = [0u8; 4];
     tr.read_exact_cancel(&mut lb, cancel).await?;
-    let len = (read_u32_be(&lb) as usize).min(4096);
+    let len = read_u32_be(&lb) as usize;
+    if len > 4096 {
+        return Err(format!("RFB string too long ({len} bytes)."));
+    }
     let mut msg = vec![0u8; len];
     if !msg.is_empty() {
         tr.read_exact_cancel(&mut msg, cancel).await?;
@@ -552,12 +559,13 @@ fn verify_host_identity(
     signature_hint: Option<String>,
 ) -> Result<String, String> {
     let fp = vnc_blob_fingerprint(raw_blob);
-    let endpoint_key = format!("{}:{}", config.host.trim().to_ascii_lowercase(), config.port);
+    let endpoint_key = remox_core::normalize_endpoint_key(&config.host, config.port);
     let prev = config.vnc_known_hosts.get(&endpoint_key).cloned();
     if prev.as_deref() == Some(fp.as_str()) {
         return Ok(fp);
     }
-    if config.accept_untrusted_cert {
+    // Pin mismatch tidak pernah boleh dilewati oleh accept_untrusted_cert.
+    if prev.is_none() && config.accept_untrusted_cert {
         return Ok(fp);
     }
 
@@ -609,13 +617,13 @@ async fn prompt_vnc_credentials(
     event_tx: &mpsc::UnboundedSender<VncEvent>,
     cancel: &CancellationToken,
     need_username: bool,
-) -> Result<(String, String), String> {
+) -> Result<(String, Zeroizing<String>), String> {
     let has_pw = !config.force_prompt_auth && !config.password.as_str().is_empty();
     let has_user = !need_username || !config.username.trim().is_empty();
     if has_pw && has_user {
         return Ok((
             config.username.trim().to_string(),
-            config.password.as_str().to_string(),
+            config.password.clone(),
         ));
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -701,13 +709,18 @@ pub fn compute_ard_credentials(
     password: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let key_len = prime.len();
-    if key_len == 0 || server_pub.len() != key_len {
-        return Err("ARD server sent invalid Diffie-Hellman parameters.".to_string());
+    if key_len < 128 || key_len > 1024 || server_pub.len() != key_len {
+        return Err("ARD server sent invalid or weak Diffie-Hellman parameters (minimum 1024-bit).".to_string());
     }
     let p = BigUint::from_bytes_be(prime);
     let g = BigUint::from(generator);
     let srv_y = BigUint::from_bytes_be(server_pub);
-    let mut priv_bytes = vec![0u8; key_len];
+    let one = BigUint::from(1u8);
+    let two = BigUint::from(2u8);
+    if p <= two || g < two || g >= p || srv_y <= one || srv_y >= &p - &one {
+        return Err("ARD server sent unsafe Diffie-Hellman group parameters.".to_string());
+    }
+    let mut priv_bytes = Zeroizing::new(vec![0u8; key_len]);
     {
         let mut rng = rand::rng();
         rng.fill_bytes(&mut priv_bytes);
@@ -717,13 +730,14 @@ pub fn compute_ard_credentials(
     }
     let priv_x = BigUint::from_bytes_be(&priv_bytes);
     let client_pub = pad_big_endian(&g.modpow(&priv_x, &p).to_bytes_be(), key_len);
-    let shared = pad_big_endian(&srv_y.modpow(&priv_x, &p).to_bytes_be(), key_len);
+    let mut shared = Zeroizing::new(pad_big_endian(&srv_y.modpow(&priv_x, &p).to_bytes_be(), key_len));
 
-    let aes_key = Md5::digest(&shared);
-    let mut plain = [0u8; 128];
+    let mut aes_key = Zeroizing::new(Md5::digest(&shared[..]).to_vec());
+    shared.zeroize();
+    let mut plain = Zeroizing::new([0u8; 128]);
     {
         let mut rng = rand::rng();
-        rng.fill_bytes(&mut plain);
+        rng.fill_bytes(&mut plain[..]);
     }
     let user_b = username.as_bytes();
     let u_len = user_b.len().min(63);
@@ -736,10 +750,12 @@ pub fn compute_ard_credentials(
 
     let mut enc = Vec::with_capacity(128);
     for chunk in plain.chunks_exact(16) {
-        let mut blk: [u8; 16] = chunk.try_into().unwrap();
+        let mut blk = [0u8; 16];
+        blk.copy_from_slice(chunk);
         aes_encrypt_block(&aes_key, &mut blk)?;
         enc.extend_from_slice(&blk);
     }
+    aes_key.zeroize();
     Ok((enc, client_pub))
 }
 
@@ -760,14 +776,22 @@ impl ServerCertVerifier for VncTlsVerifier {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        match verify_host_identity(
-            &self.config,
-            &self.event_tx,
-            &self.cancel,
-            "VeNCrypt X.509 TLS",
-            end_entity.as_ref(),
-            None,
-        ) {
+        let run = || {
+            verify_host_identity(
+                &self.config,
+                &self.event_tx,
+                &self.cancel,
+                "VeNCrypt X.509 TLS",
+                end_entity.as_ref(),
+                None,
+            )
+        };
+        let res = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(run)
+        } else {
+            run()
+        };
+        match res {
             Ok(_) => Ok(ServerCertVerified::assertion()),
             Err(reason) => Err(rustls::Error::General(reason)),
         }
@@ -868,6 +892,16 @@ pub async fn negotiate_security(
         tr.write_all_cancel(&[selected], cancel).await?;
         selected
     };
+
+    // Tolak downgrade ke metode tanpa autentikasi/enkripsi terverifikasi untuk host yang sudah di-pin.
+    let endpoint_key = remox_core::normalize_endpoint_key(&config.host, config.port);
+    if config.vnc_known_hosts.contains_key(&endpoint_key)
+        && !matches!(chosen, SEC_RA2 | SEC_RA2_256 | SEC_VENCRYPT)
+    {
+        return Err(format!(
+            "Security downgrade refused: {endpoint_key} is pinned in vnc_known_hosts, but server offered unpinned security type {chosen}."
+        ));
+    }
 
     match chosen {
         SEC_NONE => {
@@ -996,7 +1030,7 @@ pub async fn negotiate_security(
             tr.read_exact_cancel(&mut hdr, cancel).await?;
             let gen_v = u16::from_be_bytes([hdr[0], hdr[1]]);
             let key_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
-            if key_len == 0 || key_len > 1024 {
+            if !(128..=1024).contains(&key_len) {
                 return Err(format!("ARD server sent unsupported key length {key_len}"));
             }
             let mut prime = vec![0u8; key_len];
@@ -1004,7 +1038,11 @@ pub async fn negotiate_security(
             tr.read_exact_cancel(&mut prime, cancel).await?;
             tr.read_exact_cancel(&mut srv_pub, cancel).await?;
             let (user, pw) = prompt_vnc_credentials(config, event_tx, cancel, true).await?;
-            let (enc, cli_pub) = compute_ard_credentials(gen_v, &prime, &srv_pub, &user, &pw)?;
+            let (enc, cli_pub) = tokio::task::spawn_blocking(move || {
+                compute_ard_credentials(gen_v, &prime, &srv_pub, &user, &pw)
+            })
+            .await
+            .map_err(|e| format!("ARD crypto task failed: {e}"))??;
             let mut payload = Vec::with_capacity(enc.len() + cli_pub.len());
             payload.extend_from_slice(&enc);
             payload.extend_from_slice(&cli_pub);
@@ -1070,6 +1108,12 @@ pub async fn negotiate_security(
 
             let server_n = BoxedUint::from_be_slice_vartime(&server_n_raw);
             let server_e = BoxedUint::from_be_slice_vartime(&server_e_raw);
+            if server_n.bit_width() < MIN_KEY_BITS {
+                return Err(format!(
+                    "The VNC server sent a weak RSA modulus ({} bits, minimum {MIN_KEY_BITS}).",
+                    server_n.bit_width()
+                ));
+            }
             let server_pub = RsaPublicKey::new(server_n, server_e)
                 .map_err(|e| format!("Invalid VNC server RSA key: {e}"))?;
 
@@ -1089,17 +1133,20 @@ pub async fn negotiate_security(
             client_blob.extend_from_slice(&client_e_raw);
             tr.write_all_cancel(&client_blob, cancel).await?;
 
-            let mut client_random = vec![0u8; key_len];
+            let mut client_random = Zeroizing::new(vec![0u8; key_len]);
             {
                 let mut rng = rand::rng();
                 rng.fill_bytes(&mut client_random);
             }
-            let encrypted_cr = {
+            let cr_for_enc = client_random.clone();
+            let sp_for_enc = server_pub.clone();
+            let encrypted_cr = tokio::task::spawn_blocking(move || {
                 let mut rng = rand::rng();
-                server_pub
-                    .encrypt(&mut rng, Pkcs1v15Encrypt, &client_random)
-                    .map_err(|e| format!("RSA encrypt failed: {e}"))?
-            };
+                sp_for_enc.encrypt(&mut rng, Pkcs1v15Encrypt, &cr_for_enc)
+            })
+            .await
+            .map_err(|e| format!("RSA encrypt join error: {e}"))?
+            .map_err(|e| format!("RSA encrypt failed: {e}"))?;
             let mut msg_cr = Vec::with_capacity(2 + encrypted_cr.len());
             msg_cr.extend_from_slice(&(encrypted_cr.len() as u16).to_be_bytes());
             msg_cr.extend_from_slice(&encrypted_cr);
@@ -1113,9 +1160,12 @@ pub async fn negotiate_security(
             }
             let mut sr_ct = vec![0u8; sr_len];
             tr.read_exact_cancel(&mut sr_ct, cancel).await?;
-            let server_random = client_priv
-                .decrypt(Pkcs1v15Encrypt, &sr_ct)
-                .map_err(|_| "The VNC server key exchange could not be decrypted.".to_string())?;
+            let server_random = Zeroizing::new(
+                tokio::task::spawn_blocking(move || client_priv.decrypt(Pkcs1v15Encrypt, &sr_ct))
+                    .await
+                    .map_err(|e| format!("RSA decrypt join error: {e}"))?
+                    .map_err(|_| "The VNC server key exchange could not be decrypted.".to_string())?,
+            );
             if server_random.len() != key_len {
                 return Err("The VNC server key exchange has an unexpected size.".to_string());
             }
@@ -1300,8 +1350,15 @@ pub async fn negotiate_security(
                     .with_custom_certificate_verifier(verifier)
                     .with_no_client_auth();
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-                let server_name = ServerName::try_from(config.host.trim().to_string())
-                    .unwrap_or_else(|_| ServerName::try_from("localhost".to_string()).unwrap());
+                let sni_host = config
+                    .host
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(config.host.trim())
+                    .to_string();
+                let server_name = ServerName::try_from(sni_host)
+                    .map_err(|_| format!("Invalid VNC hostname for TLS SNI: '{}'", config.host.trim()))?;
                 let tls_stream = tokio::select! {
                     _ = cancel.cancelled() => return Err("VNC session cancelled.".to_string()),
                     res = connector.connect(server_name, tcp) => {

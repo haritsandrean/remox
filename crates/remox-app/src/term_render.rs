@@ -7,6 +7,7 @@ use cosmic_text::{
 use remox_ssh::{TerminalSnapshot, DEFAULT_BG, DEFAULT_FG};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
@@ -123,7 +124,7 @@ pub struct TerminalRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     swash_scale_ctx: ScaleContext,
-    glyph_cache: HashMap<(char, bool, u32, bool), Option<CachedGlyph>>,
+    glyph_cache: HashMap<(char, bool, u32, bool), Option<Rc<CachedGlyph>>>,
     advance_cache: HashMap<u32, usize>,
     last_scale_px: u32,
     pub font_size_pt: f32,
@@ -155,6 +156,7 @@ pub fn padding_for_scale(scale_factor: f32) -> (usize, usize) {
 
 struct SrgbTables {
     to_lin: [f32; 256],
+    to_srgb: [u8; 4096],
 }
 
 fn srgb_tables() -> &'static SrgbTables {
@@ -164,15 +166,20 @@ fn srgb_tables() -> &'static SrgbTables {
         for (i, slot) in to_lin.iter_mut().enumerate() {
             *slot = (i as f32 / 255.0).powf(2.2);
         }
-        SrgbTables { to_lin }
+        let mut to_srgb = [0u8; 4096];
+        for (i, slot) in to_srgb.iter_mut().enumerate() {
+            *slot = ((i as f32 / 4095.0).powf(1.0 / 2.2) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        SrgbTables { to_lin, to_srgb }
     })
 }
 
 #[inline]
 fn lin_to_srgb_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0)
-        .round()
-        .clamp(0.0, 255.0) as u8
+    let idx = (v.clamp(0.0, 1.0) * 4095.0).round() as usize;
+    srgb_tables().to_srgb[idx.min(4095)]
 }
 
 impl TerminalRenderer {
@@ -316,7 +323,7 @@ impl TerminalRenderer {
         bold: bool,
         font_px: f32,
         subpixel_lcd: bool,
-    ) -> Option<CachedGlyph> {
+    ) -> Option<Rc<CachedGlyph>> {
         let size_key = font_px.round() as u32;
         if self.last_scale_px != size_key || self.glyph_cache.len() > 2048 {
             self.glyph_cache.clear();
@@ -340,7 +347,7 @@ impl TerminalRenderer {
         buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
 
-        let mut out: Option<CachedGlyph> = None;
+        let mut out: Option<Rc<CachedGlyph>> = None;
         if let Some(run) = buf.layout_runs().next() {
             if let Some(glyph) = run.glyphs.first() {
                 let phys = glyph.physical((0.0, 0.0), 1.0);
@@ -385,25 +392,25 @@ impl TerminalRenderer {
                 };
 
                 if let Some(img) = img {
-                    out = Some(CachedGlyph {
+                    out = Some(Rc::new(CachedGlyph {
                         left: img.placement.left + phys.x,
                         top: img.placement.top - phys.y,
                         width: img.placement.width as usize,
                         height: img.placement.height as usize,
                         content: img.content,
                         data: img.data,
-                    });
+                    }));
                 } else if let Some(img) =
                     self.swash_cache.get_image(&mut self.font_system, phys.cache_key)
                 {
-                    out = Some(CachedGlyph {
+                    out = Some(Rc::new(CachedGlyph {
                         left: img.placement.left + phys.x,
                         top: img.placement.top - phys.y,
                         width: img.placement.width as usize,
                         height: img.placement.height as usize,
                         content: img.content,
                         data: img.data.clone(),
-                    });
+                    }));
                 }
             }
         }
@@ -454,7 +461,14 @@ impl TerminalRenderer {
         let max_rows = snap.rows.min((draw_h / cell_h) + 1);
         let max_cols = snap.cols.min((draw_w / cell_w) + 1);
 
+        // Indeks highlight find per baris agar kompleksitas tidak menjadi O(cells * matches).
+        let mut find_by_row: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for &(mr, mc, mlen) in find_matches {
+            find_by_row.entry(mr).or_default().push((mc, mc.saturating_add(mlen)));
+        }
+
         for r in 0..max_rows {
+            let row_finds = find_by_row.get(&r).map(Vec::as_slice).unwrap_or(&[]);
             let grid_line = (r as i32) - (snap.display_offset as i32);
             let row_last_col = if clamped_sel.is_some() {
                 row_last_content_col(snap, r)
@@ -480,10 +494,8 @@ impl TerminalRenderer {
                 let is_selected = clamped_sel
                     .map(|(s, e)| is_cell_selected_in_content(c, grid_line, s, e, row_last_col))
                     .unwrap_or(false);
-                let is_find = !find_matches.is_empty()
-                    && find_matches
-                        .iter()
-                        .any(|&(mr, mc, mlen)| r == mr && c >= mc && c < mc + mlen);
+                let is_find = !row_finds.is_empty()
+                    && row_finds.iter().any(|&(mc0, mc1)| c >= mc0 && c < mc1);
                 let is_cursor = cursor_blink_on
                     && snap.display_offset == 0
                     && snap.cursor_visible

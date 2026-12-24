@@ -53,26 +53,12 @@ pub struct LoadedRdpNames {
     pub rejected_keys: Vec<String>,
 }
 
-#[cfg(unix)]
 fn restrict_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    remox_platform::harden_private_dir(path)
 }
 
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_path: &Path) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn restrict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict_file_permissions(_path: &Path) -> Result<(), std::io::Error> {
-    Ok(())
+    remox_platform::harden_private_file(path)
 }
 
 /// Tulis berkas teks secara atomik (`NamedTempFile` + `flush` + `sync_all` + `persist`).
@@ -305,16 +291,20 @@ pub fn pin_known_host_atomic(
         String::new()
     };
 
+    let entry_norm = entry.trim().to_ascii_lowercase();
     let mut out_lines = Vec::new();
     for line in existing.lines() {
         let trimmed = line.trim();
         let mut parts = trimmed.split_whitespace();
-        let is_same_pin = parts.next() == Some(entry) && parts.next() == Some(key_name);
+        let is_same_pin = parts
+            .next()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&entry_norm))
+            && parts.next() == Some(key_name);
         if !is_same_pin {
             out_lines.push(line.to_string());
         }
     }
-    out_lines.push(format!("{entry} {key_name} {key_b64}"));
+    out_lines.push(format!("{entry_norm} {key_name} {key_b64}"));
     let body = out_lines.join("\n") + "\n";
     atomic_write_text(path, &body)?;
     Ok(())

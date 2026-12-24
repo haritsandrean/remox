@@ -59,7 +59,7 @@ pub struct VncAuthPrompt {
     pub after_auth_fail: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VncConnectConfig {
     pub host: String,
     pub port: u16,
@@ -73,6 +73,20 @@ pub struct VncConnectConfig {
     pub prompt_after_auth_fail: bool,
     pub initial_resize: Option<(u16, u16)>,
     pub vnc_known_hosts: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for VncConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VncConnectConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("shared", &self.shared)
+            .field("view_only", &self.view_only)
+            .field("enable_clipboard", &self.enable_clipboard)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +123,7 @@ pub enum VncEvent {
     },
     AuthPrompt {
         prompt: VncAuthPrompt,
-        responder: std::sync::mpsc::SyncSender<Option<(String, String)>>,
+        responder: std::sync::mpsc::SyncSender<Option<(String, Zeroizing<String>)>>,
     },
     HostPinned {
         endpoint_key: String,
@@ -123,6 +137,12 @@ pub enum VncEvent {
 pub struct VncSessionHandle {
     cmd_tx: mpsc::UnboundedSender<VncCommand>,
     cancel: CancellationToken,
+}
+
+impl Drop for VncSessionHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl VncSessionHandle {
@@ -169,11 +189,17 @@ async fn run_vnc_session(
     event_tx: &mpsc::UnboundedSender<VncEvent>,
     cancel: CancellationToken,
 ) -> Result<(), String> {
+    let host_unbracketed = config
+        .host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(config.host.trim());
     let tcp = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         res = tokio::time::timeout(
             Duration::from_secs(10),
-            TcpStream::connect((config.host.as_str(), config.port)),
+            TcpStream::connect((host_unbracketed, config.port)),
         ) => match res {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -195,7 +221,12 @@ async fn run_vnc_session(
     let _ = tcp.set_nodelay(true);
     let _ = remox_core::enable_tcp_keepalive(&tcp);
 
-    let negotiated = negotiate_security(tcp, &config, event_tx, &cancel).await?;
+    let negotiated = tokio::time::timeout(
+        Duration::from_secs(30),
+        negotiate_security(tcp, &config, event_tx, &cancel),
+    )
+    .await
+    .map_err(|_| "VNC security handshake timed out after 30 seconds.".to_string())??;
     let mut tr = negotiated.transport;
     let sec_label = negotiated.label;
     let tight_server_init = negotiated.tight_server_init;
@@ -214,9 +245,10 @@ async fn run_vnc_session(
     let init_w = u16::from_be_bytes([init_hdr[0], init_hdr[1]]).max(1);
     let init_h = u16::from_be_bytes([init_hdr[2], init_hdr[3]]).max(1);
     let _srv_pf = RfbPixelFormat::from_wire(init_hdr[4..20].try_into().unwrap());
-    let name_len = (u32::from_be_bytes([init_hdr[20], init_hdr[21], init_hdr[22], init_hdr[23]])
-        as usize)
-        .min(1024);
+    let name_len = u32::from_be_bytes([init_hdr[20], init_hdr[21], init_hdr[22], init_hdr[23]]) as usize;
+    if name_len > 4096 {
+        return Err(format!("VNC ServerInit desktop name too long ({name_len} bytes)."));
+    }
     let mut name_buf = vec![0u8; name_len];
     if !name_buf.is_empty() {
         tr.read_exact_cancel(&mut name_buf, &cancel).await?;
@@ -229,7 +261,11 @@ async fn run_vnc_session(
         let n_srv = usize::from(u16::from_be_bytes([tight_hdr[0], tight_hdr[1]]));
         let n_cli = usize::from(u16::from_be_bytes([tight_hdr[2], tight_hdr[3]]));
         let n_enc = usize::from(u16::from_be_bytes([tight_hdr[4], tight_hdr[5]]));
-        let cap_len = (n_srv + n_cli + n_enc).min(4096) * 16;
+        let total_caps = n_srv.saturating_add(n_cli).saturating_add(n_enc);
+        if total_caps > 4096 {
+            return Err(format!("TightVNC ServerInit capability list too large ({total_caps})."));
+        }
+        let cap_len = total_caps * 16;
         if cap_len > 0 {
             let mut skip = vec![0u8; cap_len];
             tr.read_exact_cancel(&mut skip, &cancel).await?;
@@ -430,7 +466,7 @@ async fn run_vnc_session(
                             }
                         }
                         Some(VncCommand::ClipboardText(txt)) => {
-                            if config.enable_clipboard {
+                            if config.enable_clipboard && !view_only {
                                 last_local_clipboard = Some(txt.clone());
                                 if caps.ext_clip_server_text
                                     && (caps.ext_clip_server_actions & EXT_CLIP_ACTION_NOTIFY) != 0
@@ -1000,16 +1036,28 @@ mod tests {
         use crate::security::{compute_ard_credentials, SEC_NONE, SEC_TIGHT, TIGHT_AUTH_NONE};
 
         // 1) Unit test ARD DH + AES-128 ECB + RRE/TightGradient
-        let (enc, cpub) = compute_ard_credentials(
-            5,
-            &[0xFF; 64],
-            &[0x7F; 64],
-            "macuser",
-            "macpass",
-        )
-        .unwrap();
+        // Tolak prime DH lemah (< 1024-bit)
+        assert!(compute_ard_credentials(5, &[0xFF; 64], &[0x7F; 64], "macuser", "macpass").is_err());
+
+        // RFC 2409 Group 2 (Oakley 1024-bit MODP prime, publik)
+        const OAKLEY_1024_P: [u8; 128] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC9, 0x0F, 0xDA, 0xA2, 0x21, 0x68,
+            0xC2, 0x34, 0xC4, 0xC6, 0x62, 0x8B, 0x80, 0xDC, 0x1C, 0xD1, 0x29, 0x02, 0x4E, 0x08,
+            0x8A, 0x67, 0xCC, 0x74, 0x02, 0x0B, 0xBE, 0xA6, 0x3B, 0x13, 0x9B, 0x22, 0x51, 0x4A,
+            0x08, 0x79, 0x8E, 0x34, 0x04, 0xDD, 0xEF, 0x95, 0x19, 0xB3, 0xCD, 0x3A, 0x43, 0x1B,
+            0x30, 0x2B, 0x0A, 0x6D, 0xF2, 0x5F, 0x14, 0x37, 0x4F, 0xE1, 0x35, 0x6D, 0x6D, 0x51,
+            0xC2, 0x45, 0xE4, 0x85, 0xB5, 0x76, 0x62, 0x5E, 0x7E, 0xC6, 0xF4, 0x4C, 0x42, 0xE9,
+            0xA6, 0x37, 0xED, 0x6B, 0x0B, 0xFF, 0x5C, 0xB6, 0xF4, 0x06, 0xB7, 0xED, 0xEE, 0x38,
+            0x6B, 0xFB, 0x5A, 0x89, 0x9F, 0xA5, 0xAE, 0x9F, 0x24, 0x11, 0x7C, 0x4B, 0x1F, 0xE6,
+            0x49, 0x28, 0x66, 0x51, 0xEC, 0xE6, 0x53, 0x81, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF,
+        ];
+        let mut srv_y = [0x7Fu8; 128];
+        srv_y[0] = 0x0F;
+        let (enc, cpub) = compute_ard_credentials(2, &OAKLEY_1024_P, &srv_y, "macuser", "macpass")
+            .unwrap();
         assert_eq!(enc.len(), 128);
-        assert_eq!(cpub.len(), 64);
+        assert_eq!(cpub.len(), 128);
 
         let mut st = RfbClientState::new(8, 8).unwrap();
         // Gradient filter: top row delta [10,20,30] then [1,2,3] -> px0=(10,20,30), px1=(11,22,33)
@@ -1336,7 +1384,7 @@ mod tests {
                     VncEvent::AuthPrompt { prompt, responder } => {
                         assert!(prompt.after_auth_fail);
                         prompted_after_fail = true;
-                        let _ = responder.send(Some((String::new(), "goodpw".to_string())));
+                        let _ = responder.send(Some((String::new(), "goodpw".to_string().into())));
                     }
                     VncEvent::StateChanged(VncState::Connected) => ok_after_retry = true,
                     _ => {}

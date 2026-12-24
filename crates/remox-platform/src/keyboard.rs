@@ -192,7 +192,10 @@ pub fn normalize_terminal_line_endings(text: &str) -> String {
 /// Encode pasted text for PTY input with normalized line endings and optional bracketed paste framing.
 pub fn encode_terminal_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
     let cleaned = if bracketed_paste {
-        text.replace("\x1b[201~", "").replace("\x1b[200~", "")
+        text.replace("\x1b[201~", "")
+            .replace("\x1b[200~", "")
+            .replace("\u{009b}201~", "")
+            .replace("\u{009b}200~", "")
     } else {
         text.to_string()
     };
@@ -226,6 +229,9 @@ pub fn terminal_key_to_bytes_with_mode(
                 }
             }
             PhysicalKey::Space => return Some(vec![0x00]),
+            PhysicalKey::Digit(2) => return Some(vec![0x00]),
+            PhysicalKey::Digit(6) => return Some(vec![0x1E]),
+            PhysicalKey::Digit(8) => return Some(vec![0x7F]),
             PhysicalKey::BracketLeft => return Some(vec![0x1B]),
             PhysicalKey::Backslash => return Some(vec![0x1C]),
             PhysicalKey::BracketRight => return Some(vec![0x1D]),
@@ -311,7 +317,10 @@ pub fn terminal_key_to_bytes_with_mode(
     if let Some(s) = text {
         if !s.is_empty() && !s.chars().all(|c| c.is_control()) {
             let mut out = Vec::new();
-            if alt {
+            // Pada Windows, kombinasi AltGr dilaporkan sebagai ctrl=true dan alt=true
+            // bersama karakter hasil komposisi; jangan tambahkan prefix ESC agar karakter
+            // internasional (@, {, }, |, \, ~, €) tidak rusak menjadi urutan Meta.
+            if alt && !ctrl {
                 out.push(0x1B);
             }
             out.extend_from_slice(s.as_bytes());
@@ -587,8 +596,36 @@ mod tests {
             b"line1\rline2\rline3".to_vec()
         );
         assert_eq!(
-            encode_terminal_paste("line1\r\n\x1b[201~evil\x1b[200~\nline2", true),
-            b"\x1b[200~line1\revil\rline2\x1b[201~".to_vec()
+            encode_terminal_paste("line1\r\n\x1b[201~evil\x1b[200~\n\u{009b}201~c1\u{009b}200~line2", true),
+            b"\x1b[200~line1\revil\rc1line2\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn altgr_printable_text_and_extended_ctrl_keys_encode_correctly() {
+        assert_eq!(
+            terminal_key_to_bytes(PhysicalKey::Char('q'), Some("@"), true, true, false).as_deref(),
+            Some(&b"@"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes(PhysicalKey::Char('e'), Some("€"), true, true, false).as_deref(),
+            Some("€".as_bytes())
+        );
+        assert_eq!(
+            terminal_key_to_bytes(PhysicalKey::Char('x'), Some("x"), false, true, false).as_deref(),
+            Some(&b"\x1bx"[..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes(PhysicalKey::Digit(2), None, true, false, false).as_deref(),
+            Some(&[0x00][..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes(PhysicalKey::Digit(6), None, true, false, false).as_deref(),
+            Some(&[0x1E][..])
+        );
+        assert_eq!(
+            terminal_key_to_bytes(PhysicalKey::Digit(8), None, true, false, false).as_deref(),
+            Some(&[0x7F][..])
         );
     }
 

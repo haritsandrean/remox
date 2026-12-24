@@ -36,31 +36,40 @@ impl VncFrameBuffer {
     }
 
     pub fn publish_rgba(&self, width: u32, height: u32, rgba: Vec<u8>) -> u64 {
-        let mut guard = self.inner.write().expect("vnc framebuffer lock poisoned");
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return self.generation();
+        };
+        if width == 0 || height == 0 || rgba.len() != expected_len {
+            return self.generation();
+        }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let next_gen = guard.generation.wrapping_add(1);
-        guard.width = width.max(1);
-        guard.height = height.max(1);
+        guard.width = width;
+        guard.height = height;
         guard.rgba = rgba;
         guard.generation = next_gen;
         next_gen
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        let guard = self.inner.read().expect("vnc framebuffer lock poisoned");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         (guard.width, guard.height)
     }
 
     pub fn generation(&self) -> u64 {
         self.inner
             .read()
-            .expect("vnc framebuffer lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .generation
     }
 
     pub fn snapshot(&self) -> VncRgbaFrame {
         self.inner
             .read()
-            .expect("vnc framebuffer lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 }

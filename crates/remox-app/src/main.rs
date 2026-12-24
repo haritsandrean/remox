@@ -17,7 +17,10 @@ use remox_core::{
     format_port_forward_spec, parse_jump_spec, validate_port_forward, PortForwardKind,
     PortForwardRule, Session,
 };
-use remox_migrate::{dry_run_migration, DryRunStatus};
+use remox_migrate::{
+    dry_run_migration, export_mobaxterm_file, export_remox_json, export_securecrt_dir,
+    import_mobaxterm_file, import_remox_json, import_securecrt_dir, DryRunStatus,
+};
 use remox_platform::{
     attach_parent_console_if_needed, classify_terminal_shortcut_with_super, encode_terminal_paste,
     normalize_terminal_line_endings, parse_renderer_pref, physical_key_to_rdp_scancode,
@@ -116,6 +119,8 @@ struct SftpTabState {
     local_sort: SortOrder,
     local_grid: bool,
     local_free: String,
+    local_loaded: bool,
+    local_load_rx: Option<oneshot::Receiver<(String, Vec<LocalSftpEntry>, String)>>,
     remote_path: String,
     remote_home: String,
     remote_back: Vec<String>,
@@ -147,8 +152,6 @@ impl SftpTabState {
         };
         let mode_label = access_mode.display_label(login_user);
         let local_path = default_local_home();
-        let local_entries = enumerate_local_dir(&local_path).unwrap_or_default();
-        let local_free = format_drive_free_summary();
         Self {
             open: false,
             running: false,
@@ -165,13 +168,15 @@ impl SftpTabState {
             local_path,
             local_back: Vec::new(),
             local_fwd: Vec::new(),
-            local_entries,
+            local_entries: Vec::new(),
             local_selected: HashSet::new(),
             local_last_clicked: None,
             local_search: String::new(),
             local_sort: SortOrder::default(),
             local_grid: false,
-            local_free,
+            local_free: String::new(),
+            local_loaded: false,
+            local_load_rx: None,
             remote_path: ".".to_string(),
             remote_home: String::new(),
             remote_back: Vec::new(),
@@ -463,8 +468,8 @@ struct PendingHostKey {
 }
 
 enum PendingMfaResponder {
-    Ssh(Arc<Mutex<Option<oneshot::Sender<Option<Vec<String>>>>>>),
-    Vnc(Arc<Mutex<Option<std::sync::mpsc::SyncSender<Option<(String, String)>>>>>),
+    Ssh(Arc<Mutex<Option<oneshot::Sender<Option<Vec<Zeroizing<String>>>>>>>),
+    Vnc(Arc<Mutex<Option<std::sync::mpsc::SyncSender<Option<(String, Zeroizing<String>)>>>>>),
 }
 
 struct PendingMfa {
@@ -489,6 +494,30 @@ enum VaultJobResult {
         sessions: Vec<Session>,
     },
     Error(String),
+}
+
+enum BgJobResult {
+    LocalDelete {
+        tab_id: String,
+        result: Result<usize, String>,
+    },
+    DryRun {
+        result: Result<remox_migrate::DryRunReport, String>,
+    },
+    ImportPorter {
+        label: String,
+        src: PathBuf,
+        note: String,
+        result: Result<remox_migrate::PorterImportResult, String>,
+    },
+    ImportNetshell {
+        result: Result<(session_mgr::AppDataStore, session_mgr::ImportSummary), String>,
+    },
+    ExportDone {
+        report: String,
+        toast_kind: &'static str,
+        toast_msg: String,
+    },
 }
 
 struct ActiveToast {
@@ -726,12 +755,15 @@ struct AppState {
     last_cursor_overlay: (bool, i32, i32, i32, i32, [u8; 3]),
     last_rendered_tab_id: String,
     last_rendered_ssh_gen: u64,
+    last_cursor_blink_on: bool,
     hostkey_queue: VecDeque<PendingHostKey>,
     active_hostkey: Option<PendingHostKey>,
     mfa_queue: VecDeque<PendingMfa>,
     active_mfa: Option<PendingMfa>,
     pending_paste: Option<PasteReview>,
     vault_rx: Option<mpsc::UnboundedReceiver<VaultJobResult>>,
+    bg_job_tx: mpsc::UnboundedSender<BgJobResult>,
+    bg_job_rx: mpsc::UnboundedReceiver<BgJobResult>,
     rdp_prefetch_rx: mpsc::UnboundedReceiver<(String, String)>,
     rdp_prefetch_tx: mpsc::UnboundedSender<(String, String)>,
     find_matches_cache: Vec<(usize, usize, usize)>,
@@ -748,7 +780,8 @@ struct AppState {
     os_drop_flush_at: Option<Instant>,
     window_center_attempts: u8,
     window_focused: bool,
-    tick_is_idle: bool,
+    tick_interval_ms: u64,
+    sftp_transfers_last_sync: Instant,
     quit_confirmed: bool,
     broadcast: BroadcastState,
     split: SplitState,
@@ -925,6 +958,7 @@ fn init_app_runtime(
     app.set_log_timestamps_enabled(store.settings.log_timestamps.unwrap_or(true));
     app.set_log_dir_text(store.default_log_dir().to_string_lossy().as_ref().into());
     let (rdp_prefetch_tx, rdp_prefetch_rx) = mpsc::unbounded_channel();
+    let (bg_job_tx, bg_job_rx) = mpsc::unbounded_channel();
     let startup_dot_hosts: Vec<String> = store
         .sessions
         .iter()
@@ -971,12 +1005,15 @@ fn init_app_runtime(
         last_cursor_overlay: (false, -1, -1, 0, 0, [0, 0, 0]),
         last_rendered_tab_id: String::new(),
         last_rendered_ssh_gen: u64::MAX,
+        last_cursor_blink_on: true,
         hostkey_queue: VecDeque::new(),
         active_hostkey: None,
         mfa_queue: VecDeque::new(),
         active_mfa: None,
         pending_paste: None,
         vault_rx: None,
+        bg_job_tx,
+        bg_job_rx,
         rdp_prefetch_rx,
         rdp_prefetch_tx,
         find_matches_cache: Vec::new(),
@@ -993,7 +1030,8 @@ fn init_app_runtime(
         os_drop_flush_at: None,
         window_center_attempts: 0,
         window_focused: true,
-        tick_is_idle: false,
+        tick_interval_ms: 16,
+        sftp_transfers_last_sync: Instant::now() - Duration::from_secs(1),
         quit_confirmed: false,
         broadcast: BroadcastState::default(),
         split: SplitState::default(),
@@ -1129,27 +1167,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        let prev_idle = state_tick.borrow().tick_is_idle;
-        let want_fast = {
+        let prev_ms = state_tick.borrow().tick_interval_ms;
+        let next_ms = {
             let mut s = state_tick.borrow_mut();
             on_ui_frame_tick(&app, &mut s);
-            let idle_now = s.tabs.is_empty()
-                && s.toasts.is_empty()
-                && s.vault_rx.is_none()
-                && s.active_hostkey.is_none()
-                && s.hostkey_queue.is_empty()
-                && s.active_mfa.is_none()
-                && s.mfa_queue.is_empty()
-                && s.pending_resize_deadline.is_none()
-                && s.pending_ensure_tab_visible.is_none()
-                && s.os_drop_flush_at.is_none()
-                && !app.get_show_sftp_editor_modal();
-            s.tick_is_idle = idle_now;
-            !idle_now
+            let now = Instant::now();
+            let has_pending = !s.toasts.is_empty()
+                || s.vault_rx.is_some()
+                || s.active_hostkey.is_some()
+                || !s.hostkey_queue.is_empty()
+                || s.active_mfa.is_some()
+                || !s.mfa_queue.is_empty()
+                || s.pending_resize_deadline.is_some()
+                || s.pending_ensure_tab_visible.is_some()
+                || s.os_drop_flush_at.is_some()
+                || app.get_show_sftp_editor_modal();
+            let active_recently = now.duration_since(s.last_activity_at) < Duration::from_millis(400);
+            let target_ms = if has_pending || active_recently {
+                16
+            } else if !s.tabs.is_empty() {
+                80
+            } else {
+                150
+            };
+            s.tick_interval_ms = target_ms;
+            target_ms
         };
-        if prev_idle == want_fast {
+        if prev_ms != next_ms {
             if let Some(timer_cb) = timer_weak.upgrade() {
-                timer_cb.set_interval(Duration::from_millis(if want_fast { 16 } else { 150 }));
+                timer_cb.set_interval(Duration::from_millis(next_ms));
             }
         }
     });
@@ -1473,9 +1519,14 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
     }
 
     {
+        let app_weak = app.as_weak();
         let st = Rc::clone(state);
         app.on_vault_modal_closed(move || {
             st.borrow_mut().pending_after_unlock = PendingAfterUnlock::None;
+            if let Some(app) = app_weak.upgrade() {
+                app.set_vault_master_input("".into());
+                app.set_vault_confirm_input("".into());
+            }
         });
     }
 
@@ -1704,7 +1755,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let app_weak = app.as_weak();
         app.on_quit_cancel(move || {
             let Some(app) = app_weak.upgrade() else { return; };
-            app.set_show_quit_modal(false);
+            quit_cancel_internal(&app);
         });
     }
 
@@ -2154,7 +2205,7 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                                 ..
                             }) = s.tabs.get_mut(tab_idx)
                             {
-                                let snap = ssh.engine.snapshot();
+                                let snap = ssh.engine.snapshot_arc();
                                 if let Some(((_, r0), (c1, r1))) =
                                     terminal_select_all_bounds(snap.cols, snap.rows)
                                 {
@@ -2462,77 +2513,8 @@ fn wire_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         app.on_open_new_session_editor(move || {
             let Some(app) = app_weak.upgrade() else { return; };
-            {
-                let mut s = st.borrow_mut();
-                s.editing_session_id.clear();
-                s.se_tunnels.clear();
-                refresh_folder_options(&app, &s);
-                refresh_se_jump_host_options(&app, &s, "");
-                refresh_se_tunnels_model(&app, &s.se_tunnels);
-            }
-            app.set_se_is_new(true);
-            app.set_se_id("".into());
-            app.set_se_active_tab(0);
-            app.set_se_name("".into());
-            app.set_se_color("#2f81f7".into());
-            app.set_se_proto("ssh".into());
-            app.set_se_folder("".into());
-            app.set_se_folder_picker_open(false);
-            app.set_se_host("".into());
-            app.set_se_port("22".into());
-            app.set_se_user("".into());
-            app.set_se_auth_type("password".into());
-            app.set_se_cred_id("".into());
-            app.set_se_active_cred_label("".into());
-            app.set_se_key_file("".into());
-            app.set_se_password("".into());
-            app.set_se_no_auto_log(false);
-            app.set_se_log_format("".into());
-            app.set_se_keep_alive(true);
-            app.set_se_keep_alive_sec("30".into());
-            app.set_se_terminal_type("xterm-256color".into());
-            app.set_se_compression(false);
-            app.set_se_agent_forward(false);
-            app.set_se_legacy_algos(false);
-            app.set_se_ssh_options("".into());
-            app.set_se_post_login_cmd("".into());
-            app.set_se_post_login_delay("800".into());
-            app.set_se_elevate_method("sudo".into());
-            app.set_se_auto_sudo(false);
-            app.set_se_sudo_cmd("sudo -i".into());
-            app.set_se_sudo_use_saved_pw(true);
-            app.set_se_sftp_sudo(false);
-            app.set_se_auto_reconnect(false);
-            app.set_se_reconnect_delay("5".into());
-            app.set_se_reconnect_max("5".into());
-            app.set_se_rdp_resolution("auto".into());
-            app.set_se_rdp_scale("auto".into());
-            app.set_se_rdp_keyboard("local".into());
-            app.set_se_rdp_clipboard(true);
-            app.set_se_rdp_drives(false);
-            app.set_se_vnc_scaling("fit".into());
-            app.set_se_vnc_view_only(false);
-            app.set_se_vnc_clipboard(true);
-            app.set_se_serial_port("COM3".into());
-            app.set_se_baud("9600".into());
-            app.set_se_data_bits("8".into());
-            app.set_se_parity("N".into());
-            app.set_se_stop_bits("1".into());
-            app.set_se_flow_control("none".into());
-            app.set_se_serial_ports(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
-            app.set_se_jump_session_id("".into());
-            app.set_se_jump_host("".into());
-            app.set_se_new_tun_kind("local".into());
-            app.set_se_new_tun_name("".into());
-            app.set_se_new_tun_bind_host("127.0.0.1".into());
-            app.set_se_new_tun_bind_port("".into());
-            app.set_se_new_tun_target_host("127.0.0.1".into());
-            app.set_se_new_tun_target_port("".into());
-            app.set_se_new_tun_auto_start(true);
-            app.set_se_tun_error_msg("".into());
-            app.set_se_notes("".into());
-            app.set_se_error_msg("".into());
-            app.set_show_session_editor(true);
+            let mut s = st.borrow_mut();
+            open_new_session_editor_internal(&app, &mut s);
         });
     }
 
@@ -3956,96 +3938,7 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_hostkey_decide(move |choice| {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
-            if let Some(pending) = s.active_hostkey.take() {
-                match pending.kind {
-                    PendingTrustKind::Ssh { check, responder } => {
-                        let decision = match choice {
-                            1 => HostKeyDecision::AcceptOnce,
-                            2 => HostKeyDecision::AcceptAndPin,
-                            _ => HostKeyDecision::Reject,
-                        };
-                        if decision == HostKeyDecision::AcceptAndPin {
-                            let updated_sec = match &check {
-                                HostKeyCheck::FirstSeen {
-                                    entry,
-                                    key_name,
-                                    fingerprint,
-                                    ..
-                                } => Some(format!("Pinned {key_name} ({entry}): {fingerprint}")),
-                                HostKeyCheck::Mismatch {
-                                    entry,
-                                    fingerprint,
-                                    ..
-                                } => Some(format!("Pinned ({entry}): {fingerprint}")),
-                                HostKeyCheck::Verified {
-                                    entry,
-                                    fingerprint,
-                                } => Some(format!("Pinned ({entry}): {fingerprint}")),
-                            };
-                            if let Some(info) = updated_sec {
-                                if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
-                                    s.tabs[t_idx].security_info = info.clone();
-                                    if s.active_tab_idx == Some(t_idx) {
-                                        app.set_active_tab_security_info(info.into());
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(tx) = responder.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(decision);
-                        }
-                    }
-                    PendingTrustKind::Rdp { prompt, responder } => {
-                        let decision = match choice {
-                            1 => RdpCertDecision::AcceptOnce,
-                            2 => RdpCertDecision::AcceptAndPin,
-                            _ => RdpCertDecision::Reject,
-                        };
-                        if decision == RdpCertDecision::AcceptAndPin {
-                            let info = format!(
-                                "Pinned RDP TLS ({}): {}",
-                                prompt.endpoint_key, prompt.fingerprint
-                            );
-                            if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
-                                s.tabs[t_idx].security_info = info.clone();
-                                if s.active_tab_idx == Some(t_idx) {
-                                    app.set_active_tab_security_info(info.into());
-                                }
-                            }
-                        }
-                        if let Some(tx) = responder.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(decision);
-                        }
-                    }
-                    PendingTrustKind::Vnc { prompt, responder } => {
-                        let decision = match choice {
-                            1 => VncTrustDecision::AcceptOnce,
-                            2 => VncTrustDecision::AcceptAndPin,
-                            _ => VncTrustDecision::Reject,
-                        };
-                        if decision == VncTrustDecision::AcceptAndPin {
-                            if let Err(e) = s.store.pin_vnc_host(&prompt.endpoint_key, &prompt.fingerprint) {
-                                push_toast(&app, &mut s, "err", e);
-                            }
-                            let info = format!(
-                                "Pinned VNC {} ({}): {}",
-                                prompt.protocol_label, prompt.endpoint_key, prompt.fingerprint
-                            );
-                            if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
-                                s.tabs[t_idx].security_info = info.clone();
-                                if s.active_tab_idx == Some(t_idx) {
-                                    app.set_active_tab_security_info(info.into());
-                                }
-                            }
-                        }
-                        if let Some(tx) = responder.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(decision);
-                        }
-                    }
-                }
-            }
-            app.set_show_hostkey_modal(false);
-            advance_hostkey_queue(&app, &mut s);
+            decide_hostkey_internal(&app, &mut s, choice);
         });
     }
 
@@ -4056,12 +3949,12 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
             if let Some(pending) = s.active_mfa.take() {
-                let mut answers = Vec::with_capacity(pending.prompts.len());
+                let mut answers: Vec<Zeroizing<String>> = Vec::with_capacity(pending.prompts.len());
                 for idx in 0..pending.prompts.len() {
                     let val = match idx {
-                        0 => app.get_mfa_answer_0().to_string(),
-                        1 => app.get_mfa_answer_1().to_string(),
-                        _ => String::new(),
+                        0 => Zeroizing::new(app.get_mfa_answer_0().to_string()),
+                        1 => Zeroizing::new(app.get_mfa_answer_1().to_string()),
+                        _ => Zeroizing::new(String::new()),
                     };
                     answers.push(val);
                 }
@@ -4075,18 +3968,21 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                         let has_user = pending.prompts.len() >= 2;
                         let (user, pass) = if has_user {
                             (
-                                answers.first().cloned().unwrap_or_default(),
-                                answers.get(1).cloned().unwrap_or_default(),
+                                answers.first().map(|v| v.as_str().to_string()).unwrap_or_default(),
+                                answers.get(1).cloned().unwrap_or_else(|| Zeroizing::new(String::new())),
                             )
                         } else {
-                            (String::new(), answers.first().cloned().unwrap_or_default())
+                            (
+                                String::new(),
+                                answers.first().cloned().unwrap_or_else(|| Zeroizing::new(String::new())),
+                            )
                         };
                         if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
                             if let TabBackend::Vnc(vnc) = &mut s.tabs[t_idx].backend {
                                 if has_user {
                                     vnc.saved_username = user.clone();
                                 }
-                                vnc.saved_password = Zeroizing::new(pass.clone());
+                                vnc.saved_password = pass.clone();
                                 vnc.auth_failed = false;
                             }
                         }
@@ -4109,24 +4005,7 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         app.on_mfa_cancel(move || {
             let Some(app) = app_weak.upgrade() else { return; };
             let mut s = st.borrow_mut();
-            if let Some(pending) = s.active_mfa.take() {
-                match pending.responder {
-                    PendingMfaResponder::Ssh(r) => {
-                        if let Some(tx) = r.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(None);
-                        }
-                    }
-                    PendingMfaResponder::Vnc(r) => {
-                        if let Some(tx) = r.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(None);
-                        }
-                    }
-                }
-            }
-            app.set_mfa_answer_0("".into());
-            app.set_mfa_answer_1("".into());
-            app.set_show_mfa_modal(false);
-            advance_mfa_queue(&app, &mut s);
+            cancel_mfa_internal(&app, &mut s);
         });
     }
 
@@ -4151,10 +4030,8 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         app.on_paste_cancel(move || {
             let Some(app) = app_weak.upgrade() else { return; };
-            st.borrow_mut().pending_paste = None;
-            app.set_paste_preview("".into());
-            app.set_show_paste_modal(false);
-            app.set_status_text("Paste cancelled.".into());
+            let mut s = st.borrow_mut();
+            cancel_paste_internal(&app, &mut s);
             app.invoke_focus_active_stage();
         });
     }
@@ -4259,15 +4136,19 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
 
     {
         let app_weak = app.as_weak();
+        let st = Rc::clone(state);
         app.on_import_dry_run(move || {
             let Some(app) = app_weak.upgrade() else { return; };
             let src = PathBuf::from(app.get_import_source_path().trim());
             let pw = Zeroizing::new(app.get_import_master_password().to_string());
-            let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
-            match dry_run_migration(&src, pw_opt) {
-                Ok(report) => app.set_import_report_text(format_dry_run_report(&report).into()),
-                Err(e) => app.set_import_report_text(format!("Dry-run failed: {e}").into()),
-            }
+            app.set_import_master_password("".into());
+            let tx = st.borrow().bg_job_tx.clone();
+            app.set_import_report_text("Running dry-run validation...".into());
+            st.borrow().rt().spawn_blocking(move || {
+                let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+                let result = dry_run_migration(&src, pw_opt).map_err(|e| e.to_string());
+                let _ = tx.send(BgJobResult::DryRun { result });
+            });
         });
     }
 
@@ -4279,77 +4160,52 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let fmt = app.get_import_format().to_string();
             let src = PathBuf::from(app.get_import_source_path().trim());
             let pw = Zeroizing::new(app.get_import_master_password().to_string());
-            let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
-            let mut s = st.borrow_mut();
+            app.set_import_master_password("".into());
+            let s = st.borrow();
+            let tx = s.bg_job_tx.clone();
+            let data_dir = s.store.data_dir.clone();
+            let rt_handle = s.rt().handle().clone();
+            drop(s);
 
-            match fmt.as_str() {
-                "json" => match s.store.import_remox_json_file(&src) {
-                    Ok((imported, skipped)) => {
-                        let msg = format!(
-                            "Remox JSON import complete: {imported} session(s) merged, {skipped} skipped.\nSource: {}\n(Note: passwords are not included in plain JSON exports.)",
-                            src.display()
-                        );
-                        app.set_import_report_text(msg.into());
-                        refresh_all_ui_models(&app, &s);
-                        let summary_status = format!("Imported {imported} session(s) from Remox JSON.");
-                        app.set_status_text(summary_status.as_str().into());
-                        push_toast(&app, &mut s, "ok", summary_status);
-                    }
-                    Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
-                },
-                "securecrt" => match s.store.import_securecrt_folder(&src) {
-                    Ok((imported, skipped)) => {
-                        let msg = format!(
-                            "SecureCRT import complete: {imported} session(s) merged, {skipped} skipped.\nSource folder: {}\n(Best-effort: host, port, username, protocol, folder only; passwords omitted.)",
-                            src.display()
-                        );
-                        app.set_import_report_text(msg.into());
-                        refresh_all_ui_models(&app, &s);
-                        let summary_status = format!("Imported {imported} session(s) from SecureCRT.");
-                        app.set_status_text(summary_status.as_str().into());
-                        push_toast(&app, &mut s, "ok", summary_status);
-                    }
-                    Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
-                },
-                "mobaxterm" => match s.store.import_mobaxterm_file_path(&src) {
-                    Ok((imported, skipped)) => {
-                        let msg = format!(
-                            "MobaXterm import complete: {imported} session(s) merged, {skipped} skipped.\nSource file: {}\n(Best-effort: host, port, username, protocol, folder only; passwords omitted.)",
-                            src.display()
-                        );
-                        app.set_import_report_text(msg.into());
-                        refresh_all_ui_models(&app, &s);
-                        let summary_status = format!("Imported {imported} session(s) from MobaXterm.");
-                        app.set_status_text(summary_status.as_str().into());
-                        push_toast(&app, &mut s, "ok", summary_status);
-                    }
-                    Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
-                },
-                _ => match s.store.import_netshell_copy(&src, pw_opt) {
-                    Ok(summary) => {
-                        let msg = format!(
-                            "Atomic import complete: {} verified session(s), {} known_hosts, vault_copied={}.\n\n{}",
-                            summary.verified_sessions,
-                            summary.known_hosts_copied,
-                            summary.vault_copied,
-                            format_dry_run_report(&summary.dry_run)
-                        );
-                        app.set_import_report_text(msg.into());
-                        app.set_import_master_password("".into());
-                        let recovery_count = s.store.workspace.sessions.len() as i32;
-                        app.set_recovery_count(recovery_count);
-                        app.set_recovery_dismissed(recovery_count == 0);
-                        refresh_all_ui_models(&app, &s);
-                        let summary_status = format!(
-                            "Import complete: {} profile(s) ready in Remox.",
-                            summary.verified_sessions
-                        );
-                        app.set_status_text(summary_status.as_str().into());
-                        push_toast(&app, &mut s, "ok", summary_status);
-                    }
-                    Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
-                },
-            }
+            app.set_import_report_text("Importing sessions in background...".into());
+            rt_handle.spawn_blocking(move || match fmt.as_str() {
+                "json" => {
+                    let result = import_remox_json(&src).map_err(|e| format!("failed to import Remox JSON: {e}"));
+                    let _ = tx.send(BgJobResult::ImportPorter {
+                        label: "Remox JSON".to_string(),
+                        src,
+                        note: "(Note: passwords are not included in plain JSON exports.)".to_string(),
+                        result,
+                    });
+                }
+                "securecrt" => {
+                    let result = import_securecrt_dir(&src).map_err(|e| format!("failed to import SecureCRT: {e}"));
+                    let _ = tx.send(BgJobResult::ImportPorter {
+                        label: "SecureCRT".to_string(),
+                        src,
+                        note: "(Best-effort: host, port, username, protocol, folder only; passwords omitted.)".to_string(),
+                        result,
+                    });
+                }
+                "mobaxterm" => {
+                    let result = import_mobaxterm_file(&src).map_err(|e| format!("failed to import MobaXterm: {e}"));
+                    let _ = tx.send(BgJobResult::ImportPorter {
+                        label: "MobaXterm".to_string(),
+                        src,
+                        note: "(Best-effort: host, port, username, protocol, folder only; passwords omitted.)".to_string(),
+                        result,
+                    });
+                }
+                _ => {
+                    let result = (|| -> Result<(AppDataStore, session_mgr::ImportSummary), String> {
+                        let mut tmp_store = AppDataStore::load(&data_dir)?;
+                        let pw_opt = if pw.is_empty() { None } else { Some(pw.as_str()) };
+                        let summary = tmp_store.import_netshell_copy(&src, pw_opt)?;
+                        Ok((tmp_store, summary))
+                    })();
+                    let _ = tx.send(BgJobResult::ImportNetshell { result });
+                }
+            });
         });
     }
 
@@ -4361,92 +4217,124 @@ fn wire_modal_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let fmt = app.get_import_format().to_string();
             let dest = PathBuf::from(app.get_export_dest_path().trim());
             let mut s = st.borrow_mut();
-
-            match fmt.as_str() {
-                "json" => match s.store.export_remox_json_file(&dest) {
-                    Ok(count) => {
-                        let msg = format!(
-                            "Export complete (Remox JSON): {}\nSessions: {count}, Folders: {}\nNote: passwords and vault references are omitted from plain JSON.",
-                            dest.display(),
-                            s.store.folders.len()
-                        );
-                        app.set_import_report_text(msg.into());
-                        let toast_msg = format!("Exported {count} session(s) to Remox JSON.");
-                        app.set_status_text(toast_msg.as_str().into());
-                        push_toast(&app, &mut s, "ok", toast_msg);
-                    }
-                    Err(e) => {
-                        app.set_import_report_text(format!("Export failed: {e}").into());
-                        push_toast(&app, &mut s, "warn", "Export failed.");
-                    }
-                },
-                "securecrt" => match s.store.export_securecrt_folder(&dest) {
-                    Ok(count) => {
-                        let msg = format!(
-                            "Export complete (SecureCRT .ini folder): {}\nExported {count} SSH/Telnet session(s).\nNote: passwords are not included.",
-                            dest.display()
-                        );
-                        app.set_import_report_text(msg.into());
-                        let toast_msg = format!("Exported {count} SecureCRT session file(s).");
-                        app.set_status_text(toast_msg.as_str().into());
-                        push_toast(&app, &mut s, "ok", toast_msg);
-                    }
-                    Err(e) => {
-                        app.set_import_report_text(format!("Export failed: {e}").into());
-                        push_toast(&app, &mut s, "warn", "Export failed.");
-                    }
-                },
-                "mobaxterm" => match s.store.export_mobaxterm_file_path(&dest) {
-                    Ok(count) => {
-                        let msg = format!(
-                            "Export complete (MobaXterm .ini): {}\nExported {count} SSH bookmark(s).\nNote: passwords are not included.",
-                            dest.display()
-                        );
-                        app.set_import_report_text(msg.into());
-                        let toast_msg = format!("Exported {count} MobaXterm bookmark(s).");
-                        app.set_status_text(toast_msg.as_str().into());
-                        push_toast(&app, &mut s, "ok", toast_msg);
-                    }
-                    Err(e) => {
-                        app.set_import_report_text(format!("Export failed: {e}").into());
-                        push_toast(&app, &mut s, "warn", "Export failed.");
-                    }
-                },
-                _ => match s.store.export_netshell_bundle(&dest) {
-                    Ok(summary) => {
-                        let vault_note = if !summary.vault_exported {
-                            "none"
-                        } else if summary.vault_was_unlocked {
-                            "exported (unlocked)"
-                        } else {
-                            "exported (encrypted vault.dat preserved)"
-                        };
-                        let msg = format!(
-                            "Export complete: {}\nSessions: {}, Folders: {}, Vault: {}\nTrust store: {} SSH known_hosts, {} VNC pins, {} RDP certs, {} RDP aliases\n\n{}",
-                            summary.dest_dir.display(),
-                            summary.sessions_exported,
-                            summary.folders_exported,
-                            vault_note,
-                            summary.known_hosts_exported,
-                            summary.vnc_hosts_exported,
-                            summary.rdp_certs_exported,
-                            summary.rdp_names_exported,
-                            format_dry_run_report(&summary.dry_run)
-                        );
-                        app.set_import_report_text(msg.into());
-                        let toast_msg = format!(
-                            "Export complete: {} session(s) saved.",
-                            summary.sessions_exported
-                        );
-                        app.set_status_text(toast_msg.as_str().into());
-                        push_toast(&app, &mut s, "ok", toast_msg);
-                    }
-                    Err(e) => {
-                        app.set_import_report_text(format!("Export failed: {e}").into());
-                        push_toast(&app, &mut s, "warn", "Export failed.");
-                    }
-                },
+            let tx = s.bg_job_tx.clone();
+            let data_dir = s.store.data_dir.clone();
+            let sessions = s.store.sessions.clone();
+            let folders = s.store.folders.clone();
+            let vault_was_unlocked = s.store.vault.unlocked();
+            if fmt == "netshell" && vault_was_unlocked {
+                if let Err(e) = session_mgr::guard_external_export_target(&dest, &data_dir) {
+                    app.set_import_report_text(format!("Export failed: {e}").into());
+                    push_toast(&app, &mut s, "warn", "Export failed.");
+                    return;
+                }
+                if let Err(e) = std::fs::create_dir_all(&dest) {
+                    app.set_import_report_text(
+                        format!("Export failed: failed to create export folder {}: {e}", dest.display()).into(),
+                    );
+                    push_toast(&app, &mut s, "warn", "Export failed.");
+                    return;
+                }
+                if let Err(e) = s.store.vault.save_atomic(&dest.join("vault.dat")) {
+                    app.set_import_report_text(format!("Export failed: {e}").into());
+                    push_toast(&app, &mut s, "warn", "Export failed.");
+                    return;
+                }
             }
+            let rt_handle = s.rt().handle().clone();
+            drop(s);
+
+            app.set_import_report_text("Exporting in background...".into());
+            rt_handle.spawn_blocking(move || {
+                let job = match fmt.as_str() {
+                    "json" => match session_mgr::guard_external_export_target(&dest, &data_dir)
+                        .and_then(|_| export_remox_json(&dest, &sessions, &folders).map_err(|e| format!("failed to export Remox JSON: {e}")))
+                    {
+                        Ok(count) => BgJobResult::ExportDone {
+                            report: format!(
+                                "Export complete (Remox JSON): {}\nSessions: {count}, Folders: {}\nNote: passwords and vault references are omitted from plain JSON.",
+                                dest.display(),
+                                folders.len()
+                            ),
+                            toast_kind: "ok",
+                            toast_msg: format!("Exported {count} session(s) to Remox JSON."),
+                        },
+                        Err(e) => BgJobResult::ExportDone {
+                            report: format!("Export failed: {e}"),
+                            toast_kind: "warn",
+                            toast_msg: "Export failed.".to_string(),
+                        },
+                    },
+                    "securecrt" => match session_mgr::guard_external_export_target(&dest, &data_dir)
+                        .and_then(|_| export_securecrt_dir(&dest, &sessions).map_err(|e| format!("failed to export SecureCRT: {e}")))
+                    {
+                        Ok(count) => BgJobResult::ExportDone {
+                            report: format!(
+                                "Export complete (SecureCRT .ini folder): {}\nExported {count} SSH/Telnet session(s).\nNote: passwords are not included.",
+                                dest.display()
+                            ),
+                            toast_kind: "ok",
+                            toast_msg: format!("Exported {count} SecureCRT session file(s)."),
+                        },
+                        Err(e) => BgJobResult::ExportDone {
+                            report: format!("Export failed: {e}"),
+                            toast_kind: "warn",
+                            toast_msg: "Export failed.".to_string(),
+                        },
+                    },
+                    "mobaxterm" => match session_mgr::guard_external_export_target(&dest, &data_dir)
+                        .and_then(|_| export_mobaxterm_file(&dest, &sessions).map_err(|e| format!("failed to export MobaXterm: {e}")))
+                    {
+                        Ok(count) => BgJobResult::ExportDone {
+                            report: format!(
+                                "Export complete (MobaXterm .ini): {}\nExported {count} SSH bookmark(s).\nNote: passwords are not included.",
+                                dest.display()
+                            ),
+                            toast_kind: "ok",
+                            toast_msg: format!("Exported {count} MobaXterm bookmark(s)."),
+                        },
+                        Err(e) => BgJobResult::ExportDone {
+                            report: format!("Export failed: {e}"),
+                            toast_kind: "warn",
+                            toast_msg: "Export failed.".to_string(),
+                        },
+                    },
+                    _ => match AppDataStore::load(&data_dir).and_then(|mut tmp_store| tmp_store.export_netshell_bundle(&dest)) {
+                        Ok(summary) => {
+                            let vault_exported = summary.vault_exported || vault_was_unlocked;
+                            let vault_note = if !vault_exported {
+                                "none"
+                            } else if vault_was_unlocked {
+                                "exported (unlocked)"
+                            } else {
+                                "exported (encrypted vault.dat preserved)"
+                            };
+                            BgJobResult::ExportDone {
+                                report: format!(
+                                    "Export complete: {}\nSessions: {}, Folders: {}, Vault: {}\nTrust store: {} SSH known_hosts, {} VNC pins, {} RDP certs, {} RDP aliases\n\n{}",
+                                    summary.dest_dir.display(),
+                                    summary.sessions_exported,
+                                    summary.folders_exported,
+                                    vault_note,
+                                    summary.known_hosts_exported,
+                                    summary.vnc_hosts_exported,
+                                    summary.rdp_certs_exported,
+                                    summary.rdp_names_exported,
+                                    format_dry_run_report(&summary.dry_run)
+                                ),
+                                toast_kind: "ok",
+                                toast_msg: format!("Export complete: {} session(s) saved.", summary.sessions_exported),
+                            }
+                        }
+                        Err(e) => BgJobResult::ExportDone {
+                            report: format!("Export failed: {e}"),
+                            toast_kind: "warn",
+                            toast_msg: "Export failed.".to_string(),
+                        },
+                    },
+                };
+                let _ = tx.send(job);
+            });
         });
     }
 
@@ -5053,7 +4941,7 @@ fn wire_winit_input_hook(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                             ..
                         }) = s.tabs.get(active_idx)
                         {
-                            let snap = ssh.engine.snapshot();
+                            let snap = ssh.engine.snapshot_arc();
                             let page = (snap.rows.saturating_sub(2).max(1)) as i32;
                             match pk {
                                 PhysicalKey::PageUp => ssh.engine.scroll_lines(page),
@@ -5294,7 +5182,97 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     let mut status_msg: Option<String> = None;
     let mut reopen_sftp_tabs: Vec<usize> = Vec::new();
     let mut sftp_ui_dirty = false;
+    let mut sftp_transfers_dirty = false;
+    let mut sftp_transfer_urgent = false;
     let mut active_tunnels_dirty = false;
+
+    // Drain hasil operasi latar belakang (impor/ekspor/dry-run/hapus lokal).
+    let mut bg_results = Vec::new();
+    while let Ok(res) = s.bg_job_rx.try_recv() {
+        bg_results.push(res);
+    }
+    for job in bg_results {
+        match job {
+            BgJobResult::LocalDelete { tab_id, result } => match result {
+                Ok(n) => {
+                    if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == tab_id) {
+                        if let TabBackend::Ssh(ssh) = &mut s.tabs[t_idx].backend {
+                            ssh.sftp.local_selected.clear();
+                            refresh_local_pane(&mut ssh.sftp);
+                        }
+                        if s.active_tab_idx == Some(t_idx) {
+                            sftp_ui_dirty = true;
+                        }
+                    }
+                    push_toast(app, s, "info", format!("Deleted {n} local item(s)."));
+                }
+                Err(e) => {
+                    push_toast(app, s, "err", format!("Local delete failed: {e}"));
+                }
+            },
+            BgJobResult::DryRun { result } => match result {
+                Ok(report) => app.set_import_report_text(format_dry_run_report(&report).into()),
+                Err(e) => app.set_import_report_text(format!("Dry-run failed: {e}").into()),
+            },
+            BgJobResult::ImportPorter {
+                label,
+                src,
+                note,
+                result,
+            } => match result {
+                Ok(res) => match s.store.merge_porter_import(res) {
+                    Ok((imported, skipped)) => {
+                        let msg = format!(
+                            "{label} import complete: {imported} session(s) merged, {skipped} skipped.\nSource: {}\n{note}",
+                            src.display()
+                        );
+                        app.set_import_report_text(msg.into());
+                        refresh_all_ui_models(app, s);
+                        let summary_status = format!("Imported {imported} session(s) from {label}.");
+                        app.set_status_text(summary_status.as_str().into());
+                        push_toast(app, s, "ok", summary_status);
+                    }
+                    Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
+                },
+                Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
+            },
+            BgJobResult::ImportNetshell { result } => match result {
+                Ok((new_store, summary)) => {
+                    s.store = new_store;
+                    let msg = format!(
+                        "Atomic import complete: {} verified session(s), {} known_hosts, vault_copied={}.\n\n{}",
+                        summary.verified_sessions,
+                        summary.known_hosts_copied,
+                        summary.vault_copied,
+                        format_dry_run_report(&summary.dry_run)
+                    );
+                    app.set_import_report_text(msg.into());
+                    let recovery_count = s.store.workspace.sessions.len() as i32;
+                    app.set_recovery_count(recovery_count);
+                    app.set_recovery_dismissed(recovery_count == 0);
+                    refresh_all_ui_models(app, s);
+                    let summary_status = format!(
+                        "Import complete: {} profile(s) ready in Remox.",
+                        summary.verified_sessions
+                    );
+                    app.set_status_text(summary_status.as_str().into());
+                    push_toast(app, s, "ok", summary_status);
+                }
+                Err(e) => app.set_import_report_text(format!("Import failed: {e}").into()),
+            },
+            BgJobResult::ExportDone {
+                report,
+                toast_kind,
+                toast_msg,
+            } => {
+                app.set_import_report_text(report.into());
+                if toast_kind == "ok" {
+                    app.set_status_text(toast_msg.as_str().into());
+                }
+                push_toast(app, s, toast_kind, toast_msg);
+            }
+        }
+    }
     let mut pending_toasts: Vec<(&'static str, String)> = Vec::new();
     let mut auto_reconnect_tabs: Vec<usize> = Vec::new();
     let mut rdp_pinned_certs: Vec<(String, String)> = Vec::new();
@@ -6020,6 +5998,28 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                 }
             }
 
+            if let Some(mut load_rx) = ssh.sftp.local_load_rx.take() {
+                match load_rx.try_recv() {
+                    Ok((loaded_path, entries, free)) => {
+                        if ssh.sftp.local_path == loaded_path {
+                            ssh.sftp.local_entries = entries;
+                            let valid: HashSet<String> =
+                                ssh.sftp.local_entries.iter().map(|e| e.path.clone()).collect();
+                            ssh.sftp.local_selected.retain(|p| valid.contains(p));
+                            ssh.sftp.local_free = free;
+                            ssh.sftp.local_loaded = true;
+                            if s.active_tab_idx == Some(idx) {
+                                sftp_ui_dirty = true;
+                            }
+                        }
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {}
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        ssh.sftp.local_load_rx = Some(load_rx);
+                    }
+                }
+            }
+
             if let Some(mut df_rx) = ssh.sftp.df_rx.take() {
                 match df_rx.try_recv() {
                     Ok(Some(summary)) => {
@@ -6094,6 +6094,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                         }
                     }
                     SftpEvent::TransferUpdate(prog) => {
+                        let is_terminal = prog.done || prog.failed;
                         let refresh_remote = apply_transfer_progress(&mut ssh.sftp, prog);
                         if refresh_remote {
                             if let Some(h) = &ssh.sftp.handle {
@@ -6101,7 +6102,10 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                             }
                         }
                         if s.active_tab_idx == Some(idx) {
-                            sftp_ui_dirty = true;
+                            sftp_transfers_dirty = true;
+                            if is_terminal {
+                                sftp_transfer_urgent = true;
+                            }
                         }
                     }
                     SftpEvent::TextFileLoaded { remote_path, content, size_bytes: _ } => {
@@ -6165,7 +6169,14 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
         handle_sftp_editor_save_error(app, s, &tab_id, &remote_path, error);
     }
     if sftp_ui_dirty {
+        s.sftp_transfers_last_sync = now;
         sync_sftp_ui(app, s);
+    } else if sftp_transfers_dirty
+        && (sftp_transfer_urgent
+            || now.duration_since(s.sftp_transfers_last_sync) >= Duration::from_millis(100))
+    {
+        s.sftp_transfers_last_sync = now;
+        sync_sftp_transfers(app, s);
     }
 
     if s.active_hostkey.is_none() && !s.hostkey_queue.is_empty() {
@@ -6267,8 +6278,21 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     match &mut s.tabs[active_idx].backend {
         TabBackend::Ssh(ssh) => {
             let dirty = ssh.engine.take_dirty();
-            let snap = ssh.engine.snapshot();
-            let gen_changed = snap.generation != s.last_rendered_ssh_gen;
+            let cur_gen = ssh.engine.generation();
+            let gen_changed = cur_gen != s.last_rendered_ssh_gen;
+            let blink_changed = cursor_blink_on != s.last_cursor_blink_on;
+            let need_snap = dirty
+                || gen_changed
+                || ssh.dragging
+                || tab_switched
+                || size_changed
+                || s.force_ssh_redraw
+                || blink_changed;
+            if !need_snap {
+                return;
+            }
+            let snap = ssh.engine.snapshot_arc();
+            s.last_cursor_blink_on = cursor_blink_on;
             let mut drag_extended = false;
             if ssh.dragging {
                 if let Some((nx, ny)) = ssh.drag_pointer_norm {
@@ -6308,6 +6332,7 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                 s.last_rendered_ssh_gen = snap.generation;
                 s.last_rendered_scale = scale;
                 s.force_ssh_redraw = false;
+                s.last_activity_at = now;
                 if app.get_find_open() && !s.find_query.is_empty() {
                     s.find_matches_cache = snap.find_matches(&s.find_query);
                     app.set_find_count_text(format!("{} matches", s.find_matches_cache.len()).into());
@@ -6850,6 +6875,7 @@ fn open_session_in_new_tab(
                 scale_percent: scale_pct,
                 enable_clipboard: clip_enabled,
                 enable_drives: sess.rdp_drives,
+                shared_drive_paths: sess.rdp_drive_paths.clone(),
                 accept_untrusted_cert: false,
                 rdp_known_certs: s.store.rdp_known_certs.clone(),
                 rdp_server_names: s.store.rdp_server_names.clone(),
@@ -7358,6 +7384,19 @@ fn build_ssh_connect_config_inner(
 fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
     let Some(tab) = s.tabs.get(idx) else { return; };
     let sess = tab.session.clone();
+    if !s.store.vault.unlocked() && s.store.session_needs_vault_unlock(&sess) {
+        if !sess.id.is_empty() {
+            s.pending_after_unlock = PendingAfterUnlock::OpenSession {
+                session_id: sess.id.clone(),
+            };
+        }
+        app.set_vault_status_msg(
+            format!("Unlock Credential Vault to reconnect '{}'.", sess.name).into(),
+        );
+        app.set_show_vault_modal(true);
+        push_toast(app, s, "info", "Unlock Credential Vault to reconnect.");
+        return;
+    }
     let fallback_pw = match &tab.backend {
         TabBackend::Ssh(ssh) => ssh.saved_password.clone(),
         TabBackend::Rdp(_) | TabBackend::Vnc(_) => return,
@@ -7453,6 +7492,19 @@ fn restart_ssh_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
 fn restart_rdp_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
     let Some(tab) = s.tabs.get(idx) else { return; };
     let sess = tab.session.clone();
+    if !s.store.vault.unlocked() && s.store.session_needs_vault_unlock(&sess) {
+        if !sess.id.is_empty() {
+            s.pending_after_unlock = PendingAfterUnlock::OpenSession {
+                session_id: sess.id.clone(),
+            };
+        }
+        app.set_vault_status_msg(
+            format!("Unlock Credential Vault to reconnect '{}'.", sess.name).into(),
+        );
+        app.set_show_vault_modal(true);
+        push_toast(app, s, "info", "Unlock Credential Vault to reconnect.");
+        return;
+    }
     let fallback_pw = match &tab.backend {
         TabBackend::Rdp(rdp) => rdp.saved_password.clone(),
         TabBackend::Ssh(_) | TabBackend::Vnc(_) => return,
@@ -7490,6 +7542,7 @@ fn restart_rdp_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
                 scale_percent: scale_pct,
                 enable_clipboard: sess.rdp_clipboard,
                 enable_drives: sess.rdp_drives,
+                shared_drive_paths: sess.rdp_drive_paths.clone(),
                 accept_untrusted_cert: false,
                 rdp_known_certs: known_certs,
                 rdp_server_names: server_names,
@@ -7512,6 +7565,19 @@ fn restart_rdp_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
 fn restart_vnc_tab_in_place(app: &AppWindow, s: &mut AppState, idx: usize) {
     let Some(tab) = s.tabs.get(idx) else { return; };
     let sess = tab.session.clone();
+    if !s.store.vault.unlocked() && s.store.session_needs_vault_unlock(&sess) {
+        if !sess.id.is_empty() {
+            s.pending_after_unlock = PendingAfterUnlock::OpenSession {
+                session_id: sess.id.clone(),
+            };
+        }
+        app.set_vault_status_msg(
+            format!("Unlock Credential Vault to reconnect '{}'.", sess.name).into(),
+        );
+        app.set_show_vault_modal(true);
+        push_toast(app, s, "info", "Unlock Credential Vault to reconnect.");
+        return;
+    }
     let (fallback_user, fallback_pw, auth_failed, auto_resize) = match &tab.backend {
         TabBackend::Vnc(vnc) => (
             vnc.saved_username.clone(),
@@ -7624,12 +7690,30 @@ fn close_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
     s.tabs[idx].close_non_blocking();
     s.tabs.remove(idx);
     s.broadcast.selected_tab_ids.remove(&closed_id);
+    enforce_broadcast_live_mode_safety(s);
     if s.split.remove_tab(&closed_id) && s.split.active {
         s.split.active = false;
         s.split.exiting_until = None;
         s.split.pane_tab_ids.clear();
         s.split.zoomed_tab_id = None;
         s.force_ssh_redraw = true;
+        for slot in 0..6 {
+            set_split_image(app, slot, Image::default());
+        }
+    } else if s.split.active {
+        for slot in s.split.pane_tab_ids.len()..6 {
+            set_split_image(app, slot, Image::default());
+        }
+    }
+
+    if s.pending_paste
+        .as_ref()
+        .is_some_and(|p| p.tab_id == closed_id)
+    {
+        cancel_paste_internal(app, s);
+    }
+    if s.sftp_editor.tab_id == closed_id {
+        sftp_editor_close_now(app, s);
     }
 
     // Bersihkan prompt tertunda milik tab yang ditutup agar responder tidak diblokir.
@@ -7642,12 +7726,16 @@ fn close_tab_internal(app: &AppWindow, s: &mut AppState, idx: usize) {
     s.mfa_queue.retain(|p| p.tab_id != closed_id);
     if s.active_mfa.as_ref().is_some_and(|p| p.tab_id == closed_id) {
         s.active_mfa = None;
+        app.set_mfa_answer_0("".into());
+        app.set_mfa_answer_1("".into());
         app.set_show_mfa_modal(false);
         advance_mfa_queue(app, s);
     }
 
     if s.tabs.is_empty() {
         s.active_tab_idx = None;
+        app.set_ssh_image(Image::default());
+        app.set_rdp_image(Image::default());
         sync_workspace_tabs(&mut s.store, &s.tabs, 0);
         refresh_tabs_model(app, s);
         sync_active_tab_props(app, s);
@@ -7933,13 +8021,32 @@ fn handle_ssh_app_shortcut(
                 let line_count = txt.lines().count().max(1);
                 let has_ctrl = txt.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t');
                 let is_multiline = txt.contains('\n') || txt.contains('\r');
-                if is_multiline || has_ctrl {
+                let broadcast_live_targets = if s.broadcast.open
+                    && s.broadcast.live_mode
+                    && !s.broadcast.paused
+                    && s.tabs.get(active_idx).is_some_and(|t| {
+                        t.is_ssh_like()
+                            && t.status_kind == 2
+                            && s.broadcast.selected_tab_ids.contains(&t.tab_id)
+                    }) {
+                    collect_selected_broadcast_indices(s).len()
+                } else {
+                    0
+                };
+                if is_multiline || has_ctrl || broadcast_live_targets >= 2 {
                     let tab_id = s.tabs[active_idx].tab_id.clone();
                     let char_count = txt.chars().count();
                     let preview: String = txt.chars().take(480).collect();
+                    let warning = if broadcast_live_targets >= 2 {
+                        format!(
+                            "WARNING: Broadcast Live Mode is active — this paste will be sent to {broadcast_live_targets} tabs.\n"
+                        )
+                    } else {
+                        String::new()
+                    };
                     app.set_paste_summary(
                         format!(
-                            "Clipboard contains {line_count} line(s) ({char_count} characters){}. Review before sending:",
+                            "{warning}Clipboard contains {line_count} line(s) ({char_count} characters){}. Review before sending:",
                             if has_ctrl { " including control characters" } else { "" }
                         )
                         .into(),
@@ -7979,7 +8086,7 @@ fn handle_ssh_app_shortcut(
             app.invoke_focus_palette_search();
         }
         AppShortcut::NewTab => {
-            app.invoke_open_new_session_editor();
+            open_new_session_editor_internal(app, s);
         }
         AppShortcut::CloseTab => {
             close_tab_internal(app, s, active_idx);
@@ -8062,7 +8169,7 @@ fn send_text_to_ssh_tab(s: &mut AppState, tab_id: &str, text: &str) {
 fn recompute_find_matches(app: &AppWindow, s: &mut AppState) {
     let Some(idx) = s.active_tab_idx else { return; };
     if let TabBackend::Ssh(ssh) = &s.tabs[idx].backend {
-        let snap = ssh.engine.snapshot();
+        let snap = ssh.engine.snapshot_arc();
         s.find_matches_cache = snap.find_matches(&s.find_query);
         app.set_find_count_text(format!("{} matches", s.find_matches_cache.len()).into());
         s.force_ssh_redraw = true;
@@ -9277,6 +9384,218 @@ fn request_app_close(app: &AppWindow, s: &mut AppState) -> slint::CloseRequestRe
     }
 }
 
+fn quit_cancel_internal(app: &AppWindow) {
+    app.set_show_quit_modal(false);
+}
+
+fn open_new_session_editor_internal(app: &AppWindow, s: &mut AppState) {
+    s.editing_session_id.clear();
+    s.se_tunnels.clear();
+    refresh_folder_options(app, s);
+    refresh_se_jump_host_options(app, s, "");
+    refresh_se_tunnels_model(app, &s.se_tunnels);
+    app.set_se_is_new(true);
+    app.set_se_id("".into());
+    app.set_se_active_tab(0);
+    app.set_se_name("".into());
+    app.set_se_color("#2f81f7".into());
+    app.set_se_proto("ssh".into());
+    app.set_se_folder("".into());
+    app.set_se_folder_picker_open(false);
+    app.set_se_host("".into());
+    app.set_se_port("22".into());
+    app.set_se_user("".into());
+    app.set_se_auth_type("password".into());
+    app.set_se_cred_id("".into());
+    app.set_se_active_cred_label("".into());
+    app.set_se_key_file("".into());
+    app.set_se_password("".into());
+    app.set_se_no_auto_log(false);
+    app.set_se_log_format("".into());
+    app.set_se_keep_alive(true);
+    app.set_se_keep_alive_sec("30".into());
+    app.set_se_terminal_type("xterm-256color".into());
+    app.set_se_compression(false);
+    app.set_se_agent_forward(false);
+    app.set_se_legacy_algos(false);
+    app.set_se_ssh_options("".into());
+    app.set_se_post_login_cmd("".into());
+    app.set_se_post_login_delay("800".into());
+    app.set_se_elevate_method("sudo".into());
+    app.set_se_auto_sudo(false);
+    app.set_se_sudo_cmd("sudo -i".into());
+    app.set_se_sudo_use_saved_pw(true);
+    app.set_se_sftp_sudo(false);
+    app.set_se_auto_reconnect(false);
+    app.set_se_reconnect_delay("5".into());
+    app.set_se_reconnect_max("5".into());
+    app.set_se_rdp_resolution("auto".into());
+    app.set_se_rdp_scale("auto".into());
+    app.set_se_rdp_keyboard("local".into());
+    app.set_se_rdp_clipboard(true);
+    app.set_se_rdp_drives(false);
+    app.set_se_vnc_scaling("fit".into());
+    app.set_se_vnc_view_only(false);
+    app.set_se_vnc_clipboard(true);
+    app.set_se_serial_port("COM3".into());
+    app.set_se_baud("9600".into());
+    app.set_se_data_bits("8".into());
+    app.set_se_parity("N".into());
+    app.set_se_stop_bits("1".into());
+    app.set_se_flow_control("none".into());
+    app.set_se_serial_ports(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+    app.set_se_jump_session_id("".into());
+    app.set_se_jump_host("".into());
+    app.set_se_new_tun_kind("local".into());
+    app.set_se_new_tun_name("".into());
+    app.set_se_new_tun_bind_host("127.0.0.1".into());
+    app.set_se_new_tun_bind_port("".into());
+    app.set_se_new_tun_target_host("127.0.0.1".into());
+    app.set_se_new_tun_target_port("".into());
+    app.set_se_new_tun_auto_start(true);
+    app.set_se_tun_error_msg("".into());
+    app.set_se_notes("".into());
+    app.set_se_error_msg("".into());
+    app.set_show_session_editor(true);
+}
+
+fn decide_hostkey_internal(app: &AppWindow, s: &mut AppState, choice: i32) {
+    if let Some(pending) = s.active_hostkey.take() {
+        match pending.kind {
+            PendingTrustKind::Ssh { check, responder } => {
+                let decision = match choice {
+                    1 => HostKeyDecision::AcceptOnce,
+                    2 => HostKeyDecision::AcceptAndPin,
+                    _ => HostKeyDecision::Reject,
+                };
+                if decision == HostKeyDecision::AcceptAndPin {
+                    let updated_sec = match &check {
+                        HostKeyCheck::FirstSeen {
+                            entry,
+                            key_name,
+                            fingerprint,
+                            ..
+                        } => Some(format!("Pinned {key_name} ({entry}): {fingerprint}")),
+                        HostKeyCheck::Mismatch {
+                            entry,
+                            fingerprint,
+                            ..
+                        } => Some(format!("Pinned ({entry}): {fingerprint}")),
+                        HostKeyCheck::Verified {
+                            entry,
+                            fingerprint,
+                        } => Some(format!("Pinned ({entry}): {fingerprint}")),
+                    };
+                    if let Some(info) = updated_sec {
+                        if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
+                            s.tabs[t_idx].security_info = info.clone();
+                            if s.active_tab_idx == Some(t_idx) {
+                                app.set_active_tab_security_info(info.into());
+                            }
+                        }
+                    }
+                }
+                if let Some(tx) = responder.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(decision);
+                }
+            }
+            PendingTrustKind::Rdp { prompt, responder } => {
+                let decision = match choice {
+                    1 => RdpCertDecision::AcceptOnce,
+                    2 => RdpCertDecision::AcceptAndPin,
+                    _ => RdpCertDecision::Reject,
+                };
+                if decision == RdpCertDecision::AcceptAndPin {
+                    let info = format!(
+                        "Pinned RDP TLS ({}): {}",
+                        prompt.endpoint_key, prompt.fingerprint
+                    );
+                    if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
+                        s.tabs[t_idx].security_info = info.clone();
+                        if s.active_tab_idx == Some(t_idx) {
+                            app.set_active_tab_security_info(info.into());
+                        }
+                    }
+                }
+                if let Some(tx) = responder.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(decision);
+                }
+            }
+            PendingTrustKind::Vnc { prompt, responder } => {
+                let decision = match choice {
+                    1 => VncTrustDecision::AcceptOnce,
+                    2 => VncTrustDecision::AcceptAndPin,
+                    _ => VncTrustDecision::Reject,
+                };
+                if decision == VncTrustDecision::AcceptAndPin {
+                    if let Err(e) = s.store.pin_vnc_host(&prompt.endpoint_key, &prompt.fingerprint) {
+                        push_toast(app, s, "err", e);
+                    }
+                    let info = format!(
+                        "Pinned VNC {} ({}): {}",
+                        prompt.protocol_label, prompt.endpoint_key, prompt.fingerprint
+                    );
+                    if let Some(t_idx) = s.tabs.iter().position(|t| t.tab_id == pending.tab_id) {
+                        s.tabs[t_idx].security_info = info.clone();
+                        if s.active_tab_idx == Some(t_idx) {
+                            app.set_active_tab_security_info(info.into());
+                        }
+                    }
+                }
+                if let Some(tx) = responder.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(decision);
+                }
+            }
+        }
+    }
+    app.set_show_hostkey_modal(false);
+    advance_hostkey_queue(app, s);
+}
+
+fn cancel_mfa_internal(app: &AppWindow, s: &mut AppState) {
+    if let Some(pending) = s.active_mfa.take() {
+        match pending.responder {
+            PendingMfaResponder::Ssh(r) => {
+                if let Some(tx) = r.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(None);
+                }
+            }
+            PendingMfaResponder::Vnc(r) => {
+                if let Some(tx) = r.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(None);
+                }
+            }
+        }
+    }
+    app.set_mfa_answer_0("".into());
+    app.set_mfa_answer_1("".into());
+    app.set_show_mfa_modal(false);
+    advance_mfa_queue(app, s);
+}
+
+fn cancel_paste_internal(app: &AppWindow, s: &mut AppState) {
+    s.pending_paste = None;
+    app.set_paste_preview("".into());
+    app.set_show_paste_modal(false);
+    app.set_status_text("Paste cancelled.".into());
+}
+
+fn clear_all_modal_secrets(app: &AppWindow) {
+    app.set_qc_password("".into());
+    app.set_se_password("".into());
+    app.set_vault_master_input("".into());
+    app.set_vault_confirm_input("".into());
+    app.set_vault_chg_current_input("".into());
+    app.set_vault_chg_new_input("".into());
+    app.set_vault_chg_confirm_input("".into());
+    app.set_new_cred_pass("".into());
+    app.set_new_cred_key_pass("".into());
+    app.set_import_master_password("".into());
+    app.set_sftp_access_su_pw("".into());
+    app.set_mfa_answer_0("".into());
+    app.set_mfa_answer_1("".into());
+}
+
 fn any_modal_open(app: &AppWindow) -> bool {
     app.get_ctx_open()
         || app.get_broadcast_targets_open()
@@ -9286,6 +9605,7 @@ fn any_modal_open(app: &AppWindow) -> bool {
         || app.get_show_sftp_prompt_modal()
         || app.get_show_folder_modal()
         || app.get_show_quick_connect()
+        || app.get_show_local_terminal_modal()
         || app.get_show_session_editor()
         || app.get_show_vault_modal()
         || app.get_show_cred_modal()
@@ -9300,7 +9620,7 @@ fn any_modal_open(app: &AppWindow) -> bool {
 
 fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
     if app.get_show_quit_modal() {
-        app.invoke_quit_cancel();
+        quit_cancel_internal(app);
     } else if app.get_broadcast_targets_open() {
         app.set_broadcast_targets_open(false);
     } else if app.get_ctx_open() {
@@ -9312,6 +9632,7 @@ fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
         s.sftp_prompt = SftpPromptKind::None;
         app.set_show_sftp_prompt_modal(false);
     } else if app.get_show_sftp_access_modal() {
+        app.set_sftp_access_su_pw("".into());
         app.set_show_sftp_access_modal(false);
     } else if app.get_show_folder_modal() {
         s.folder_modal_assign_to_editor = false;
@@ -9319,30 +9640,36 @@ fn dismiss_top_modal(app: &AppWindow, s: &mut AppState) {
     } else if app.get_show_command_palette() {
         app.set_show_command_palette(false);
     } else if app.get_show_hostkey_modal() {
-        app.invoke_hostkey_decide(0);
+        decide_hostkey_internal(app, s, 0);
     } else if app.get_show_mfa_modal() {
-        app.invoke_mfa_cancel();
+        cancel_mfa_internal(app, s);
     } else if app.get_show_paste_modal() {
-        app.invoke_paste_cancel();
+        cancel_paste_internal(app, s);
     } else if app.get_show_cred_modal() {
         clear_vault_change_pw_inputs(app);
+        clear_cred_form(app);
         app.set_show_cred_modal(false);
     } else if app.get_show_vault_modal() {
+        s.pending_after_unlock = PendingAfterUnlock::None;
+        app.set_vault_master_input("".into());
+        app.set_vault_confirm_input("".into());
         app.set_show_vault_modal(false);
     } else if app.get_show_session_editor() {
+        app.set_se_password("".into());
         app.set_show_session_editor(false);
     } else if app.get_show_quick_connect() {
+        app.set_qc_password("".into());
         app.set_show_quick_connect(false);
     } else if app.get_show_local_terminal_modal() {
         app.set_show_local_terminal_modal(false);
     } else if app.get_show_import_modal() {
+        app.set_import_master_password("".into());
         app.set_show_import_modal(false);
     } else if app.get_show_settings_modal() {
         app.set_show_settings_modal(false);
     } else if app.get_show_about_modal() {
         app.set_show_about_modal(false);
     }
-    let _ = s;
     app.invoke_focus_active_stage();
 }
 
@@ -9860,16 +10187,41 @@ fn clear_vault_change_pw_inputs(app: &AppWindow) {
 }
 
 fn lock_vault_internal(app: &AppWindow, s: &mut AppState, reason: Option<String>) {
+    s.store.vault.lock();
     if s.store.vault_exists {
         s.store.vault = CredentialVault::open_from_path(&s.store.data_dir.join("vault.dat"))
             .unwrap_or_else(|_| CredentialVault::new());
     } else {
         s.store.vault = CredentialVault::new();
     }
+    for tab in &mut s.tabs {
+        let backed_by_vault = !tab.session.credential_id.trim().is_empty()
+            || !tab.session.enc_password.trim().is_empty()
+            || !tab.session.enc_root_password.trim().is_empty()
+            || s.store.session_needs_vault_unlock(&tab.session);
+        if backed_by_vault {
+            match &mut tab.backend {
+                TabBackend::Ssh(ssh) => {
+                    ssh.saved_password = Zeroizing::new(String::new());
+                    ssh.sftp.su_password = None;
+                    if let SftpAccessMode::RootSu { password } = &mut ssh.sftp.access_mode {
+                        *password = Zeroizing::new(String::new());
+                    }
+                }
+                TabBackend::Rdp(rdp) => {
+                    rdp.saved_password = Zeroizing::new(String::new());
+                }
+                TabBackend::Vnc(vnc) => {
+                    vnc.saved_password = Zeroizing::new(String::new());
+                }
+            }
+        }
+    }
+    s.broadcast.history.clear();
+    s.broadcast.history_idx = None;
     s.pending_after_unlock = PendingAfterUnlock::None;
     app.set_show_cred_modal(false);
-    app.set_vault_master_input("".into());
-    app.set_vault_confirm_input("".into());
+    clear_all_modal_secrets(app);
     clear_vault_change_pw_inputs(app);
     clear_cred_form(app);
     refresh_vault_ui(app, s);
@@ -10238,6 +10590,27 @@ fn sync_sftp_ui(app: &AppWindow, s: &AppState) {
     app.set_sftp_remote_selected_label(r_sel_label.into());
     app.set_sftp_remote_selected_is_file(r_sel_count == 1 && r_sel_files == 1 && r_sel_folders == 0);
 
+    sync_sftp_transfers(app, s);
+
+    let disk_txt = if sf.remote_free.is_empty() {
+        String::new()
+    } else {
+        format!(" · disk {}", sf.remote_free)
+    };
+    app.set_sftp_footer_right_summary(format!("L: {l_summary} · R: {r_summary}{disk_txt}").into());
+}
+
+fn sync_sftp_transfers(app: &AppWindow, s: &AppState) {
+    let Some(tab) = s.active_tab_idx.and_then(|i| s.tabs.get(i)) else {
+        return;
+    };
+    let TabBackend::Ssh(ssh) = &tab.backend else {
+        return;
+    };
+    let sf = &ssh.sftp;
+    if !sf.open {
+        return;
+    }
     let mut active_cnt = 0usize;
     let mut done_cnt = 0usize;
     let trows: Vec<SftpTransferRow> = sf
@@ -10295,23 +10668,38 @@ fn sync_sftp_ui(app: &AppWindow, s: &AppState) {
     };
     app.set_sftp_transfers(ModelRc::new(VecModel::from(trows)));
     app.set_sftp_queue_badge(badge.into());
+}
 
-    let disk_txt = if sf.remote_free.is_empty() {
-        String::new()
-    } else {
-        format!(" · disk {}", sf.remote_free)
-    };
-    app.set_sftp_footer_right_summary(format!("L: {l_summary} · R: {r_summary}{disk_txt}").into());
+fn spawn_local_dir_load(rt: &tokio::runtime::Handle, sf: &mut SftpTabState) {
+    let path = sf.local_path.clone();
+    let (tx, rx) = oneshot::channel();
+    sf.local_load_rx = Some(rx);
+    rt.spawn_blocking(move || {
+        let entries = enumerate_local_dir(&path).unwrap_or_default();
+        let free = format_drive_free_summary();
+        let _ = tx.send((path, entries, free));
+    });
 }
 
 fn start_sftp_channel(s: &mut AppState, tab_idx: usize) -> bool {
+    let Some(tab) = s.tabs.get(tab_idx) else {
+        return false;
+    };
+    let needs_unlock = !s.store.vault.unlocked() && s.store.session_needs_vault_unlock(&tab.session);
+    let login_user = s.store.resolve_username(&tab.session);
     let Some(tab) = s.tabs.get_mut(tab_idx) else {
         return false;
     };
-    let login_user = s.store.resolve_username(&tab.session);
     let TabBackend::Ssh(ssh) = &mut tab.backend else {
         return false;
     };
+    if needs_unlock {
+        ssh.sftp.running = false;
+        ssh.sftp.connecting = false;
+        ssh.sftp.status_kind = 3;
+        ssh.sftp.status_label = "Vault Locked".to_string();
+        return false;
+    }
     if let Some(old) = ssh.sftp.handle.take() {
         old.close();
     }
@@ -10408,6 +10796,7 @@ fn refresh_local_pane(sf: &mut SftpTabState) {
         }
     }
     sf.local_free = format_drive_free_summary();
+    sf.local_loaded = true;
 }
 
 fn navigate_local(sf: &mut SftpTabState, dest: String, push_history: bool) {
@@ -11060,6 +11449,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             let Some(idx) = s.active_tab_idx else { return; };
             let mut need_start = false;
+            let rt_handle = s.rt().handle().clone();
             if let Some(tab) = s.tabs.get_mut(idx) {
                 if !tab.session.conn_type.eq_ignore_ascii_case("ssh") {
                     if let TabBackend::Ssh(ssh) = &mut tab.backend {
@@ -11074,15 +11464,24 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 if let TabBackend::Ssh(ssh) = &mut tab.backend {
                     ssh.sftp.open = !ssh.sftp.open;
                     if ssh.sftp.open {
-                        refresh_local_pane(&mut ssh.sftp);
+                        if !ssh.sftp.local_loaded && ssh.sftp.local_load_rx.is_none() {
+                            spawn_local_dir_load(&rt_handle, &mut ssh.sftp);
+                        }
                         if !ssh.sftp.running && !ssh.sftp.connecting && ssh.handle.is_some() {
                             need_start = true;
                         }
                     }
                 }
             }
-            if need_start {
-                start_sftp_channel(&mut s, idx);
+            if need_start && !start_sftp_channel(&mut s, idx) {
+                let locked = s.tabs.get(idx).is_some_and(|t| {
+                    !s.store.vault.unlocked() && s.store.session_needs_vault_unlock(&t.session)
+                });
+                if locked {
+                    app.set_vault_status_msg("Unlock Credential Vault to start SFTP.".into());
+                    app.set_show_vault_modal(true);
+                    push_toast(&app, &mut s, "info", "Unlock Credential Vault to start SFTP.");
+                }
             }
             sync_sftp_ui(&app, &s);
             drop(s);
@@ -12284,19 +12683,12 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     let raw: Vec<(String, bool)> =
                         items.into_iter().map(|(p, d, _)| (p, d)).collect();
                     if pane == 0 {
-                        match local_delete_batch(&raw) {
-                            Ok(n) => {
-                                if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
-                                    ssh.sftp.local_selected.clear();
-                                    refresh_local_pane(&mut ssh.sftp);
-                                }
-                                push_toast(&app, &mut s, "info", format!("Deleted {n} local item(s)."));
-                            }
-                            Err(e) => {
-                                app.set_sftp_prompt_error(e.into());
-                                return;
-                            }
-                        }
+                        let tab_id = s.tabs[idx].tab_id.clone();
+                        let tx = s.bg_job_tx.clone();
+                        s.rt().spawn_blocking(move || {
+                            let result = local_delete_batch(&raw);
+                            let _ = tx.send(BgJobResult::LocalDelete { tab_id, result });
+                        });
                     } else if let Some(TabRuntime { backend: TabBackend::Ssh(ssh), .. }) = s.tabs.get_mut(idx) {
                         ssh.sftp.remote_selected.clear();
                         if let Some(h) = &ssh.sftp.handle {
@@ -12375,6 +12767,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
             } else if connected {
                 s.broadcast.selected_tab_ids.insert(tid.to_string());
             }
+            enforce_broadcast_live_mode_safety(&mut s);
             refresh_tabs_model(&app, &s);
         });
     }
@@ -12390,7 +12783,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     s.broadcast.selected_tab_ids = s
                         .tabs
                         .iter()
-                        .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                        .filter(|t| is_broadcast_default_eligible(t))
                         .map(|t| t.tab_id.clone())
                         .collect();
                 }
@@ -12398,7 +12791,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                     let active_id = s
                         .active_tab_idx
                         .and_then(|i| s.tabs.get(i))
-                        .filter(|t| t.is_ssh_like() && t.status_kind == 2)
+                        .filter(|t| is_broadcast_default_eligible(t))
                         .map(|t| t.tab_id.clone());
                     s.broadcast.selected_tab_ids.clear();
                     if let Some(tid) = active_id {
@@ -12413,6 +12806,7 @@ fn wire_sftp_callbacks(app: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 _ => {}
             }
+            enforce_broadcast_live_mode_safety(&mut s);
             refresh_tabs_model(&app, &s);
         });
     }
@@ -12846,6 +13240,20 @@ fn sync_broadcast_props(app: &AppWindow, s: &AppState) {
     app.set_active_tab_is_broadcast_target(active_is_target);
 }
 
+fn is_broadcast_default_eligible(t: &TabRuntime) -> bool {
+    t.status_kind == 2
+        && matches!(
+            t.session.conn_type.to_ascii_lowercase().as_str(),
+            "ssh" | "telnet"
+        )
+}
+
+fn enforce_broadcast_live_mode_safety(s: &mut AppState) {
+    if s.broadcast.live_mode && collect_selected_broadcast_indices(s).len() <= 1 {
+        s.broadcast.live_mode = false;
+    }
+}
+
 fn toggle_broadcast_bar(app: &AppWindow, s: &mut AppState) {
     let next = !s.broadcast.open;
     s.broadcast.open = next;
@@ -12855,36 +13263,17 @@ fn toggle_broadcast_bar(app: &AppWindow, s: &mut AppState) {
             t.is_ssh_like() && t.status_kind == 2 && s.broadcast.selected_tab_ids.contains(&t.tab_id)
         });
         if !has_valid {
-            if s.split.active {
-                let split_connected: HashSet<String> = s
-                    .tabs
-                    .iter()
-                    .filter(|t| {
-                        t.is_ssh_like()
-                            && t.status_kind == 2
-                            && s.split.contains(&t.tab_id)
-                    })
-                    .map(|t| t.tab_id.clone())
-                    .collect();
-                if !split_connected.is_empty() {
-                    s.broadcast.selected_tab_ids = split_connected;
-                } else {
-                    s.broadcast.selected_tab_ids = s
-                        .tabs
-                        .iter()
-                        .filter(|t| t.is_ssh_like() && t.status_kind == 2)
-                        .map(|t| t.tab_id.clone())
-                        .collect();
-                }
-            } else {
-                s.broadcast.selected_tab_ids = s
-                    .tabs
-                    .iter()
-                    .filter(|t| t.is_ssh_like() && t.status_kind == 2)
-                    .map(|t| t.tab_id.clone())
-                    .collect();
+            s.broadcast.selected_tab_ids.clear();
+            if let Some(active_tid) = s
+                .active_tab_idx
+                .and_then(|i| s.tabs.get(i))
+                .filter(|t| is_broadcast_default_eligible(t))
+                .map(|t| t.tab_id.clone())
+            {
+                s.broadcast.selected_tab_ids.insert(active_tid);
             }
         }
+        enforce_broadcast_live_mode_safety(s);
     } else {
         app.set_broadcast_targets_open(false);
     }
@@ -13583,9 +13972,14 @@ fn render_split_panes_tick(
             continue;
         };
         let dirty = ssh.engine.take_dirty();
-        let snap = ssh.engine.snapshot();
-        let gen_changed = snap.generation != ssh.last_rendered_gen;
+        let cur_gen = ssh.engine.generation();
+        let gen_changed = cur_gen != ssh.last_rendered_gen;
         let size_changed = (pane_w, pane_h) != ssh.last_pane_phys || scale_changed;
+        let blink_changed = cursor_blink_on != s.last_cursor_blink_on;
+        if !(dirty || gen_changed || ssh.dragging || size_changed || force_redraw || blink_changed) {
+            continue;
+        }
+        let snap = ssh.engine.snapshot_arc();
         let mut drag_extended = false;
         if ssh.dragging {
             if let Some((nx, ny)) = ssh.drag_pointer_norm {
@@ -13681,7 +14075,7 @@ fn handle_tab_pointer_down(
     let scale = s.scale_factor;
     let Some(tab) = s.tabs.get(tab_idx) else { return; };
     let TabBackend::Ssh(ssh) = &tab.backend else { return; };
-    let snap = ssh.engine.snapshot();
+    let snap = ssh.engine.snapshot_arc();
     let pt = pointer_to_grid_point(&mut s.term_renderer, nx, ny, pw, ph, scale, &snap);
     let vp_cell = s.term_renderer.pixel_to_cell(
         nx * (pw as f32) / scale,
@@ -13764,7 +14158,7 @@ fn handle_tab_pointer_move(
     if !ssh.dragging {
         return;
     }
-    let snap = ssh.engine.snapshot();
+    let snap = ssh.engine.snapshot_arc();
     let pt = pointer_to_grid_point(&mut s.term_renderer, nx, ny, pw, ph, scale, &snap);
     if let Some(TabRuntime {
         backend: TabBackend::Ssh(ssh_mut),
@@ -13791,7 +14185,7 @@ fn handle_tab_pointer_up(
     let scale = s.scale_factor;
     let Some(tab) = s.tabs.get(tab_idx) else { return; };
     let TabBackend::Ssh(ssh) = &tab.backend else { return; };
-    let snap = ssh.engine.snapshot();
+    let snap = ssh.engine.snapshot_arc();
     let pt = pointer_to_grid_point(&mut s.term_renderer, nx, ny, pw, ph, scale, &snap);
     let sel_final = if let Some(TabRuntime {
         backend: TabBackend::Ssh(ssh_mut),
@@ -13863,7 +14257,7 @@ fn handle_tab_scroll(
             }
             let up = delta_y > 0.0;
             if modes.mouse_reporting && modes.sgr_mouse {
-                let snap = ssh.engine.snapshot();
+                let snap = ssh.engine.snapshot_arc();
                 let col = (snap.cols / 2).max(1);
                 let row = (snap.rows / 2).max(1);
                 let button = if up { 64 } else { 65 };
@@ -13983,6 +14377,8 @@ fn open_sftp_quick_editor(
 
     let initial_lang = code_editor::SyntaxLang::detect(&file_name, "").label();
     let keep_font_pt = s.sftp_editor.renderer.font_size_pt.clamp(10.0, 24.0);
+    let mut renderer = std::mem::take(&mut s.sftp_editor.renderer);
+    renderer.set_font_size_pt(keep_font_pt);
     s.sftp_editor = SftpEditorState {
         tab_id,
         remote_path: remote_path.clone(),
@@ -13995,11 +14391,7 @@ fn open_sftp_quick_editor(
         saving: false,
         pending_reload: false,
         doc: CodeEditorDoc::from_text(&file_name, "", app.get_sftp_editor_word_wrap()),
-        renderer: {
-            let mut r = CodeEditorRenderer::new();
-            r.set_font_size_pt(keep_font_pt);
-            r
-        },
+        renderer,
         needs_redraw: true,
         blink_start: Some(Instant::now()),
         ..Default::default()
@@ -14035,9 +14427,16 @@ fn sftp_editor_canvas_phys(app: &AppWindow, s: &AppState) -> (u32, u32, f32) {
 }
 
 fn sync_sftp_editor_meta(app: &AppWindow, s: &mut AppState) {
-    let text = s.sftp_editor.doc.text();
-    let dirty = text != s.sftp_editor.original_text;
+    let dirty = !s.sftp_editor.doc.equals_text(&s.sftp_editor.original_text);
     let uses_crlf = s.sftp_editor.uses_crlf;
+    let lines = s.sftp_editor.doc.line_count().max(1);
+    let lf_bytes = s.sftp_editor.doc.byte_len_lf();
+    let byte_len = if uses_crlf {
+        lf_bytes.saturating_add(lines.saturating_sub(1))
+    } else {
+        lf_bytes
+    } as u64;
+    let eol = if uses_crlf { "CRLF" } else { "LF" };
     s.sftp_editor.dirty = dirty;
     s.sftp_editor.needs_redraw = true;
     s.sftp_editor.blink_start = Some(Instant::now());
@@ -14046,7 +14445,9 @@ fn sync_sftp_editor_meta(app: &AppWindow, s: &mut AppState) {
     app.set_sftp_editor_error_msg("".into());
     app.set_sftp_editor_lang_label(s.sftp_editor.doc.lang.label().into());
     app.set_sftp_editor_cursor_text(s.sftp_editor.doc.cursor_display().into());
-    app.set_sftp_editor_meta_text(format_editor_meta(&text, uses_crlf).into());
+    app.set_sftp_editor_meta_text(
+        format!("UTF-8 · {eol} · {lines} line(s) · {}", format_bytes(byte_len)).into(),
+    );
     app.set_sftp_editor_find_count(s.sftp_editor.doc.find_status_text().into());
 }
 
@@ -14617,8 +15018,13 @@ fn sftp_editor_reload_requested(app: &AppWindow, s: &mut AppState) {
 
 fn sftp_editor_close_now(app: &AppWindow, s: &mut AppState) {
     let keep_font_pt = s.sftp_editor.renderer.font_size_pt.clamp(10.0, 24.0);
-    s.sftp_editor = SftpEditorState::default();
-    s.sftp_editor.renderer.set_font_size_pt(keep_font_pt);
+    let mut renderer = std::mem::take(&mut s.sftp_editor.renderer);
+    renderer.set_font_size_pt(keep_font_pt);
+    s.sftp_editor = SftpEditorState {
+        renderer,
+        ..Default::default()
+    };
+    app.set_sftp_editor_canvas_image(Image::default());
     app.set_sftp_editor_confirm_discard(false);
     app.set_sftp_editor_dirty(false);
     app.set_sftp_editor_loading(false);
@@ -14960,6 +15366,7 @@ fn run_smoke_test() -> Result<(), Box<dyn std::error::Error>> {
                 scale_percent: 100,
                 enable_clipboard: false,
                 enable_drives: false,
+                shared_drive_paths: Vec::new(),
                 accept_untrusted_cert: true,
                 rdp_known_certs: Default::default(),
                 rdp_server_names: Default::default(),

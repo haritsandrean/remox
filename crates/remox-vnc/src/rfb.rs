@@ -344,24 +344,43 @@ impl RfbClientState {
         data: &[u8],
         channels: usize,
     ) {
-        if channels == 0 || rw == 0 || rh == 0 {
+        self.apply_packed_pixels_with_stride(rx, ry, rw, rh, rw, data, channels);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_packed_pixels_with_stride(
+        &mut self,
+        rx: u16,
+        ry: u16,
+        rw: u16,
+        rh: u16,
+        src_stride_px: u16,
+        data: &[u8],
+        channels: usize,
+    ) {
+        if channels == 0 || rw == 0 || rh == 0 || src_stride_px < rw {
             return;
         }
-        let max_px = usize::from(rw) * usize::from(rh);
-        if data.len() < max_px * channels {
+        let Some(needed) = usize::from(src_stride_px)
+            .checked_mul(usize::from(rh))
+            .and_then(|px| px.checked_mul(channels))
+        else {
+            return;
+        };
+        if data.len() < needed {
             return;
         }
         for row in 0..rh {
-            let dy = ry.saturating_add(row);
-            if dy >= self.height {
-                break;
-            }
+            let dy = match ry.checked_add(row) {
+                Some(v) if v < self.height => v,
+                _ => break,
+            };
             for col in 0..rw {
-                let dx = rx.saturating_add(col);
-                if dx >= self.width {
-                    break;
-                }
-                let src = (usize::from(row) * usize::from(rw) + usize::from(col)) * channels;
+                let dx = match rx.checked_add(col) {
+                    Some(v) if v < self.width => v,
+                    _ => break,
+                };
+                let src = (usize::from(row) * usize::from(src_stride_px) + usize::from(col)) * channels;
                 let dst = (usize::from(dy) * usize::from(self.width) + usize::from(dx)) * 4;
                 match channels {
                     1 => {
@@ -762,9 +781,12 @@ async fn decode_tight_rect(
         return Ok(());
     }
     if mode == 0x09 {
-        // JPEG
+        // JPEG (batasi dimensi decoder agar tidak memicu OOM).
         let data = read_tight_compact_data(transport, cancel).await?;
-        let mut dec = zune_jpeg::JpegDecoder::new(Cursor::new(&data));
+        let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
+            .set_max_width(usize::from(MAX_DIMENSION))
+            .set_max_height(usize::from(MAX_DIMENSION));
+        let mut dec = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(&data), opts);
         let pixels = dec
             .decode()
             .map_err(|e| format!("RFB Tight JPEG decode failed: {e}"))?;
@@ -773,12 +795,12 @@ async fn decode_tight_rect(
             .ok_or_else(|| "RFB Tight JPEG missing image info".to_string())?;
         let w = info.width;
         let h = info.height;
-        let channels = if w == 0 || h == 0 {
-            0
-        } else {
-            pixels.len() / (usize::from(w) * usize::from(h))
-        };
-        state.apply_packed_pixels(rx, ry, w.min(rw), h.min(rh), &pixels, channels.max(1));
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+            return Err(format!("RFB Tight JPEG dimensions {w}x{h} out of bounds."));
+        }
+        let px_count = usize::from(w) * usize::from(h);
+        let channels = pixels.len() / px_count;
+        state.apply_packed_pixels_with_stride(rx, ry, w.min(rw), h.min(rh), w, &pixels, channels.max(1));
         return Ok(());
     }
     if mode == 0x0A {
@@ -786,7 +808,10 @@ async fn decode_tight_rect(
             return Err("PNG received in non-TightPNG rect".to_string());
         }
         let data = read_tight_compact_data(transport, cancel).await?;
-        let mut dec = png::Decoder::new(Cursor::new(&data));
+        let limits = png::Limits {
+            bytes: MAX_ZLIB_CHUNK_OUT,
+        };
+        let mut dec = png::Decoder::new_with_limits(Cursor::new(&data), limits);
         dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = dec
             .read_info()
@@ -794,10 +819,23 @@ async fn decode_tight_rect(
         let buf_len = reader
             .output_buffer_size()
             .ok_or_else(|| "RFB TightPNG buffer size overflow".to_string())?;
+        if buf_len > MAX_ZLIB_CHUNK_OUT {
+            return Err(format!("RFB TightPNG decoded buffer too large ({buf_len} bytes)."));
+        }
         let mut buf = vec![0u8; buf_len];
         let info = reader
             .next_frame(&mut buf)
             .map_err(|e| format!("RFB TightPNG frame decode failed: {e}"))?;
+        if info.width == 0
+            || info.height == 0
+            || info.width > u32::from(MAX_DIMENSION)
+            || info.height > u32::from(MAX_DIMENSION)
+        {
+            return Err(format!(
+                "RFB TightPNG dimensions {}x{} out of bounds.",
+                info.width, info.height
+            ));
+        }
         let channels = match info.color_type {
             png::ColorType::Grayscale => 1,
             png::ColorType::GrayscaleAlpha => 2,
@@ -805,11 +843,14 @@ async fn decode_tight_rect(
             png::ColorType::Rgba => 4,
             _ => 3,
         };
-        state.apply_packed_pixels(
+        let src_w = info.width as u16;
+        let src_h = info.height as u16;
+        state.apply_packed_pixels_with_stride(
             rx,
             ry,
-            (info.width as u16).min(rw),
-            (info.height as u16).min(rh),
+            src_w.min(rw),
+            src_h.min(rh),
+            src_w,
             &buf[..info.buffer_size()],
             channels,
         );
@@ -901,8 +942,11 @@ async fn decode_rre_rect(
     let mut hdr = [0u8; 8];
     transport.read_exact_cancel(&mut hdr, cancel).await?;
     let n_sub = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if n_sub > 1_000_000 {
+        return Err(format!("RFB RRE subrectangle count too large ({n_sub})."));
+    }
     state.fill_rect(rx, ry, rw, rh, [hdr[4], hdr[5], hdr[6]]);
-    for _ in 0..n_sub.min(1_000_000) {
+    for _ in 0..n_sub {
         let mut sub = [0u8; 12];
         transport.read_exact_cancel(&mut sub, cancel).await?;
         let sx = u16::from_be_bytes([sub[4], sub[5]]);
@@ -972,9 +1016,33 @@ pub async fn read_and_process_server_message(
                     rect_hdr[11],
                 ]);
 
+                // Validasi batas rectangle pada encoding piksel untuk mencegah OOM dan overflow u16.
+                let is_pseudo = matches!(
+                    encoding,
+                    ENCODING_DESKTOP_SIZE
+                        | ENCODING_EXTENDED_DESKTOP_SIZE
+                        | ENCODING_DESKTOP_NAME
+                        | ENCODING_QEMU_EXTENDED_KEY
+                        | ENCODING_LAST_RECT
+                );
+                if !is_pseudo {
+                    let end_x = u32::from(rx) + u32::from(rw);
+                    let end_y = u32::from(ry) + u32::from(rh);
+                    if end_x > u32::from(state.width) || end_y > u32::from(state.height) {
+                        return Err(format!(
+                            "RFB rectangle ({rx},{ry} {rw}x{rh}) exceeds framebuffer {}x{}.",
+                            state.width, state.height
+                        ));
+                    }
+                }
+
                 match encoding {
                     ENCODING_RAW => {
-                        let byte_len = usize::from(rw) * usize::from(rh) * 4;
+                        let byte_len = usize::from(rw)
+                            .checked_mul(usize::from(rh))
+                            .and_then(|px| px.checked_mul(4))
+                            .filter(|&n| n <= MAX_ZLIB_CHUNK_OUT)
+                            .ok_or_else(|| "RFB RAW rectangle exceeds size limit.".to_string())?;
                         let mut raw = vec![0u8; byte_len];
                         transport.read_exact_cancel(&mut raw, cancel).await?;
                         state.apply_raw(rx, ry, rw, rh, &raw)?;
@@ -1047,7 +1115,10 @@ pub async fn read_and_process_server_message(
                     ENCODING_DESKTOP_NAME => {
                         let mut len_b = [0u8; 4];
                         transport.read_exact_cancel(&mut len_b, cancel).await?;
-                        let nlen = (read_u32_be(&len_b) as usize).min(4096);
+                        let nlen = read_u32_be(&len_b) as usize;
+                        if nlen > 4096 {
+                            return Err(format!("RFB desktop name too long ({nlen} bytes)."));
+                        }
                         let mut nbuf = vec![0u8; nlen];
                         if !nbuf.is_empty() {
                             transport.read_exact_cancel(&mut nbuf, cancel).await?;
@@ -1098,7 +1169,10 @@ pub async fn read_and_process_server_message(
                 let flags = u32::from_be_bytes(f_b);
                 let formats = flags & 0x0000_FFFF;
                 let actions = flags & 0xFF00_0000;
-                let rem_len = (ext_len - 4).min(MAX_ZLIB_CHUNK_OUT);
+                let rem_len = ext_len - 4;
+                if rem_len > MAX_ZLIB_CHUNK_OUT {
+                    return Err(format!("RFB extended clipboard payload too large ({rem_len} bytes)."));
+                }
                 let mut rest = vec![0u8; rem_len];
                 if !rest.is_empty() {
                     transport.read_exact_cancel(&mut rest, cancel).await?;
@@ -1186,7 +1260,10 @@ pub async fn read_and_process_server_message(
             let mut hdr = [0u8; 8];
             transport.read_exact_cancel(&mut hdr, cancel).await?;
             let flags = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]);
-            let len = usize::from(hdr[7]).min(64);
+            let len = usize::from(hdr[7]);
+            if len > 64 {
+                return Err(format!("RFB Fence payload exceeds 64 bytes ({len})."));
+            }
             let mut payload = vec![0u8; len];
             if !payload.is_empty() {
                 transport.read_exact_cancel(&mut payload, cancel).await?;

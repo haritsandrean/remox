@@ -1,6 +1,6 @@
 //! Pure-Rust asynchronous SFTP v3 client and actor over SSH channel streams.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,8 @@ const SSH_FXP_HANDLE: u8 = 102;
 const SSH_FXP_DATA: u8 = 103;
 const SSH_FXP_NAME: u8 = 104;
 const SSH_FXP_ATTRS: u8 = 105;
+const SSH_FXP_EXTENDED: u8 = 200;
+const SFTP_PIPELINE_WINDOW: usize = 16;
 
 const SSH_FXF_READ: u32 = 0x0000_0001;
 const SSH_FXF_WRITE: u32 = 0x0000_0002;
@@ -62,12 +64,23 @@ pub fn validate_text_file_bytes(bytes: &[u8]) -> Result<String, String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SftpAccessMode {
     LoginAccount,
     RootSudo,
     RootSu { password: Zeroizing<String> },
     OtherUserSudo { account: String },
+}
+
+impl std::fmt::Debug for SftpAccessMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoginAccount => write!(f, "LoginAccount"),
+            Self::RootSudo => write!(f, "RootSudo"),
+            Self::RootSu { .. } => f.debug_struct("RootSu").field("password", &"<redacted>").finish(),
+            Self::OtherUserSudo { account } => f.debug_struct("OtherUserSudo").field("account", account).finish(),
+        }
+    }
 }
 
 impl SftpAccessMode {
@@ -95,6 +108,12 @@ pub struct SftpEntry {
     pub modified: i64,
     pub owner: String,
     pub permissions: u32,
+}
+
+impl SftpEntry {
+    pub fn is_symlink(&self) -> bool {
+        (self.permissions & 0o170000) == 0o120000
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +246,38 @@ pub fn sanitize_entry_name(name: &str) -> Result<&str, String> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("Name contains invalid control characters.".to_string());
     }
+    if cfg!(windows) {
+        if trimmed.contains(':')
+            || trimmed.ends_with('.')
+            || matches!(
+                trimmed.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            )
+        {
+            return Err("Name is reserved or invalid on Windows.".to_string());
+        }
+    }
     Ok(trimmed)
 }
 
@@ -235,6 +286,9 @@ pub fn validate_sudo_account(account: &str) -> Result<&str, String> {
     let trimmed = account.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err("Account name must be 1 to 64 characters.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Account name cannot start with '-'.".to_string());
     }
     if !trimmed
         .chars()
@@ -284,17 +338,17 @@ pub fn build_elevated_sftp_command(
         SftpAccessMode::LoginAccount => Ok(probe.to_string()),
         SftpAccessMode::RootSudo => {
             if has_sudo_password {
-                Ok(format!("sudo -S -p '' {inner_sh}"))
+                Ok(format!("sudo -S -p '' -- {inner_sh}"))
             } else {
-                Ok(format!("sudo -n {inner_sh}"))
+                Ok(format!("sudo -n -- {inner_sh}"))
             }
         }
         SftpAccessMode::OtherUserSudo { account } => {
             let safe = validate_sudo_account(account)?;
             if has_sudo_password {
-                Ok(format!("sudo -S -p '' -u {safe} {inner_sh}"))
+                Ok(format!("sudo -S -p '' -u {safe} -- {inner_sh}"))
             } else {
-                Ok(format!("sudo -n -u {safe} {inner_sh}"))
+                Ok(format!("sudo -n -u {safe} -- {inner_sh}"))
             }
         }
         SftpAccessMode::RootSu { .. } => Ok(format!("su - root -c '{probe}'")),
@@ -319,9 +373,31 @@ impl SftpSessionHandle {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        Self::from_stream_with_parent_cancel(
+            rt,
+            stream,
+            mode_label,
+            event_tx,
+            sudo_stdin_password,
+            CancellationToken::new(),
+        )
+    }
+
+    pub fn from_stream_with_parent_cancel<S>(
+        rt: &tokio::runtime::Handle,
+        stream: S,
+        mode_label: String,
+        event_tx: mpsc::UnboundedSender<SftpEvent>,
+        sudo_stdin_password: Option<Zeroizing<String>>,
+        parent_cancel: CancellationToken,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let transfers = Arc::new(Mutex::new(HashMap::new()));
-        let cancel = CancellationToken::new();
+        let transfers_worker = Arc::clone(&transfers);
+        let cancel = parent_cancel.child_token();
         let cancel_worker = cancel.clone();
 
         rt.spawn(async move {
@@ -332,6 +408,7 @@ impl SftpSessionHandle {
                 event_tx,
                 cancel_worker,
                 sudo_stdin_password,
+                transfers_worker,
             )
             .await;
         });
@@ -354,11 +431,12 @@ impl SftpSessionHandle {
     {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let transfers = Arc::new(Mutex::new(HashMap::new()));
+        let transfers_worker = Arc::clone(&transfers);
         let cancel = CancellationToken::new();
         let cancel_worker = cancel.clone();
 
         rt.spawn(async move {
-            run_sftp_client_loop(client, mode_label, req_rx, event_tx, cancel_worker).await;
+            run_sftp_client_loop(client, mode_label, req_rx, event_tx, cancel_worker, transfers_worker).await;
         });
 
         Self {
@@ -476,6 +554,11 @@ impl SftpSessionHandle {
     }
 
     pub fn close(&self) {
+        if let Ok(mut map) = self.transfers.lock() {
+            for (_, ctrl) in map.drain() {
+                ctrl.cancel.cancel();
+            }
+        }
         let _ = self.req_tx.send(SftpRequest::Close);
         self.cancel.cancel();
     }
@@ -515,6 +598,7 @@ async fn run_sftp_actor<S>(
     event_tx: mpsc::UnboundedSender<SftpEvent>,
     cancel: CancellationToken,
     sudo_stdin_password: Option<Zeroizing<String>>,
+    transfers: Arc<Mutex<HashMap<String, TransferControl>>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -533,7 +617,7 @@ async fn run_sftp_actor<S>(
         }
     };
 
-    run_sftp_client_loop(client, mode_label, req_rx, event_tx, cancel).await;
+    run_sftp_client_loop(client, mode_label, req_rx, event_tx, cancel, transfers).await;
 }
 
 async fn run_sftp_client_loop<S>(
@@ -542,6 +626,7 @@ async fn run_sftp_client_loop<S>(
     mut req_rx: mpsc::UnboundedReceiver<SftpRequest>,
     event_tx: mpsc::UnboundedSender<SftpEvent>,
     cancel: CancellationToken,
+    transfers: Arc<Mutex<HashMap<String, TransferControl>>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -646,7 +731,7 @@ async fn run_sftp_client_loop<S>(
                 let mut count = 0usize;
                 let mut last_err = None;
                 for (path, is_dir) in items {
-                    match client.remove_recursive(&path, is_dir).await {
+                    match client.remove_recursive_with_cancel(&path, is_dir, &cancel).await {
                         Ok(()) => count += 1,
                         Err(e) => {
                             last_err = Some(e);
@@ -714,63 +799,57 @@ async fn run_sftp_client_loop<S>(
                 remote_name,
                 is_dir,
                 ctrl,
-            } => match join_remote_path(&remote_dir, &remote_name) {
-                Ok(remote_path) => {
-                    let res = if is_dir {
-                        client
-                            .upload_dir_recursive(&local_path, &remote_path, &ctrl, &event_tx, &id)
-                            .await
-                    } else {
-                        client
-                            .upload_file(&local_path, &remote_path, &ctrl, &event_tx, &id)
-                            .await
-                    };
-                    match res {
-                        Ok(bytes) => {
-                            let _ = event_tx.send(SftpEvent::TransferUpdate(TransferProgress {
-                                id: id.clone(),
-                                bytes_done: bytes,
-                                total_bytes: bytes,
-                                speed_bps: 0.0,
-                                eta_secs: 0,
-                                done: true,
-                                failed: false,
-                                error: None,
-                            }));
-                            let noun = if is_dir { "folder" } else { "file" };
-                            let _ = event_tx.send(SftpEvent::OpSuccess {
-                                op: "upload".to_string(),
-                                refresh_path: normalize_remote_dir(&remote_dir),
-                                message: format!("Uploaded {noun} '{}'.", remote_name.trim()),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(SftpEvent::TransferUpdate(TransferProgress {
-                                id,
-                                bytes_done: 0,
-                                total_bytes: 0,
-                                speed_bps: 0.0,
-                                eta_secs: 0,
-                                done: false,
-                                failed: true,
-                                error: Some(e),
-                            }));
+            } => {
+                let res = match join_remote_path(&remote_dir, &remote_name) {
+                    Ok(remote_path) => {
+                        if is_dir {
+                            client
+                                .upload_dir_recursive(&local_path, &remote_path, &ctrl, &cancel, &event_tx, &id)
+                                .await
+                        } else {
+                            client
+                                .upload_file(&local_path, &remote_path, &ctrl, &cancel, &event_tx, &id)
+                                .await
                         }
                     }
+                    Err(e) => Err(e),
+                };
+                if let Ok(mut map) = transfers.lock() {
+                    map.remove(&id);
                 }
-                Err(e) => {
-                    let _ = event_tx.send(SftpEvent::TransferUpdate(TransferProgress {
-                        id,
-                        bytes_done: 0,
-                        total_bytes: 0,
-                        speed_bps: 0.0,
-                        eta_secs: 0,
-                        done: false,
-                        failed: true,
-                        error: Some(e),
-                    }));
+                match res {
+                    Ok(bytes) => {
+                        let _ = event_tx.send(SftpEvent::TransferUpdate(TransferProgress {
+                            id,
+                            bytes_done: bytes,
+                            total_bytes: bytes,
+                            speed_bps: 0.0,
+                            eta_secs: 0,
+                            done: true,
+                            failed: false,
+                            error: None,
+                        }));
+                        let noun = if is_dir { "folder" } else { "file" };
+                        let _ = event_tx.send(SftpEvent::OpSuccess {
+                            op: "upload".to_string(),
+                            refresh_path: normalize_remote_dir(&remote_dir),
+                            message: format!("Uploaded {noun} '{}'.", remote_name.trim()),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = event_tx.send(SftpEvent::TransferUpdate(TransferProgress {
+                            id,
+                            bytes_done: 0,
+                            total_bytes: 0,
+                            speed_bps: 0.0,
+                            eta_secs: 0,
+                            done: false,
+                            failed: true,
+                            error: Some(e),
+                        }));
+                    }
                 }
-            },
+            }
             SftpRequest::Download {
                 id,
                 remote_path,
@@ -780,13 +859,16 @@ async fn run_sftp_client_loop<S>(
             } => {
                 let res = if is_dir {
                     client
-                        .download_dir_recursive(&remote_path, &local_path, &ctrl, &event_tx, &id)
+                        .download_dir_recursive(&remote_path, &local_path, &ctrl, &cancel, &event_tx, &id)
                         .await
                 } else {
                     client
-                        .download_file(&remote_path, &local_path, &ctrl, &event_tx, &id)
+                        .download_file(&remote_path, &local_path, &ctrl, &cancel, &event_tx, &id)
                         .await
                 };
+                if let Ok(mut map) = transfers.lock() {
+                    map.remove(&id);
+                }
                 match res {
                     Ok(bytes) => {
                         let item_name = local_path
@@ -835,6 +917,7 @@ async fn run_sftp_client_loop<S>(
 pub struct SftpClient<S> {
     stream: S,
     next_id: u32,
+    has_posix_rename: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
@@ -859,7 +942,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         if payload.len() < 4 {
             return Err("Invalid SFTP VERSION packet.".to_string());
         }
-        Ok(Self { stream, next_id: 1 })
+        let mut cur = PacketReader::new(&payload);
+        let version = cur.read_u32()?;
+        if !(1..=6).contains(&version) {
+            return Err(format!("Unsupported SFTP protocol version {version}."));
+        }
+        let mut has_posix_rename = false;
+        while cur.remaining() >= 8 {
+            let Ok(ext_name) = cur.read_string() else { break };
+            let Ok(ext_val) = cur.read_string() else { break };
+            if ext_name == "posix-rename@openssh.com" && ext_val == "1" {
+                has_posix_rename = true;
+            }
+        }
+        Ok(Self {
+            stream,
+            next_id: 1,
+            has_posix_rename,
+        })
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -966,12 +1066,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         let handle = match self.read_packet().await? {
             (SSH_FXP_HANDLE, payload) => {
                 let mut cur = PacketReader::new(&payload);
-                let _ = cur.read_u32()?;
+                if cur.read_u32()? != open_id {
+                    return Err("Mismatched SFTP OPENDIR response id.".to_string());
+                }
                 cur.read_bytes()?
             }
             (SSH_FXP_STATUS, payload) => {
                 let mut cur = PacketReader::new(&payload);
-                let _ = cur.read_u32()?;
+                if cur.read_u32()? != open_id {
+                    return Err("Mismatched SFTP OPENDIR status id.".to_string());
+                }
                 return Err(parse_status_error(&mut cur)?.1);
             }
             (other, _) => return Err(format!("Unexpected SFTP OPENDIR response {other}.")),
@@ -990,7 +1094,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
             match self.read_packet().await? {
                 (SSH_FXP_NAME, payload) => {
                     let mut cur = PacketReader::new(&payload);
-                    let _ = cur.read_u32()?;
+                    if cur.read_u32()? != rd_id {
+                        list_err = Some("Mismatched SFTP READDIR response id.".to_string());
+                        break;
+                    }
                     let count = cur.read_u32()?;
                     for _ in 0..count {
                         let name = cur.read_string()?;
@@ -1004,8 +1111,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                         } else {
                             format!("{dir_norm}/{name}")
                         };
-                        let is_dir = (attrs.permissions & 0o170000) == 0o040000
-                            || longname.starts_with('d');
+                        let mut permissions = attrs.permissions;
+                        if (permissions & 0o170000) == 0 && longname.starts_with('l') {
+                            permissions |= 0o120000;
+                        }
+                        let is_symlink = (permissions & 0o170000) == 0o120000;
+                        let is_dir = !is_symlink
+                            && ((permissions & 0o170000) == 0o040000
+                                || longname.starts_with('d'));
                         let owner = parse_longname_owner(&longname).unwrap_or_else(|| attrs.uid_str());
                         entries.push(SftpEntry {
                             name,
@@ -1014,13 +1127,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                             size: attrs.size,
                             modified: attrs.mtime,
                             owner,
-                            permissions: attrs.permissions,
+                            permissions,
                         });
                     }
                 }
                 (SSH_FXP_STATUS, payload) => {
                     let mut cur = PacketReader::new(&payload);
-                    let _ = cur.read_u32()?;
+                    if cur.read_u32()? != rd_id {
+                        list_err = Some("Mismatched SFTP READDIR status id.".to_string());
+                        break;
+                    }
                     let (code, msg) = parse_status_error(&mut cur)?;
                     if code != SSH_FX_EOF {
                         list_err = Some(msg);
@@ -1079,21 +1195,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         self.expect_ok(id).await
     }
 
+    pub async fn posix_rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
+        let id = self.alloc_id();
+        let mut body = Vec::new();
+        body.extend_from_slice(&id.to_be_bytes());
+        put_string(&mut body, b"posix-rename@openssh.com");
+        put_string(&mut body, old_path.as_bytes());
+        put_string(&mut body, new_path.as_bytes());
+        self.write_packet(SSH_FXP_EXTENDED, &body).await?;
+        self.expect_ok(id).await
+    }
+
     pub async fn remove_recursive(&mut self, root_path: &str, is_dir: bool) -> Result<(), String> {
+        let cancel = CancellationToken::new();
+        self.remove_recursive_with_cancel(root_path, is_dir, &cancel).await
+    }
+
+    pub async fn remove_recursive_with_cancel(
+        &mut self,
+        root_path: &str,
+        is_dir: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
         if !is_dir {
             return self.remove_file(root_path).await;
         }
-        let mut stack: Vec<(String, bool)> = vec![(root_path.to_string(), false)];
-        while let Some((dir_path, expanded)) = stack.pop() {
+        const MAX_DEPTH: usize = 64;
+        let mut stack: Vec<(String, bool, usize)> = vec![(root_path.to_string(), false, 0)];
+        while let Some((dir_path, expanded, depth)) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err("Delete cancelled.".to_string());
+            }
             if expanded {
                 self.remove_dir(&dir_path).await?;
                 continue;
             }
+            if depth >= MAX_DEPTH {
+                return Err("Maximum folder depth exceeded during delete.".to_string());
+            }
             let children = self.list_dir(&dir_path).await?;
-            stack.push((dir_path.clone(), true));
+            stack.push((dir_path.clone(), true, depth));
             for ch in children {
-                if ch.is_dir {
-                    stack.push((ch.path, false));
+                if cancel.is_cancelled() {
+                    return Err("Delete cancelled.".to_string());
+                }
+                if ch.is_dir && !ch.is_symlink() {
+                    stack.push((ch.path, false, depth + 1));
                 } else {
                     self.remove_file(&ch.path).await?;
                 }
@@ -1107,16 +1254,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         local_path: &Path,
         remote_path: &str,
         ctrl: &TransferControl,
+        actor_cancel: &CancellationToken,
         event_tx: &mpsc::UnboundedSender<SftpEvent>,
         transfer_id: &str,
     ) -> Result<u64, String> {
-        let total = std::fs::metadata(local_path)
-            .map_err(|e| format!("Cannot stat {}: {e}", local_path.display()))?
-            .len();
+        let lp = local_path.to_path_buf();
+        let total = tokio::task::spawn_blocking(move || std::fs::metadata(&lp).map(|m| m.len()))
+            .await
+            .map_err(|e| format!("Stat task failed: {e}"))?
+            .map_err(|e| format!("Cannot stat {}: {e}", local_path.display()))?;
         self.upload_file_with_progress(
             local_path,
             remote_path,
             ctrl,
+            actor_cancel,
             event_tx,
             transfer_id,
             0,
@@ -1132,13 +1283,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         local_root: &Path,
         remote_root: &str,
         ctrl: &TransferControl,
+        actor_cancel: &CancellationToken,
         event_tx: &mpsc::UnboundedSender<SftpEvent>,
         transfer_id: &str,
     ) -> Result<u64, String> {
-        let (dirs, files, total_bytes) = collect_local_tree(local_root, remote_root)?;
+        let lr = local_root.to_path_buf();
+        let rr = remote_root.to_string();
+        let (dirs, files, total_bytes) = tokio::task::spawn_blocking(move || collect_local_tree(&lr, &rr))
+            .await
+            .map_err(|e| format!("Directory scan task failed: {e}"))??;
         let started = Instant::now();
         for dir in dirs {
-            if ctrl.cancel.is_cancelled() {
+            if ctrl.cancel.is_cancelled() || actor_cancel.is_cancelled() {
                 return Err("Upload cancelled.".to_string());
             }
             let _ = self.mkdir(&dir).await;
@@ -1150,6 +1306,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                     &lpath,
                     &rpath,
                     ctrl,
+                    actor_cancel,
                     event_tx,
                     transfer_id,
                     base_done,
@@ -1168,15 +1325,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         local_path: &Path,
         remote_path: &str,
         ctrl: &TransferControl,
+        actor_cancel: &CancellationToken,
         event_tx: &mpsc::UnboundedSender<SftpEvent>,
         transfer_id: &str,
         base_done: u64,
         total_bytes: u64,
         started: Instant,
     ) -> Result<u64, String> {
-        let file_len = std::fs::metadata(local_path)
-            .map_err(|e| format!("Cannot stat {}: {e}", local_path.display()))?
-            .len();
+        let lp = local_path.to_path_buf();
+        let file_len = tokio::task::spawn_blocking(move || std::fs::metadata(&lp).map(|m| m.len()))
+            .await
+            .map_err(|e| format!("Stat task failed: {e}"))?
+            .map_err(|e| format!("Cannot stat {}: {e}", local_path.display()))?;
         let mut file = tokio::fs::File::open(local_path)
             .await
             .map_err(|e| format!("Cannot open {}: {e}", local_path.display()))?;
@@ -1191,43 +1351,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
 
         let handle = self.read_handle(open_id).await?;
         let mut offset = 0u64;
+        let mut acked = 0u64;
+        let mut eof = false;
+        let mut in_flight: VecDeque<(u32, usize)> = VecDeque::with_capacity(SFTP_PIPELINE_WINDOW);
         let mut buf = vec![0u8; CHUNK_BYTES];
         let mut last_emit = Instant::now();
         let agg_total = total_bytes.max(base_done + file_len);
 
         let res: Result<u64, String> = async {
             loop {
-                while ctrl.paused.load(Ordering::Relaxed) {
-                    if ctrl.cancel.is_cancelled() {
+                while !eof && in_flight.len() < SFTP_PIPELINE_WINDOW {
+                    while ctrl.paused.load(Ordering::Relaxed) {
+                        if ctrl.cancel.is_cancelled() || actor_cancel.is_cancelled() {
+                            return Err("Upload cancelled.".to_string());
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if ctrl.cancel.is_cancelled() || actor_cancel.is_cancelled() {
                         return Err("Upload cancelled.".to_string());
                     }
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                }
-                if ctrl.cancel.is_cancelled() {
-                    return Err("Upload cancelled.".to_string());
+
+                    let n = file
+                        .read(&mut buf)
+                        .await
+                        .map_err(|e| format!("Local file read error: {e}"))?;
+                    if n == 0 {
+                        eof = true;
+                        break;
+                    }
+
+                    let wid = self.alloc_id();
+                    let mut wbody = Vec::with_capacity(16 + handle.len() + n);
+                    wbody.extend_from_slice(&wid.to_be_bytes());
+                    put_string(&mut wbody, &handle);
+                    wbody.extend_from_slice(&offset.to_be_bytes());
+                    put_string(&mut wbody, &buf[..n]);
+                    self.write_packet(SSH_FXP_WRITE, &wbody).await?;
+                    offset += n as u64;
+                    in_flight.push_back((wid, n));
                 }
 
-                let n = file
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| format!("Local file read error: {e}"))?;
-                if n == 0 {
+                let Some((expected_wid, chunk_len)) = in_flight.pop_front() else {
                     break;
-                }
+                };
+                self.expect_ok(expected_wid).await?;
+                acked += chunk_len as u64;
 
-                let wid = self.alloc_id();
-                let mut wbody = Vec::with_capacity(16 + handle.len() + n);
-                wbody.extend_from_slice(&wid.to_be_bytes());
-                put_string(&mut wbody, &handle);
-                wbody.extend_from_slice(&offset.to_be_bytes());
-                put_string(&mut wbody, &buf[..n]);
-                self.write_packet(SSH_FXP_WRITE, &wbody).await?;
-                self.expect_ok(wid).await?;
-
-                offset += n as u64;
-                if last_emit.elapsed() >= Duration::from_millis(90) || offset >= file_len {
+                if last_emit.elapsed() >= Duration::from_millis(90) || acked >= file_len {
                     last_emit = Instant::now();
-                    let agg_done = base_done + offset;
+                    let agg_done = base_done + acked;
                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
                     let speed = agg_done as f64 / elapsed;
                     let remaining = agg_total.saturating_sub(agg_done) as f64;
@@ -1248,7 +1420,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                     }));
                 }
             }
-            Ok(offset)
+            Ok(acked)
         }
         .await;
 
@@ -1261,6 +1433,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         remote_path: &str,
         local_path: &Path,
         ctrl: &TransferControl,
+        actor_cancel: &CancellationToken,
         event_tx: &mpsc::UnboundedSender<SftpEvent>,
         transfer_id: &str,
     ) -> Result<u64, String> {
@@ -1273,6 +1446,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
             remote_path,
             local_path,
             ctrl,
+            actor_cancel,
             event_tx,
             transfer_id,
             0,
@@ -1282,12 +1456,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         .await
     }
 
-    /// Rekursif mengunduh direktori remote beserta subfolder dan berkasnya.
+    /// Rekursif mengunduh direktori remote beserta subfolder dan berkasnya (melewati symlink).
     pub async fn download_dir_recursive(
         &mut self,
         remote_root: &str,
         local_root: &Path,
         ctrl: &TransferControl,
+        actor_cancel: &CancellationToken,
         event_tx: &mpsc::UnboundedSender<SftpEvent>,
         transfer_id: &str,
     ) -> Result<u64, String> {
@@ -1305,11 +1480,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
             if depth >= MAX_DEPTH {
                 return Err("Maximum folder depth exceeded during download.".to_string());
             }
-            if ctrl.cancel.is_cancelled() {
+            if ctrl.cancel.is_cancelled() || actor_cancel.is_cancelled() {
                 return Err("Download cancelled.".to_string());
             }
             let children = self.list_dir(&rdir).await?;
             for ch in children {
+                if ch.is_symlink() {
+                    continue;
+                }
                 let safe_name = sanitize_entry_name(&ch.name)?;
                 let child_local = ldir.join(safe_name);
                 if ch.is_dir {
@@ -1336,6 +1514,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                     &rpath,
                     &lpath,
                     ctrl,
+                    actor_cancel,
                     event_tx,
                     transfer_id,
                     base_done,
@@ -1354,6 +1533,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         remote_path: &str,
         local_path: &Path,
         ctrl: &TransferControl,
+        actor_cancel: &CancellationToken,
         event_tx: &mpsc::UnboundedSender<SftpEvent>,
         transfer_id: &str,
         base_done: u64,
@@ -1371,59 +1551,91 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         self.write_packet(SSH_FXP_OPEN, &body).await?;
 
         let handle = self.read_handle(open_id).await?;
-        let part_path = local_path.with_extension(format!(
-            "{}.remox-part",
-            local_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("tmp")
-        ));
+        let base_name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download");
+        let unique_suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            transfer_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>()
+        );
+        let part_path = local_path.with_file_name(format!(".{base_name}.{unique_suffix}.remox-part"));
         if let Some(parent) = part_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
 
-        let mut file = tokio::fs::File::create(&part_path)
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
             .await
             .map_err(|e| format!("Cannot create {}: {e}", part_path.display()))?;
 
-        let mut offset = 0u64;
+        let mut next_offset = 0u64;
+        let mut written_offset = 0u64;
+        let mut eof = false;
+        let mut in_flight: VecDeque<(u32, u64)> = VecDeque::with_capacity(SFTP_PIPELINE_WINDOW);
         let mut last_emit = Instant::now();
 
         let res: Result<u64, String> = async {
             loop {
-                while ctrl.paused.load(Ordering::Relaxed) {
-                    if ctrl.cancel.is_cancelled() {
+                while !eof && in_flight.len() < SFTP_PIPELINE_WINDOW {
+                    while ctrl.paused.load(Ordering::Relaxed) {
+                        if ctrl.cancel.is_cancelled() || actor_cancel.is_cancelled() {
+                            return Err("Download cancelled.".to_string());
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if ctrl.cancel.is_cancelled() || actor_cancel.is_cancelled() {
                         return Err("Download cancelled.".to_string());
                     }
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                }
-                if ctrl.cancel.is_cancelled() {
-                    return Err("Download cancelled.".to_string());
+
+                    let rid = self.alloc_id();
+                    let mut rbody = Vec::with_capacity(20 + handle.len());
+                    rbody.extend_from_slice(&rid.to_be_bytes());
+                    put_string(&mut rbody, &handle);
+                    rbody.extend_from_slice(&next_offset.to_be_bytes());
+                    rbody.extend_from_slice(&(CHUNK_BYTES as u32).to_be_bytes());
+                    self.write_packet(SSH_FXP_READ, &rbody).await?;
+                    in_flight.push_back((rid, next_offset));
+                    next_offset += CHUNK_BYTES as u64;
+                    // Hindari kelebihan request pada berkas yang ukurannya sudah diketahui.
+                    if total > 0 && next_offset >= total + CHUNK_BYTES as u64 {
+                        break;
+                    }
                 }
 
-                let rid = self.alloc_id();
-                let mut rbody = Vec::with_capacity(20 + handle.len());
-                rbody.extend_from_slice(&rid.to_be_bytes());
-                put_string(&mut rbody, &handle);
-                rbody.extend_from_slice(&offset.to_be_bytes());
-                rbody.extend_from_slice(&(CHUNK_BYTES as u32).to_be_bytes());
-                self.write_packet(SSH_FXP_READ, &rbody).await?;
-
+                let Some((expected_rid, req_offset)) = in_flight.pop_front() else {
+                    break;
+                };
                 match self.read_packet().await? {
                     (SSH_FXP_DATA, payload) => {
                         let mut cur = PacketReader::new(&payload);
-                        let _ = cur.read_u32()?;
+                        if cur.read_u32()? != expected_rid {
+                            return Err("Mismatched SFTP READ response id.".to_string());
+                        }
                         let chunk = cur.read_bytes()?;
                         if chunk.is_empty() {
-                            break;
+                            eof = true;
+                            continue;
+                        }
+                        if eof {
+                            continue;
+                        }
+                        if req_offset != written_offset {
+                            return Err("Out-of-order SFTP READ response offset.".to_string());
                         }
                         file.write_all(&chunk)
                             .await
                             .map_err(|e| format!("Local write error: {e}"))?;
-                        offset += chunk.len() as u64;
+                        written_offset += chunk.len() as u64;
+                        if chunk.len() < CHUNK_BYTES {
+                            eof = true;
+                        }
                         if last_emit.elapsed() >= Duration::from_millis(90) {
                             last_emit = Instant::now();
-                            let agg_done = base_done + offset;
+                            let agg_done = base_done + written_offset;
                             let elapsed = started.elapsed().as_secs_f64().max(0.05);
                             let speed = agg_done as f64 / elapsed;
                             let remaining = total.saturating_sub(agg_done) as f64;
@@ -1446,10 +1658,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                     }
                     (SSH_FXP_STATUS, payload) => {
                         let mut cur = PacketReader::new(&payload);
-                        let _ = cur.read_u32()?;
+                        if cur.read_u32()? != expected_rid {
+                            return Err("Mismatched SFTP READ status id.".to_string());
+                        }
                         let (code, msg) = parse_status_error(&mut cur)?;
                         if code == SSH_FX_EOF {
-                            break;
+                            eof = true;
+                            continue;
                         }
                         return Err(msg);
                     }
@@ -1459,7 +1674,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
             file.flush()
                 .await
                 .map_err(|e| format!("Local flush error: {e}"))?;
-            Ok(offset)
+            Ok(written_offset)
         }
         .await;
 
@@ -1468,15 +1683,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
 
         match res {
             Ok(bytes) => {
-                if local_path.exists() {
-                    let _ = tokio::fs::remove_file(local_path).await;
+                // Rename atomik di POSIX; di Windows gunakan fallback cadangan agar file lama aman.
+                #[cfg(windows)]
+                let rename_res = match tokio::fs::rename(&part_path, local_path).await {
+                    Ok(()) => Ok(()),
+                    Err(_) if local_path.exists() => {
+                        let bak = local_path.with_file_name(format!(".{base_name}.{unique_suffix}.remox-bak"));
+                        if tokio::fs::rename(local_path, &bak).await.is_ok() {
+                            match tokio::fs::rename(&part_path, local_path).await {
+                                Ok(()) => {
+                                    let _ = tokio::fs::remove_file(&bak).await;
+                                    Ok(())
+                                }
+                                Err(e) => {
+                                    let _ = tokio::fs::rename(&bak, local_path).await;
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            Err(std::io::Error::other("Could not replace existing local file."))
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                #[cfg(not(windows))]
+                let rename_res = tokio::fs::rename(&part_path, local_path).await;
+
+                match rename_res {
+                    Ok(()) => Ok(bytes),
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        Err(format!("Failed finalizing download: {e}"))
+                    }
                 }
-                tokio::fs::rename(&part_path, local_path)
-                    .await
-                    .map_err(|e| format!("Failed finalizing download: {e}"))?;
-                Ok(bytes)
             }
-                Err(err) => {
+            Err(err) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 Err(err)
             }
@@ -1524,7 +1765,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                 match self.read_packet().await? {
                     (SSH_FXP_DATA, payload) => {
                         let mut cur = PacketReader::new(&payload);
-                        let _ = cur.read_u32()?;
+                        if cur.read_u32()? != rid {
+                            return Err("Mismatched SFTP READ response id.".to_string());
+                        }
                         let chunk = cur.read_bytes()?;
                         if chunk.is_empty() {
                             break;
@@ -1539,7 +1782,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
                     }
                     (SSH_FXP_STATUS, payload) => {
                         let mut cur = PacketReader::new(&payload);
-                        let _ = cur.read_u32()?;
+                        if cur.read_u32()? != rid {
+                            return Err("Mismatched SFTP READ status id.".to_string());
+                        }
                         let (code, msg) = parse_status_error(&mut cur)?;
                         if code == SSH_FX_EOF {
                             break;
@@ -1561,6 +1806,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
     }
 
     pub async fn write_file_bytes(&mut self, remote_path: &str, data: &[u8]) -> Result<u64, String> {
+        if self.has_posix_rename {
+            let parent = remote_path
+                .rsplit_once('/')
+                .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                .unwrap_or("/");
+            let tmp_name = format!(
+                ".remox-edit-{}.tmp",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let tmp_path = if parent == "/" {
+                format!("/{tmp_name}")
+            } else {
+                format!("{parent}/{tmp_name}")
+            };
+            if self.write_file_direct(&tmp_path, data).await.is_ok() {
+                match self.posix_rename(&tmp_path, remote_path).await {
+                    Ok(()) => return Ok(data.len() as u64),
+                    Err(_) => {
+                        let _ = self.remove_file(&tmp_path).await;
+                    }
+                }
+            }
+        }
+        self.write_file_direct(remote_path, data).await
+    }
+
+    async fn write_file_direct(&mut self, remote_path: &str, data: &[u8]) -> Result<u64, String> {
         let open_id = self.alloc_id();
         let mut body = Vec::new();
         body.extend_from_slice(&open_id.to_be_bytes());
@@ -1757,6 +2032,10 @@ struct PacketReader<'a> {
 impl<'a> PacketReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
@@ -2070,7 +2349,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let ctrl = TransferControl::default();
         let up_bytes = client
-            .upload_file(&src, "/home/ops/hello.txt", &ctrl, &tx, "t1")
+            .upload_file(&src, "/home/ops/hello.txt", &ctrl, &CancellationToken::new(), &tx, "t1")
             .await
             .unwrap();
         assert_eq!(up_bytes, 31);
@@ -2080,7 +2359,7 @@ mod tests {
         assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir && e.size == 31));
 
         let dl_bytes = client
-            .download_file("/home/ops/hello.txt", &dst, &ctrl, &tx, "t2")
+            .download_file("/home/ops/hello.txt", &dst, &ctrl, &CancellationToken::new(), &tx, "t2")
             .await
             .unwrap();
         assert_eq!(dl_bytes, 31);
@@ -2283,14 +2562,14 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let ctrl = TransferControl::default();
         let up_bytes = client
-            .upload_dir_recursive(&src_dir, "/home/ops/deploy", &ctrl, &tx, "dir-up")
+            .upload_dir_recursive(&src_dir, "/home/ops/deploy", &ctrl, &CancellationToken::new(), &tx, "dir-up")
             .await
             .unwrap();
         assert_eq!(up_bytes, 22);
 
         let dl_dir = tmp.path().join("deploy-dl");
         let dl_bytes = client
-            .download_dir_recursive("/home/ops/deploy", &dl_dir, &ctrl, &tx, "dir-dl")
+            .download_dir_recursive("/home/ops/deploy", &dl_dir, &ctrl, &CancellationToken::new(), &tx, "dir-dl")
             .await
             .unwrap();
         assert_eq!(dl_bytes, 22);

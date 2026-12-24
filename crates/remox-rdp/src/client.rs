@@ -41,7 +41,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -92,7 +92,7 @@ pub enum RdpState {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RdpConnectConfig {
     pub host: String,
     pub port: u16,
@@ -103,9 +103,24 @@ pub struct RdpConnectConfig {
     pub scale_percent: u32,
     pub enable_clipboard: bool,
     pub enable_drives: bool,
+    pub shared_drive_paths: Vec<String>,
     pub accept_untrusted_cert: bool,
     pub rdp_known_certs: BTreeMap<String, String>,
     pub rdp_server_names: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for RdpConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RdpConnectConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("enable_clipboard", &self.enable_clipboard)
+            .field("enable_drives", &self.enable_drives)
+            .field("shared_drive_paths", &self.shared_drive_paths)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +177,12 @@ pub enum RdpEvent {
 pub struct RdpSessionHandle {
     cmd_tx: mpsc::UnboundedSender<RdpCommand>,
     cancel: CancellationToken,
+}
+
+impl Drop for RdpSessionHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl RdpSessionHandle {
@@ -375,7 +396,7 @@ fn parse_nbstat_response(buf: &[u8], expected_tid: [u8; 2]) -> Option<String> {
 /// Kueri NetBIOS Node Status (`NBSTAT`, UDP port 137) asinkron untuk mendapatkan nama host NetBIOS (`.\user`).
 pub async fn probe_netbios_name_udp(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<String> {
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
-    let tid = [0x52u8, 0x58u8];
+    let tid: [u8; 2] = rand::random();
     let mut pkt = [0u8; 50];
     pkt[0..2].copy_from_slice(&tid);
     pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
@@ -387,11 +408,23 @@ pub async fn probe_netbios_name_udp(ip: Ipv4Addr, port: u16, timeout: Duration) 
 
     sock.send_to(&pkt, (ip, port)).await.ok()?;
     let mut buf = [0u8; 1500];
-    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    parse_nbstat_response(&buf[..n], tid)
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let (n, peer) = tokio::time::timeout(deadline - now, sock.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        if peer.ip() != std::net::IpAddr::V4(ip) || peer.port() != port {
+            continue;
+        }
+        if let Some(name) = parse_nbstat_response(&buf[..n], tid) {
+            return Some(name);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -506,34 +539,38 @@ pub async fn resolve_rdp_server_name_live(host: &str, timeout: Duration) -> Opti
 
 const MAX_LOCAL_CLIP_FILES: usize = 10_000;
 const MAX_CLIP_WIRE_FILENAME_LEN: usize = 259;
-const MAX_FILE_CONTENTS_READ_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_FILE_CONTENTS_READ_BYTES: u32 = 4 * 1024 * 1024;
 const AUTO_DOWNLOAD_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MANUAL_DOWNLOAD_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DOWNLOAD_FILES: usize = 2_000;
 const DOWNLOAD_CHUNK_SIZE: u32 = 256 * 1024;
+const MAX_RDP_DESKTOP_DIM: u16 = 8192;
 
-static CLIP_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct SessionClipTempDir(PathBuf);
+struct SessionClipTempDir {
+    _temp: Option<tempfile::TempDir>,
+    path: PathBuf,
+}
 
 impl SessionClipTempDir {
     fn new() -> Self {
-        let id = CLIP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join("remox-rdp-clip")
-            .join(format!("s-{}-{id}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        Self(dir)
+        match tempfile::Builder::new().prefix("remox-rdp-clip-").tempdir() {
+            Ok(td) => {
+                let _ = remox_platform::harden_private_dir(td.path());
+                let path = td.path().to_path_buf();
+                Self {
+                    _temp: Some(td),
+                    path,
+                }
+            }
+            Err(_) => Self {
+                _temp: None,
+                path: PathBuf::new(),
+            },
+        }
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for SessionClipTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        &self.path
     }
 }
 
@@ -680,10 +717,20 @@ pub fn read_local_file_contents_response(
         let Ok(mut file) = File::open(&entry.source_path) else {
             return FileContentsResponse::new_error(req.stream_id);
         };
+        let Ok(meta) = file.metadata() else {
+            return FileContentsResponse::new_error(req.stream_id);
+        };
+        let file_len = meta.len();
+        if req.position >= file_len {
+            return FileContentsResponse::new_data_response(req.stream_id, Vec::new());
+        }
         if file.seek(SeekFrom::Start(req.position)).is_err() {
             return FileContentsResponse::new_error(req.stream_id);
         }
-        let target_len = req.requested_size.min(MAX_FILE_CONTENTS_READ_BYTES) as usize;
+        let target_len = file_len
+            .saturating_sub(req.position)
+            .min(u64::from(req.requested_size))
+            .min(u64::from(MAX_FILE_CONTENTS_READ_BYTES)) as usize;
         let mut buf = vec![0u8; target_len];
         let mut filled = 0usize;
         while filled < target_len {
@@ -705,8 +752,13 @@ fn is_safe_path_component(comp: &str) -> bool {
     !comp.is_empty()
         && comp != "."
         && comp != ".."
-        && !comp.contains('\0')
-        && !comp.contains(':')
+        && !comp.ends_with('.')
+        && !comp.ends_with(' ')
+        && !comp.chars().any(|c| {
+            (c as u32) < 0x20
+                || c == '\x7f'
+                || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
         && !is_windows_device_name(comp)
 }
 
@@ -1638,7 +1690,7 @@ fn evaluate_rdp_cert_trust(
     cert_rejected: &AtomicBool,
 ) -> bool {
     let fp = fingerprint_der_sha256(der);
-    let endpoint_key = format!("{}:{}", host.trim().to_ascii_lowercase(), port);
+    let endpoint_key = remox_core::normalize_endpoint_key(host, port);
     let prev = known_certs.get(&endpoint_key).cloned();
     if prev.as_deref() == Some(fp.as_str()) {
         let _ = event_tx.send(RdpEvent::CertInfo(format!(
@@ -1646,7 +1698,8 @@ fn evaluate_rdp_cert_trust(
         )));
         return true;
     }
-    if accept_untrusted {
+    // Pin mismatch tidak pernah boleh dilewati oleh accept_untrusted.
+    if prev.is_none() && accept_untrusted {
         let _ = event_tx.send(RdpEvent::CertInfo(format!(
             "RDP certificate {endpoint}: {reason} ({fp})"
         )));
@@ -1711,8 +1764,15 @@ fn evaluate_rdp_cert_trust(
 /// Menentukan apakah kegagalan handshake `rustls` setelah negosiasi X.224
 /// layak dicoba ulang dengan Windows Schannel (tidak pernah melewati penolakan sertifikat).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn should_retry_rdp_with_schannel(cert_rejected: bool, _err: &std::io::Error) -> bool {
+fn should_retry_rdp_with_schannel(cert_rejected: bool, err: &std::io::Error) -> bool {
     !cert_rejected
+        && !matches!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::AddrNotAvailable
+        )
 }
 
 fn resolve_rdpdr_computer_name() -> String {
@@ -1733,17 +1793,48 @@ fn resolve_rdpdr_computer_name() -> String {
     }
 }
 
-fn build_rdpdr_channel() -> Option<Rdpdr> {
+fn build_rdpdr_channel(shared_drive_paths: &[String]) -> Option<Rdpdr> {
     let computer_name = resolve_rdpdr_computer_name();
     #[cfg(windows)]
     {
-        use ironrdp_rdpdr_native::{
-            LogicalDriveSelection, LogicalDriveSet, WindowsRdpdrBackendFactory,
-        };
-        let factory = WindowsRdpdrBackendFactory::from_drives(Vec::new())
-            .ok()?
-            .with_logical_drives(LogicalDriveSelection::new(LogicalDriveSet::present()))
-            .ok()?;
+        use ironrdp_rdpdr_native::{RedirectedDrive, WindowsRdpdrBackendFactory};
+        let mut drives: Vec<RedirectedDrive> = Vec::new();
+        let mut next_id = 1u32;
+        for raw in shared_drive_paths {
+            let p = PathBuf::from(raw.trim());
+            if !p.is_dir() {
+                continue;
+            }
+            let label = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .unwrap_or("Share")
+                .to_string();
+            if let Ok(d) = RedirectedDrive::new(next_id, label, p, false) {
+                drives.push(d);
+                next_id += 1;
+            }
+        }
+        if drives.is_empty() {
+            let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+            let downloads = profile.join("Downloads");
+            let fallback = if downloads.is_dir() {
+                downloads
+            } else {
+                let share_dir = profile.join("RemoxShare");
+                std::fs::create_dir_all(&share_dir).ok()?;
+                let _ = remox_platform::harden_private_dir(&share_dir);
+                share_dir
+            };
+            let label = fallback
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("RemoxShare")
+                .to_string();
+            drives.push(RedirectedDrive::new(1, label, fallback, false).ok()?);
+        }
+        let factory = WindowsRdpdrBackendFactory::from_drives(drives).ok()?;
         let initial = factory.initial_drives();
         let backend = factory.build();
         Some(Rdpdr::new(Box::new(backend), computer_name).with_drives(Some(initial)))
@@ -1751,19 +1842,41 @@ fn build_rdpdr_channel() -> Option<Rdpdr> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "/tmp".to_string());
-        let backend = NixRdpdrBackend::new(home);
+        let selected = shared_drive_paths
+            .iter()
+            .map(|s| PathBuf::from(s.trim()))
+            .find(|p| p.is_dir());
+        let (share_path, label) = if let Some(p) = selected {
+            let lbl = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .unwrap_or("Share")
+                .to_string();
+            (p, lbl)
+        } else {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)?;
+            let downloads = home.join("Downloads");
+            if downloads.is_dir() {
+                (downloads, "Downloads".to_string())
+            } else {
+                let share_dir = home.join("RemoxShare");
+                std::fs::create_dir_all(&share_dir).ok()?;
+                let _ = remox_platform::harden_private_dir(&share_dir);
+                (share_dir, "RemoxShare".to_string())
+            }
+        };
+        let backend = NixRdpdrBackend::new(share_path.to_string_lossy().into_owned());
         Some(
             Rdpdr::new(Box::new(backend), computer_name)
-                .with_drives(Some(vec![(1, "Home".to_string())])),
+                .with_drives(Some(vec![(1, label)])),
         )
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let _ = computer_name;
+        let _ = (computer_name, shared_drive_paths);
         None
     }
 }
@@ -1789,17 +1902,28 @@ async fn open_rdp_tcp_and_x224(
     )>,
     String,
 > {
+    let host_unbracketed = config
+        .host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(config.host.trim());
     let tcp = tokio::select! {
         _ = cancel.cancelled() => return Ok(None),
-        res = TcpStream::connect((config.host.as_str(), config.port)) => {
-            res.map_err(|e| format!("RDP TCP connection failed: {e}"))?
+        res = tokio::time::timeout(
+            Duration::from_secs(15),
+            TcpStream::connect((host_unbracketed, config.port)),
+        ) => match res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("RDP TCP connection failed: {e}")),
+            Err(_) => return Err(format!("RDP TCP connection timed out for {}:{}", config.host, config.port)),
         }
     };
     let _ = tcp.set_nodelay(true);
     let _ = remox_core::enable_tcp_keepalive(&tcp);
     let client_addr: SocketAddr = tcp
         .local_addr()
-        .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
     let mut framed = TokioFramed::new(tcp);
 
     let mut connector = ClientConnector::new(build_connector_config(config), client_addr);
@@ -1822,7 +1946,7 @@ async fn open_rdp_tcp_and_x224(
         })));
     }
     if config.enable_drives {
-        if let Some(rdpdr) = build_rdpdr_channel() {
+        if let Some(rdpdr) = build_rdpdr_channel(&config.shared_drive_paths) {
             // [MS-RDPEFS] Appendix A<1>: server mewajibkan channel `rdpsnd` ikut diiklankan agar `rdpdr` aktif.
             connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
             connector.attach_static_channel(rdpdr);
@@ -1849,10 +1973,12 @@ async fn upgrade_rdp_with_schannel(
     cert_rejected: &Arc<AtomicBool>,
 ) -> Result<Option<(tokio_native_tls::TlsStream<TcpStream>, x509_cert::Certificate)>, String> {
     let mut builder = tokio_native_tls::native_tls::TlsConnector::builder();
-    // Terima rantai sertifikat di level Schannel agar keputusan trust penuh tetap melalui TOFU/pinning Remox.
+    // Batasi minimal TLS 1.2 dan pertahankan validasi trust melalui TOFU/pinning Remox.
+    builder.min_protocol_version(Some(tokio_native_tls::native_tls::Protocol::Tlsv12));
     builder.danger_accept_invalid_certs(true);
     builder.danger_accept_invalid_hostnames(true);
-    builder.use_sni(false);
+    let use_sni = config.host.trim().parse::<std::net::IpAddr>().is_err();
+    builder.use_sni(use_sni);
     let connector = builder
         .build()
         .map(tokio_native_tls::TlsConnector::from)
@@ -1860,8 +1986,10 @@ async fn upgrade_rdp_with_schannel(
 
     let mut native_stream = tokio::select! {
         _ = cancel.cancelled() => return Ok(None),
-        res = connector.connect(&config.host, tcp_stream) => {
-            res.map_err(|e| e.to_string())?
+        res = tokio::time::timeout(Duration::from_secs(30), connector.connect(&config.host, tcp_stream)) => match res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("Windows Schannel TLS handshake timed out".to_string()),
         }
     };
     tokio::select! {
@@ -1972,6 +2100,7 @@ async fn run_rdp_session(
     }
 
     let session_clip_dir = SessionClipTempDir::new();
+    let local_clip_read_sem = Arc::new(tokio::sync::Semaphore::new(4));
     let local_clip_kind = Arc::new(StdMutex::new(LocalClipKind::None));
     let local_clip_text = Arc::new(StdMutex::new(String::new()));
     let local_clip_files = Arc::new(StdMutex::new(Vec::<LocalClipFile>::new()));
@@ -2012,18 +2141,25 @@ async fn run_rdp_session(
         _ = cancel.cancelled() => return Ok(()),
         res = async {
             let cb: CertificateValidationCallback = Arc::new(move |der, endpoint, reason| {
-                evaluate_rdp_cert_trust(
-                    der,
-                    endpoint,
-                    &reason.to_string(),
-                    &host_clone,
-                    port_num,
-                    &known_certs,
-                    accept_untrusted,
-                    &event_tx_cert,
-                    &cancel_cert,
-                    &cert_rejected_cb,
-                )
+                let run = || {
+                    evaluate_rdp_cert_trust(
+                        der,
+                        endpoint,
+                        &reason.to_string(),
+                        &host_clone,
+                        port_num,
+                        &known_certs,
+                        accept_untrusted,
+                        &event_tx_cert,
+                        &cancel_cert,
+                        &cert_rejected_cb,
+                    )
+                };
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::task::block_in_place(run)
+                } else {
+                    run()
+                }
             });
             ironrdp_tls::upgrade_with_certificate_validation_callback(
                 tcp_stream,
@@ -2123,16 +2259,23 @@ async fn run_rdp_session(
     let mut network_client = StubNetworkClient;
     let outcome = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        res = connect_finalize(
-            upgraded,
-            connector,
-            &mut tls_framed,
-            &mut network_client,
-            ServerName::new(&config.host),
-            server_pub_key,
-            None,
+        res = tokio::time::timeout(
+            Duration::from_secs(30),
+            connect_finalize(
+                upgraded,
+                connector,
+                &mut tls_framed,
+                &mut network_client,
+                ServerName::new(&config.host),
+                server_pub_key,
+                None,
+            ),
         ) => {
-            match res {
+            let inner = match res {
+                Ok(r) => r,
+                Err(_) => return Err("RDP CredSSP/activation timed out after 30s.".to_string()),
+            };
+            match inner {
                 Ok(out) => out,
                 Err(e) => {
                     let mut msg = format!("RDP CredSSP/activation failed: {}", format_error_chain(&e));
@@ -2152,6 +2295,16 @@ async fn run_rdp_session(
         .into_connected()
         .map_err(|e| format!("RDP redirection not yet supported: {}", format_error_chain(&e)))?;
 
+    if conn_res.desktop_size.width == 0
+        || conn_res.desktop_size.height == 0
+        || conn_res.desktop_size.width > MAX_RDP_DESKTOP_DIM
+        || conn_res.desktop_size.height > MAX_RDP_DESKTOP_DIM
+    {
+        return Err(format!(
+            "RDP server negotiated invalid desktop size {}x{}.",
+            conn_res.desktop_size.width, conn_res.desktop_size.height
+        ));
+    }
     let activation_factory = conn_res.activation_factory;
     let mut image = DecodedImage::new(
         PixelFormat::RgbA32,
@@ -2588,8 +2741,20 @@ async fn run_rdp_session(
                         });
                         if let Some(entry) = entry_opt {
                             let clip_tx_bg = clip_tx.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let resp = read_local_file_contents_response(&entry, &req);
+                            let sem = Arc::clone(&local_clip_read_sem);
+                            let stream_id = req.stream_id;
+                            tokio::spawn(async move {
+                                let Ok(_permit) = sem.acquire_owned().await else {
+                                    let _ = clip_tx_bg.send(ClipAction::SubmitFileContents(
+                                        FileContentsResponse::new_error(stream_id),
+                                    ));
+                                    return;
+                                };
+                                let resp = tokio::task::spawn_blocking(move || {
+                                    read_local_file_contents_response(&entry, &req)
+                                })
+                                .await
+                                .unwrap_or_else(|_| FileContentsResponse::new_error(stream_id));
                                 let _ = clip_tx_bg.send(ClipAction::SubmitFileContents(resp));
                             });
                             None
@@ -2725,6 +2890,9 @@ async fn run_rdp_session(
                             );
                         }
                         ActiveStageOutput::DeactivateAll => {
+                            if let Some(old_dl) = active_dl.take() {
+                                old_dl.abort();
+                            }
                             let mut activation = activation_factory.create();
                             let mut buf = WriteBuf::new();
                             while !activation.state().is_terminal() {
@@ -2754,6 +2922,16 @@ async fn run_rdp_session(
                                     input_flags: _,
                                     ..
                                 } => {
+                                    if desktop_size.width == 0
+                                        || desktop_size.height == 0
+                                        || desktop_size.width > MAX_RDP_DESKTOP_DIM
+                                        || desktop_size.height > MAX_RDP_DESKTOP_DIM
+                                    {
+                                        return Err(format!(
+                                            "RDP server reactivated with invalid desktop size {}x{}.",
+                                            desktop_size.width, desktop_size.height
+                                        ));
+                                    }
                                     image = DecodedImage::new(
                                         PixelFormat::RgbA32,
                                         desktop_size.width,
@@ -2943,6 +3121,7 @@ mod tests {
                 scale_percent: 100,
                 enable_clipboard: false,
                 enable_drives: false,
+                shared_drive_paths: Vec::new(),
                 accept_untrusted_cert: true,
                 rdp_known_certs: BTreeMap::new(),
                 rdp_server_names: BTreeMap::new(),
@@ -3285,11 +3464,17 @@ mod tests {
     #[test]
     fn schannel_retry_respects_user_cert_rejection() {
         let reset_err = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let refused_err = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let timeout_err = std::io::Error::from(std::io::ErrorKind::TimedOut);
         let eof_err = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
         let data_err = std::io::Error::new(std::io::ErrorKind::InvalidData, "handshake alert");
 
         assert!(!should_retry_rdp_with_schannel(true, &reset_err));
-        assert!(should_retry_rdp_with_schannel(false, &reset_err));
+        assert!(!should_retry_rdp_with_schannel(true, &eof_err));
+        assert!(!should_retry_rdp_with_schannel(true, &data_err));
+        assert!(!should_retry_rdp_with_schannel(false, &reset_err));
+        assert!(!should_retry_rdp_with_schannel(false, &refused_err));
+        assert!(!should_retry_rdp_with_schannel(false, &timeout_err));
         assert!(should_retry_rdp_with_schannel(false, &eof_err));
         assert!(should_retry_rdp_with_schannel(false, &data_err));
     }
@@ -3388,7 +3573,7 @@ mod tests {
 
     #[test]
     fn build_rdpdr_channel_initializes_with_sanitized_computer_name() {
-        let ch = build_rdpdr_channel();
+        let ch = build_rdpdr_channel(&[]);
         assert!(ch.is_some());
         let name = resolve_rdpdr_computer_name();
         assert!(!name.is_empty() && name.len() <= 15);

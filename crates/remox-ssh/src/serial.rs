@@ -323,16 +323,23 @@ fn run_serial_worker(
                                 return;
                             }
                             let _ = port.flush();
-                            // Drain RX between paced chunks so device echo does not stall.
-                            while let Ok(n) = port.read(&mut read_buf) {
-                                if n == 0 {
+                            // Batasi drain RX agar perangkat serial yang terus-menerus menulis
+                            // tidak membuat paste macet atau mengabaikan sinyal penutupan sesi.
+                            for _ in 0..4 {
+                                if stop_flag.load(Ordering::Acquire) {
                                     break;
                                 }
-                                let slice = &read_buf[..n];
-                                if let Some(lg) = logger.as_mut() {
-                                    lg.write_chunk(slice);
+                                match port.read(&mut read_buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        let slice = &read_buf[..n];
+                                        if let Some(lg) = logger.as_mut() {
+                                            lg.write_chunk(slice);
+                                        }
+                                        engine.try_feed_bytes(slice);
+                                    }
+                                    Err(_) => break,
                                 }
-                                engine.try_feed_bytes(slice);
                             }
                             if idx + 1 < chunks.len() {
                                 let delay_ms = if chunk.last() == Some(&b'\r') { 20 } else { 5 };

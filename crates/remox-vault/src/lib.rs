@@ -20,6 +20,9 @@ pub const PBKDF2_ITERS: u32 = 600_000;
 /// Batas bawah iterasi PBKDF2 yang diterima saat membaca `vault.dat` untuk mencegah downgrade KDF.
 pub const MIN_PBKDF2_ITERS: u32 = 100_000;
 
+/// Batas atas iterasi PBKDF2 yang diterima saat membaca `vault.dat` untuk mencegah DoS CPU.
+pub const MAX_PBKDF2_ITERS: u32 = 10_000_000;
+
 /// Metadata berkas `vault.dat` versi 1.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultMeta {
@@ -128,7 +131,9 @@ impl CredentialVault {
     /// Hapus kunci dan kredensial dari memori.
     pub fn lock(&mut self) {
         self.key_b64 = None;
-        self.salt = None;
+        if let Some(mut s) = self.salt.take() {
+            s.zeroize();
+        }
         for c in &mut self.credentials {
             c.password.zeroize();
             c.key_pass.zeroize();
@@ -162,6 +167,11 @@ impl CredentialVault {
         if meta.iterations < MIN_PBKDF2_ITERS {
             return Err(VaultError::Damaged(format!(
                 "iterations below minimum ({MIN_PBKDF2_ITERS})"
+            )));
+        }
+        if meta.iterations > MAX_PBKDF2_ITERS {
+            return Err(VaultError::Damaged(format!(
+                "iterations exceed maximum ({MAX_PBKDF2_ITERS})"
             )));
         }
 
@@ -255,6 +265,15 @@ impl CredentialVault {
 
     /// Simpan `vault.dat` secara atomik dengan membuat cadangan `vault.dat.bak`.
     pub fn save_atomic(&mut self, path: &Path) -> Result<(), VaultError> {
+        self.save_atomic_inner(path, true)
+    }
+
+    /// Simpan `vault.dat` secara atomik tanpa menyisakan `vault.dat.bak` terenkripsi password lama.
+    pub fn save_atomic_without_legacy_backup(&mut self, path: &Path) -> Result<(), VaultError> {
+        self.save_atomic_inner(path, false)
+    }
+
+    fn save_atomic_inner(&mut self, path: &Path, write_backup: bool) -> Result<(), VaultError> {
         let key = self.key_b64.as_ref().ok_or(VaultError::Locked)?;
         let salt = self.salt.as_ref().ok_or(VaultError::Locked)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -276,13 +295,18 @@ impl CredentialVault {
         let encoded = serde_json::to_string_pretty(&meta)
             .map_err(|e| VaultError::Damaged(e.to_string()))?;
 
-        if path.exists() && !self.damaged {
-            let bak = backup_path(path);
-            if fs::copy(path, &bak).is_ok() {
-                let _ = restrict_file_permissions(&bak);
+        let bak = backup_path(path);
+        if write_backup {
+            if path.exists() && !self.damaged {
+                if fs::copy(path, &bak).is_ok() {
+                    let _ = restrict_file_permissions(&bak);
+                }
             }
         }
         atomic_write_string(path, &encoded, "vault-")?;
+        if !write_backup && bak.exists() {
+            let _ = fs::remove_file(&bak);
+        }
         self.meta = Some(meta);
         self.damaged = false;
         Ok(())
@@ -298,7 +322,10 @@ fn backup_path(path: &Path) -> PathBuf {
 fn parse_vault_meta(text: &str) -> Result<VaultMeta, VaultError> {
     let meta: VaultMeta =
         serde_json::from_str(text).map_err(|e| VaultError::Damaged(e.to_string()))?;
-    if meta.blob.is_empty() || meta.iterations < MIN_PBKDF2_ITERS {
+    if meta.blob.is_empty()
+        || meta.iterations < MIN_PBKDF2_ITERS
+        || meta.iterations > MAX_PBKDF2_ITERS
+    {
         return Err(VaultError::Damaged("invalid fields".to_string()));
     }
     STANDARD
@@ -307,30 +334,14 @@ fn parse_vault_meta(text: &str) -> Result<VaultMeta, VaultError> {
     Ok(meta)
 }
 
-/// Batasi izin direktori data sensitif ke pemilik saja (`0700`) pada Unix.
-#[cfg(unix)]
+/// Batasi izin direktori data sensitif ke pemilik saja (`0700` Unix, owner-only DACL Windows).
 pub fn restrict_dir_permissions(path: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    remox_platform::harden_private_dir(path)
 }
 
-/// No-op pada non-Unix karena ACL profil pengguna Windows berlaku secara bawaan.
-#[cfg(not(unix))]
-pub fn restrict_dir_permissions(_path: &Path) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-/// Batasi izin berkas sensitif ke pemilik saja (`0600`) pada Unix.
-#[cfg(unix)]
+/// Batasi izin berkas sensitif ke pemilik saja (`0600` Unix, owner-only DACL Windows).
 pub fn restrict_file_permissions(path: &Path) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-/// No-op pada non-Unix karena ACL profil pengguna Windows berlaku secara bawaan.
-#[cfg(not(unix))]
-pub fn restrict_file_permissions(_path: &Path) -> Result<(), std::io::Error> {
-    Ok(())
+    remox_platform::harden_private_file(path)
 }
 
 fn atomic_write_string(path: &Path, content: &str, prefix: &str) -> Result<(), std::io::Error> {

@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -42,7 +42,7 @@ pub enum SshError {
 }
 
 /// Metode autentikasi SSH untuk sesi interaktif.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SshAuth {
     Password(Zeroizing<String>),
     PrivateKey {
@@ -50,6 +50,20 @@ pub enum SshAuth {
         passphrase: Option<Zeroizing<String>>,
     },
     KeyboardInteractive,
+}
+
+impl std::fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password(_) => f.debug_tuple("Password").field(&"<redacted>").finish(),
+            Self::PrivateKey { path, passphrase } => f
+                .debug_struct("PrivateKey")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::KeyboardInteractive => write!(f, "KeyboardInteractive"),
+        }
+    }
 }
 
 /// Pilihan pengguna saat prompt verifikasi host key SSH.
@@ -68,7 +82,7 @@ pub struct MfaPromptItem {
 }
 
 /// Konfigurasi koneksi SSH satu tab.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshConnectConfig {
     pub host: String,
     pub port: u16,
@@ -98,6 +112,21 @@ pub struct SshConnectConfig {
     pub port_forwards: Vec<PortForwardRule>,
     #[cfg(test)]
     pub test_agent_addr: Option<std::net::SocketAddr>,
+}
+
+impl std::fmt::Debug for SshConnectConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConnectConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("auth", &self.auth)
+            .field("agent_forward", &self.agent_forward)
+            .field("auto_sudo", &self.auto_sudo)
+            .field("elevate_password", &self.elevate_password.as_ref().map(|_| "<redacted>"))
+            .field("jump_host", &self.jump_host.as_ref().map(|j| (&j.host, j.port)))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SshConnectConfig {
@@ -164,7 +193,7 @@ pub enum SshEvent {
         name: String,
         instructions: String,
         prompts: Vec<MfaPromptItem>,
-        responder: Arc<Mutex<Option<oneshot::Sender<Option<Vec<String>>>>>>,
+        responder: Arc<Mutex<Option<oneshot::Sender<Option<Vec<Zeroizing<String>>>>>>>,
     },
     FatalAuthOrHostKey(String),
     TunnelStatus(TunnelStatusUpdate),
@@ -196,6 +225,12 @@ pub enum SshCommand {
 pub struct SshSessionHandle {
     cmd_tx: mpsc::UnboundedSender<SshCommand>,
     cancel: CancellationToken,
+}
+
+impl Drop for SshSessionHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl SshSessionHandle {
@@ -286,7 +321,7 @@ impl SshSessionHandle {
     }
 }
 
-/// Cocokkan kunci server terhadap `known_hosts` dengan format host/port standar Remox.
+/// Cocokkan kunci server terhadap `known_hosts` dengan format host/port kanonik Remox.
 pub fn verify_known_host_entry(
     host: &str,
     port: u16,
@@ -294,15 +329,14 @@ pub fn verify_known_host_entry(
     key_b64: &str,
     records: &[KnownHostRecord],
 ) -> HostKeyCheck {
-    let entry = if port == 22 {
-        host.to_string()
-    } else {
-        format!("[{host}]:{port}")
-    };
-
+    let entry = remox_core::known_host_entry(host, port);
     let fingerprint = format_sha256_fingerprint(key_b64);
+    let mut alt_algo_record: Option<&KnownHostRecord> = None;
     for rec in records {
-        if rec.entry == entry && rec.key_name == key_name {
+        if !rec.entry.eq_ignore_ascii_case(&entry) {
+            continue;
+        }
+        if rec.key_name == key_name {
             if rec.key_b64 == key_b64 {
                 return HostKeyCheck::Verified { entry, fingerprint };
             }
@@ -313,6 +347,19 @@ pub fn verify_known_host_entry(
                 fingerprint,
             };
         }
+        if alt_algo_record.is_none() {
+            alt_algo_record = Some(rec);
+        }
+    }
+
+    // Tolak substitusi algoritma host key (MITM downgrade) sebagai Mismatch, bukan FirstSeen.
+    if let Some(other) = alt_algo_record {
+        return HostKeyCheck::Mismatch {
+            entry,
+            expected_b64: format!("{} {}", other.key_name, other.key_b64),
+            actual_b64: format!("{key_name} {key_b64}"),
+            fingerprint,
+        };
     }
 
     HostKeyCheck::FirstSeen {
@@ -342,7 +389,8 @@ pub(crate) struct SpikeClientHandler {
     known_hosts_path: Option<PathBuf>,
     accept_new_host_key: bool,
     interactive_host_key: bool,
-    agent_forward: bool,
+    agent_forward_allowed: Arc<std::sync::atomic::AtomicBool>,
+    agent_forward_sem: Arc<tokio::sync::Semaphore>,
     remote_forwards: Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
     #[cfg(test)]
     test_agent_addr: Option<std::net::SocketAddr>,
@@ -370,31 +418,44 @@ async fn open_windows_openssh_agent_pipe(
 
 async fn relay_agent_forward_channel(
     channel: russh::Channel<client::Msg>,
+    cancel: CancellationToken,
     #[cfg(test)] test_agent_addr: Option<std::net::SocketAddr>,
 ) {
     let mut chan_stream = channel.into_stream();
     #[cfg(test)]
     if let Some(addr) = test_agent_addr {
         if let Ok(mut sock) = tokio::net::TcpStream::connect(addr).await {
-            let _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut sock).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut sock) => {}
+            }
         }
         return;
     }
     #[cfg(windows)]
     {
         if let Some(mut pipe) = open_windows_openssh_agent_pipe().await {
-            let _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut pipe).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut pipe) => {}
+            }
             return;
         }
         if let Ok(mut p) = pageant::PageantStream::new().await {
-            let _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut p).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut p) => {}
+            }
         }
     }
     #[cfg(unix)]
     {
         if let Ok(sock_path) = std::env::var("SSH_AUTH_SOCK") {
             if let Ok(mut sock) = tokio::net::UnixStream::connect(sock_path).await {
-                let _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut sock).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::io::copy_bidirectional(&mut chan_stream, &mut sock) => {}
+                }
             }
         }
     }
@@ -409,18 +470,27 @@ impl client::Handler for SpikeClientHandler {
         reply: russh::client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if !self.agent_forward {
+        if !self.agent_forward_allowed.load(Ordering::Acquire) {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
             return Ok(());
         }
+        let Ok(permit) = Arc::clone(&self.agent_forward_sem).try_acquire_owned() else {
+            reply
+                .reject(ChannelOpenFailure::ResourceShortage)
+                .await;
+            return Ok(());
+        };
         reply.accept().await;
+        let cancel = self.cancel.clone();
         #[cfg(test)]
         let test_addr = self.test_agent_addr;
         tokio::spawn(async move {
+            let _permit = permit;
             relay_agent_forward_channel(
                 channel,
+                cancel,
                 #[cfg(test)]
                 test_addr,
             )
@@ -439,16 +509,23 @@ impl client::Handler for SpikeClientHandler {
         reply: russh::client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        let addr_lc = connected_address.trim().to_ascii_lowercase();
         let found = self
             .remote_forwards
             .lock()
             .ok()
             .and_then(|map| {
-                map.get(&(connected_address.to_string(), connected_port))
+                map.get(&(addr_lc.clone(), connected_port))
                     .cloned()
                     .or_else(|| {
                         map.iter()
-                            .find(|((_, p), _)| *p == connected_port)
+                            .find(|((_, p), v)| {
+                                *p == connected_port
+                                    && matches!(
+                                        v.bind_host.as_str(),
+                                        "" | "0.0.0.0" | "::" | "*"
+                                    )
+                            })
                             .map(|(_, v)| v.clone())
                     })
             });
@@ -459,13 +536,14 @@ impl client::Handler for SpikeClientHandler {
             return Ok(());
         };
         reply.accept().await;
-        let cancel = self.cancel.clone();
+        let cancel = target.cancel.clone();
         tokio::spawn(async move {
             let _guard = ConnCounterGuard::new(
                 target.id,
                 target.bound_port,
                 target.active_conns,
                 target.event_tx,
+                cancel.clone(),
             );
             let mut tcp = match tokio::time::timeout(
                 Duration::from_secs(10),
@@ -494,10 +572,11 @@ impl client::Handler for SpikeClientHandler {
             PublicKeyOrCertificate::PublicKey { key, .. } => {
                 key.to_openssh().map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?
             }
-            PublicKeyOrCertificate::Certificate(cert) => {
-                russh::keys::PublicKey::from(cert.public_key().clone())
-                    .to_openssh()
-                    .map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?
+            PublicKeyOrCertificate::Certificate(_) => {
+                let _ = self.event_tx.send(SshEvent::FatalAuthOrHostKey(
+                    "SSH host certificates are not supported because CA signature/principal validation is unavailable.".to_string(),
+                ));
+                return Ok(false);
             }
         };
 
@@ -505,10 +584,23 @@ impl client::Handler for SpikeClientHandler {
         let key_name = parts.next().unwrap_or("");
         let key_b64 = parts.next().unwrap_or("");
 
+        // Fail-closed bila berkas known_hosts ada tetapi gagal dibaca.
         let records = match &self.known_hosts_path {
-            Some(path) => load_known_hosts(path)
-                .map(|kh| kh.entries)
-                .unwrap_or_default(),
+            Some(path) => {
+                let path_owned = path.clone();
+                let load_res = tokio::task::spawn_blocking(move || load_known_hosts(&path_owned))
+                    .await
+                    .map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?;
+                match load_res {
+                    Ok(kh) => kh.entries,
+                    Err(e) => {
+                        let _ = self.event_tx.send(SshEvent::FatalAuthOrHostKey(format!(
+                            "Failed to read known_hosts (refusing connection): {e}"
+                        )));
+                        return Ok(false);
+                    }
+                }
+            }
             None => Vec::new(),
         };
 
@@ -530,7 +622,19 @@ impl client::Handler for SpikeClientHandler {
                 }
                 if self.accept_new_host_key {
                     if let Some(path) = &self.known_hosts_path {
-                        let _ = pin_known_host_atomic(path, entry, key_name, key_b64);
+                        let path_c = path.clone();
+                        let entry_c = entry.clone();
+                        let kn_c = key_name.clone();
+                        let kb_c = key_b64.clone();
+                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                            pin_known_host_atomic(&path_c, &entry_c, &kn_c, &kb_c)
+                        })
+                        .await
+                        {
+                            let _ = self.event_tx.send(SshEvent::Error(format!(
+                                "Failed to save host key to known_hosts: {e}"
+                            )));
+                        }
                     }
                     Ok(true)
                 } else {
@@ -584,7 +688,24 @@ impl SpikeClientHandler {
         match decision {
             HostKeyDecision::AcceptAndPin => {
                 if let Some(path) = &self.known_hosts_path {
-                    let _ = pin_known_host_atomic(path, entry, key_name, key_b64);
+                    let path_c = path.clone();
+                    let entry_c = entry.to_string();
+                    let kn_c = key_name.to_string();
+                    // Pastikan format pin hanya menyimpan base64 murni meski mismatch berisi "algo b64".
+                    let kb_c = key_b64
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or(key_b64)
+                        .to_string();
+                    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                        pin_known_host_atomic(&path_c, &entry_c, &kn_c, &kb_c)
+                    })
+                    .await
+                    {
+                        let _ = self.event_tx.send(SshEvent::Error(format!(
+                            "Failed to save host key to known_hosts: {e}"
+                        )));
+                    }
                 }
                 Ok(true)
             }
@@ -742,9 +863,11 @@ async fn run_keyboard_interactive_loop<H: client::Handler>(
                 let Some(answers) = answers_opt else {
                     return Err("MFA authentication cancelled".to_string());
                 };
+                let plain_answers: Vec<String> =
+                    answers.into_iter().map(|z| z.as_str().to_string()).collect();
                 resp = tokio::select! {
                     _ = cancel.cancelled() => return Ok(false),
-                    res = handle.authenticate_keyboard_interactive_respond(answers) => {
+                    res = handle.authenticate_keyboard_interactive_respond(plain_answers) => {
                         res.map_err(|e| format!("failed to submit MFA response: {e}"))?
                     }
                 };
@@ -901,12 +1024,14 @@ pub fn build_preferred_algorithms(
                     apply_algo_list(&mut key_list, entry.op, parsed?, "HostKeyAlgorithms")?;
                 }
                 SshOptionCategory::Pubkeys => {
-                    let parsed: Result<Vec<Algorithm>, String> = entry
+                    // PubkeyAcceptedAlgorithms hanya berlaku untuk autentikasi kunci klien,
+                    // jangan menurunkannya ke Preferred::key (algoritma host key server).
+                    let _parsed: Result<Vec<Algorithm>, String> = entry
                         .names
                         .iter()
                         .map(|a| parse_ssh_key_algorithm(a))
                         .collect();
-                    apply_algo_list(&mut key_list, entry.op, parsed?, "PubkeyAcceptedAlgorithms")?;
+                    let _ = _parsed?;
                 }
                 SshOptionCategory::Ciphers => {
                     let mut parsed = Vec::with_capacity(entry.names.len());
@@ -1082,6 +1207,7 @@ impl PostLoginRunner {
     pub(crate) fn cancel(&mut self) {
         self.phase = PostLoginPhase::Done;
         self.tail_buf.clear();
+        self.elevate_password = None;
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
@@ -1127,10 +1253,11 @@ impl PostLoginRunner {
                 }
                 if looks_like_password_prompt_at_end(&self.tail_buf) {
                     if attempts < 2 {
-                        if let Some(pw) = self.elevate_password.as_ref().filter(|p| !p.is_empty()) {
+                        if let Some(pw) = self.elevate_password.take().filter(|p| !p.is_empty()) {
                             let payload = Zeroizing::new(format!("{}{eol}", pw.as_str()));
                             self.tail_buf.clear();
-                            if self.post_login_cmd.is_empty() {
+                            if self.post_login_cmd.is_empty() && attempts == 0 {
+                                self.elevate_password = Some(pw);
                                 self.phase = PostLoginPhase::WaitSudoPrompt {
                                     attempts: attempts + 1,
                                     deadline: Instant::now() + Duration::from_secs(4),
@@ -1143,10 +1270,12 @@ impl PostLoginRunner {
                             return Some(payload);
                         }
                     }
+                    self.elevate_password = None;
                     self.phase = PostLoginPhase::Done;
                     return None;
                 }
                 if looks_like_root_prompt_at_end(&self.tail_buf) {
+                    self.elevate_password = None;
                     self.tail_buf.clear();
                     if !self.post_login_cmd.is_empty() {
                         let cmd = format!("{}{eol}", self.post_login_cmd);
@@ -1224,6 +1353,7 @@ enum ActiveTunnelEntry {
     Remote {
         bind_host: String,
         bound_port: u32,
+        cancel: CancellationToken,
     },
 }
 
@@ -1232,7 +1362,7 @@ fn normalized_remote_bind_host(raw: &str) -> String {
     if t.is_empty() {
         "127.0.0.1".to_string()
     } else {
-        t.to_string()
+        t.to_ascii_lowercase()
     }
 }
 
@@ -1250,7 +1380,9 @@ async fn stop_active_tunnel_entry(
         ActiveTunnelEntry::Remote {
             bind_host,
             bound_port,
+            cancel,
         } => {
+            cancel.cancel();
             if let Ok(mut map) = remote_forwards.lock() {
                 map.retain(|_, v| v.id != id);
             }
@@ -1294,6 +1426,26 @@ async fn start_tunnel_rule(
         }
         PortForwardKind::Remote => {
             let bind_host = normalized_remote_bind_host(&rule.bind_host);
+            let tok = session_cancel.child_token();
+            let active_conns = Arc::new(AtomicU32::new(0));
+            // Pra-registrasi bila bind_port diketahui agar koneksi segera tidak ditolak.
+            if rule.bind_port > 0 {
+                if let Ok(mut map) = remote_forwards.lock() {
+                    map.insert(
+                        (bind_host.clone(), rule.bind_port as u32),
+                        RemoteForwardTarget {
+                            id: rule.id.clone(),
+                            bind_host: bind_host.clone(),
+                            target_host: rule.target_host.trim().to_string(),
+                            target_port: rule.target_port,
+                            bound_port: rule.bind_port,
+                            active_conns: Arc::clone(&active_conns),
+                            event_tx: event_tx.clone(),
+                            cancel: tok.clone(),
+                        },
+                    );
+                }
+            }
             let res = tokio::time::timeout(
                 Duration::from_secs(10),
                 handle.tcpip_forward(bind_host.clone(), rule.bind_port as u32),
@@ -1301,6 +1453,19 @@ async fn start_tunnel_rule(
             .await;
             match res {
                 Ok(Ok(assigned)) => {
+                    if assigned > u16::MAX as u32 {
+                        if let Ok(mut map) = remote_forwards.lock() {
+                            map.retain(|_, v| v.id != rule.id);
+                        }
+                        let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
+                            id: rule.id,
+                            active: false,
+                            bound_port: 0,
+                            active_conns: 0,
+                            error: Some("Server returned invalid remote forward port.".to_string()),
+                        }));
+                        return;
+                    }
                     let bound_port = if assigned > 0 {
                         assigned as u16
                     } else {
@@ -1308,15 +1473,18 @@ async fn start_tunnel_rule(
                     };
                     let key = (bind_host.clone(), bound_port as u32);
                     if let Ok(mut map) = remote_forwards.lock() {
+                        map.retain(|_, v| v.id != rule.id);
                         map.insert(
                             key,
                             RemoteForwardTarget {
                                 id: rule.id.clone(),
+                                bind_host: bind_host.clone(),
                                 target_host: rule.target_host.trim().to_string(),
                                 target_port: rule.target_port,
                                 bound_port,
-                                active_conns: Arc::new(AtomicU32::new(0)),
+                                active_conns,
                                 event_tx: event_tx.clone(),
+                                cancel: tok.clone(),
                             },
                         );
                     }
@@ -1325,6 +1493,7 @@ async fn start_tunnel_rule(
                         ActiveTunnelEntry::Remote {
                             bind_host,
                             bound_port: bound_port as u32,
+                            cancel: tok,
                         },
                     );
                     let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
@@ -1336,6 +1505,9 @@ async fn start_tunnel_rule(
                     }));
                 }
                 Ok(Err(e)) => {
+                    if let Ok(mut map) = remote_forwards.lock() {
+                        map.retain(|_, v| v.id != rule.id);
+                    }
                     let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
                         id: rule.id,
                         active: false,
@@ -1348,6 +1520,9 @@ async fn start_tunnel_rule(
                     }));
                 }
                 Err(_) => {
+                    if let Ok(mut map) = remote_forwards.lock() {
+                        map.retain(|_, v| v.id != rule.id);
+                    }
                     let _ = event_tx.send(SshEvent::TunnelStatus(TunnelStatusUpdate {
                         id: rule.id,
                         active: false,
@@ -1371,6 +1546,7 @@ async fn connect_and_authenticate_ssh<S>(
     event_tx: &mpsc::UnboundedSender<SshEvent>,
     cancel: &CancellationToken,
     remote_forwards: Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
+    agent_forward_allowed: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Option<client::Handle<SpikeClientHandler>>, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1398,7 +1574,8 @@ where
         known_hosts_path: config.known_hosts_path.clone(),
         accept_new_host_key: config.accept_new_host_key,
         interactive_host_key: config.interactive_host_key,
-        agent_forward: config.agent_forward,
+        agent_forward_allowed,
+        agent_forward_sem: Arc::new(tokio::sync::Semaphore::new(8)),
         remote_forwards,
         #[cfg(test)]
         test_agent_addr: config.test_agent_addr,
@@ -1458,9 +1635,14 @@ where
             }
         }
         SshAuth::PrivateKey { path, passphrase } => {
-            let key_pair =
-                load_secret_key(path, passphrase.as_deref().map(String::as_str))
-                    .map_err(|e| format!("failed to load private key: {e}"))?;
+            let key_path = path.clone();
+            let key_pass = passphrase.clone();
+            let key_pair = tokio::task::spawn_blocking(move || {
+                load_secret_key(key_path, key_pass.as_deref().map(String::as_str))
+            })
+            .await
+            .map_err(|e| format!("failed to join private key loader: {e}"))?
+            .map_err(|e| format!("failed to load private key: {e}"))?;
             let rsa_hash = handle
                 .best_supported_rsa_hash()
                 .await
@@ -1527,12 +1709,28 @@ fn disconnect_ssh_handles_non_blocking(
     });
 }
 
+fn is_safe_df_remote_dir(dir: &str) -> bool {
+    let trimmed = dir.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 1024
+        && trimmed.starts_with('/')
+        && !trimmed.chars().any(|c| {
+            (c as u32) <= 0x1f
+                || c == '\x7f'
+                || matches!(
+                    c,
+                    '\'' | '"' | '`' | '$' | '&' | '|' | ';' | '<' | '>' | '(' | ')' | '^' | '%' | '\\'
+                )
+        })
+}
+
 fn establish_ssh_handle<'a>(
     config: &'a SshConnectConfig,
     terminal: &'a Arc<TerminalEngine>,
     event_tx: &'a mpsc::UnboundedSender<SshEvent>,
     cancel: &'a CancellationToken,
     remote_forwards: Arc<Mutex<HashMap<(String, u32), RemoteForwardTarget>>>,
+    agent_forward_allowed: Arc<std::sync::atomic::AtomicBool>,
     depth: u8,
 ) -> std::pin::Pin<
     Box<
@@ -1560,12 +1758,14 @@ fn establish_ssh_handle<'a>(
             terminal.feed_bytes_async(notice.as_bytes()).await;
 
             let empty_rf = Arc::new(Mutex::new(HashMap::new()));
+            let no_agent = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let Some((bastion_handle, mut jump_handles)) = establish_ssh_handle(
                 jump_cfg,
                 terminal,
                 event_tx,
                 cancel,
                 empty_rf,
+                no_agent,
                 depth + 1,
             )
             .await?
@@ -1575,19 +1775,26 @@ fn establish_ssh_handle<'a>(
             let bastion_arc = Arc::new(bastion_handle);
             let jump_ch = tokio::select! {
                 _ = cancel.cancelled() => {
-                    disconnect_ssh_handles_non_blocking(None, vec![bastion_arc]);
+                    disconnect_ssh_handles_non_blocking(Some(bastion_arc), jump_handles);
                     return Ok(None);
                 }
-                res = bastion_arc.channel_open_direct_tcpip(
-                    config.host.clone(),
-                    config.port as u32,
-                    "127.0.0.1",
-                    0,
+                res = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    bastion_arc.channel_open_direct_tcpip(
+                        config.host.clone(),
+                        config.port as u32,
+                        "127.0.0.1",
+                        0,
+                    ),
                 ) => match res {
-                    Ok(ch) => ch,
-                    Err(e) => {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(e)) => {
                         disconnect_ssh_handles_non_blocking(Some(bastion_arc), jump_handles);
                         return Err(format!("Jump host channel to {}:{} failed: {e}", config.host, config.port));
+                    }
+                    Err(_) => {
+                        disconnect_ssh_handles_non_blocking(Some(bastion_arc), jump_handles);
+                        return Err(format!("Jump host channel to {}:{} timed out", config.host, config.port));
                     }
                 }
             };
@@ -1599,6 +1806,7 @@ fn establish_ssh_handle<'a>(
                 event_tx,
                 cancel,
                 remote_forwards,
+                agent_forward_allowed,
             )
             .await
             {
@@ -1616,11 +1824,21 @@ fn establish_ssh_handle<'a>(
                 }
             }
         } else {
-            let addr = (config.host.as_str(), config.port);
+            let host_unbracketed = config
+                .host
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(config.host.trim());
+            let addr = (host_unbracketed, config.port);
             let tcp = tokio::select! {
                 _ = cancel.cancelled() => return Ok(None),
-                res = tokio::net::TcpStream::connect(addr) => {
-                    res.map_err(|e| format!("SSH connection failed: {e}"))?
+                res = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(addr)) => {
+                    match res {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => return Err(format!("SSH connection failed: {e}")),
+                        Err(_) => return Err(format!("SSH connection timed out for {}:{}", config.host, config.port)),
+                    }
                 }
             };
             let _ = tcp.set_nodelay(true);
@@ -1632,6 +1850,7 @@ fn establish_ssh_handle<'a>(
                 event_tx,
                 cancel,
                 remote_forwards,
+                agent_forward_allowed,
             )
             .await?
             else {
@@ -1650,12 +1869,14 @@ async fn run_ssh_session(
     cancel: CancellationToken,
 ) -> Result<(), String> {
     let remote_forwards = Arc::new(Mutex::new(HashMap::new()));
+    let agent_forward_allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let Some((raw_handle, jump_handles)) = establish_ssh_handle(
         &config,
         &terminal,
         event_tx,
         &cancel,
         Arc::clone(&remote_forwards),
+        Arc::clone(&agent_forward_allowed),
         0,
     )
     .await?
@@ -1669,12 +1890,16 @@ async fn run_ssh_session(
             disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
             return Ok(());
         }
-        res = handle.channel_open_session() => {
+        res = tokio::time::timeout(Duration::from_secs(15), handle.channel_open_session()) => {
             match res {
-                Ok(ch) => ch,
-                Err(e) => {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(e)) => {
                     disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
                     return Err(format!("failed to open session channel: {e}"));
+                }
+                Err(_) => {
+                    disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+                    return Err("timed out opening session channel".to_string());
                 }
             }
         }
@@ -1685,20 +1910,60 @@ async fn run_ssh_session(
     } else {
         config.terminal_type.trim()
     };
-    channel
-        .request_pty(true, term_type, config.cols.max(2), config.rows.max(1), 0, 0, &[])
-        .await
-        .map_err(|e| format!("request_pty failed: {e}"))?;
-    if config.agent_forward {
-        if let Err(e) = channel.agent_forward(true).await {
-            let notice = format!("\r\n[Remox] SSH agent forwarding declined by server: {e}\r\n");
-            terminal.feed_bytes_async(notice.as_bytes()).await;
+    let pty_res = tokio::select! {
+        _ = cancel.cancelled() => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Ok(());
+        }
+        r = tokio::time::timeout(
+            Duration::from_secs(15),
+            channel.request_pty(true, term_type, config.cols.max(2), config.rows.max(1), 0, 0, &[]),
+        ) => r,
+    };
+    match pty_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Err(format!("request_pty failed: {e}"));
+        }
+        Err(_) => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Err("request_pty timed out".to_string());
         }
     }
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| format!("request_shell failed: {e}"))?;
+    if config.agent_forward {
+        match tokio::time::timeout(Duration::from_secs(10), channel.agent_forward(true)).await {
+            Ok(Ok(())) => {
+                agent_forward_allowed.store(true, Ordering::Release);
+            }
+            Ok(Err(e)) => {
+                let notice = format!("\r\n[Remox] SSH agent forwarding declined by server: {e}\r\n");
+                terminal.feed_bytes_async(notice.as_bytes()).await;
+            }
+            Err(_) => {
+                let notice = "\r\n[Remox] SSH agent forwarding request timed out.\r\n";
+                terminal.feed_bytes_async(notice.as_bytes()).await;
+            }
+        }
+    }
+    let shell_res = tokio::select! {
+        _ = cancel.cancelled() => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Ok(());
+        }
+        r = tokio::time::timeout(Duration::from_secs(15), channel.request_shell(true)) => r,
+    };
+    match shell_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Err(format!("request_shell failed: {e}"));
+        }
+        Err(_) => {
+            disconnect_ssh_handles_non_blocking(Some(Arc::clone(&handle)), jump_handles);
+            return Err("request_shell timed out".to_string());
+        }
+    }
 
     let initial_log_mode = config
         .log_mode
@@ -1727,6 +1992,11 @@ async fn run_ssh_session(
     let (sftp_ch_tx, mut sftp_ch_rx) =
         mpsc::unbounded_channel::<oneshot::Sender<Result<russh::Channel<client::Msg>, String>>>();
 
+    let (pty_write_tx, mut pty_write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    terminal.set_pty_write_sender(Some(pty_write_tx));
+    let mut outbound_queue: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut next_paste_at: Option<tokio::time::Instant> = None;
+
     let res: Result<(), String> = loop {
         let runner_timer = async {
             match post_login.next_deadline() {
@@ -1734,10 +2004,35 @@ async fn run_ssh_session(
                 None => std::future::pending::<()>().await,
             }
         };
+        let paste_timer = async {
+            match next_paste_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             _ = cancel.cancelled() => {
                 break Ok(());
+            }
+            Some(reply) = pty_write_rx.recv() => {
+                if let Err(e) = channel.data(&reply[..]).await {
+                    break Err(format!("failed to send PTY response: {e}"));
+                }
+            }
+            _ = paste_timer, if next_paste_at.is_some() => {
+                if let Some(chunk) = outbound_queue.pop_front() {
+                    if let Err(e) = channel.data(&chunk[..]).await {
+                        break Err(format!("failed to send SSH data: {e}"));
+                    }
+                    next_paste_at = if outbound_queue.is_empty() {
+                        None
+                    } else {
+                        Some(tokio::time::Instant::now() + Duration::from_millis(2))
+                    };
+                } else {
+                    next_paste_at = None;
+                }
             }
             _ = runner_timer => {
                 if let Some(payload) = post_login.on_timeout() {
@@ -1750,23 +2045,16 @@ async fn run_ssh_session(
                 match cmd {
                     Some(SshCommand::SendBytes(bytes)) => {
                         post_login.cancel();
-                        if bytes.len() <= 1024 {
+                        if bytes.len() <= 1024 && outbound_queue.is_empty() {
                             if let Err(e) = channel.data(&bytes[..]).await {
                                 break Err(format!("failed to send SSH data: {e}"));
                             }
                         } else {
-                            let mut failed = None;
-                            for (i, chunk) in bytes.chunks(1024).enumerate() {
-                                if i > 0 {
-                                    tokio::time::sleep(Duration::from_millis(2)).await;
-                                }
-                                if let Err(e) = channel.data(chunk).await {
-                                    failed = Some(format!("failed to send SSH data: {e}"));
-                                    break;
-                                }
+                            for chunk in bytes.chunks(1024) {
+                                outbound_queue.push_back(chunk.to_vec());
                             }
-                            if let Some(msg) = failed {
-                                break Err(msg);
+                            if next_paste_at.is_none() {
+                                next_paste_at = Some(tokio::time::Instant::now());
                             }
                         }
                     }
@@ -1824,6 +2112,7 @@ async fn run_ssh_session(
                         .await;
                         let rt_handle = tokio::runtime::Handle::current();
                         let sftp_ch_tx_clone = sftp_ch_tx.clone();
+                        let sftp_parent_cancel = cancel.clone();
                         match ch_res {
                             Ok(Ok(sftp_ch)) => {
                                 let mode_label = mode.display_label(&login_user);
@@ -1837,12 +2126,13 @@ async fn run_ssh_session(
                                                     format!("SFTP subsystem request failed: {e}")
                                                 })?;
                                             let stream = sftp_ch.into_stream();
-                                            Ok(SftpSessionHandle::from_stream(
+                                            Ok(SftpSessionHandle::from_stream_with_parent_cancel(
                                                 &rt_handle,
                                                 stream,
                                                 mode_label,
                                                 sftp_ev_tx,
                                                 None,
+                                                sftp_parent_cancel.clone(),
                                             ))
                                         }
                                         .await,
@@ -1890,6 +2180,10 @@ async fn run_ssh_session(
                         }
                     }
                     Some(SshCommand::ProbeDiskFree { remote_dir, reply }) => {
+                        if !is_safe_df_remote_dir(&remote_dir) {
+                            let _ = reply.send(None);
+                            continue;
+                        }
                         let ch_res = tokio::time::timeout(
                             Duration::from_secs(5),
                             handle.channel_open_session(),
@@ -1900,7 +2194,7 @@ async fn run_ssh_session(
                                 tokio::spawn(async move {
                                     let out = tokio::time::timeout(Duration::from_secs(4), async {
                                         let escaped = remote_dir.replace('\'', "'\"'\"'");
-                                        let cmd = format!("df -kP '{escaped}' 2>/dev/null | tail -n 1");
+                                        let cmd = format!("df -kP -- '{escaped}' 2>/dev/null | tail -n 1");
                                         if df_ch.exec(true, cmd.into_bytes()).await.is_err() {
                                             return None;
                                         }
@@ -1982,6 +2276,7 @@ async fn run_ssh_session(
         }
     };
 
+    terminal.set_pty_write_sender(None);
     for (tid, entry) in active_tunnels.drain() {
         stop_active_tunnel_entry(&tid, entry, &handle, &remote_forwards, event_tx).await;
     }
@@ -2107,6 +2402,42 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn verify_known_host_entry_flags_key_type_substitution() {
+        let entry = remox_core::known_host_entry("example.internal", 22);
+        let records = vec![KnownHostRecord {
+            entry: entry.clone(),
+            key_name: "ssh-ed25519".to_string(),
+            key_b64: "AAAAC3NzaC1lZDI1NTE5AAAAIPinnedTestKey".to_string(),
+        }];
+        let res = verify_known_host_entry(
+            "example.internal",
+            22,
+            "ssh-rsa",
+            "AAAAB3NzaC1yc2EAAAADAQABAAABSubKey",
+            &records,
+        );
+        assert!(
+            matches!(res, HostKeyCheck::Mismatch { .. }),
+            "substitusi tipe host key harus dianggap Mismatch, dapat: {res:?}"
+        );
+    }
+
+    #[test]
+    fn is_safe_df_remote_dir_rejects_shell_metachars() {
+        assert!(is_safe_df_remote_dir("/var/log/app"));
+        assert!(is_safe_df_remote_dir("/home/user/my dir"));
+        assert!(is_safe_df_remote_dir("/"));
+        assert!(!is_safe_df_remote_dir("."));
+        assert!(!is_safe_df_remote_dir("/tmp;id"));
+        assert!(!is_safe_df_remote_dir("/tmp|cat /etc/passwd"));
+        assert!(!is_safe_df_remote_dir("/tmp`id`"));
+        assert!(!is_safe_df_remote_dir("/tmp/$(id)"));
+        assert!(!is_safe_df_remote_dir("/tmp\nid"));
+        assert!(!is_safe_df_remote_dir("/tmp/'x'"));
+        assert!(!is_safe_df_remote_dir("/tmp/\"x\""));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn teardown_hanging_ssh_tcp_under_50ms() {
@@ -2498,7 +2829,7 @@ mod tests {
                         saw_mfa_prompt = true;
                         assert_eq!(prompts.len(), 1);
                         if let Some(tx) = responder.lock().unwrap().take() {
-                            let _ = tx.send(Some(vec!["654321".to_string()]));
+                            let _ = tx.send(Some(vec!["654321".to_string().into()]));
                         }
                     }
                     SshEvent::StateChanged(SshState::Connected) => return Ok(()),
