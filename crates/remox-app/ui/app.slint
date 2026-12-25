@@ -1546,11 +1546,12 @@ export component AppWindow inherits Window {
                 double-clicked => { root.window-toggle-maximize(); }
             }
 
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: root.is-macos ? 8px : 4px;
-                padding-top: 3px;
-                padding-bottom: 3px;
+            // Sisi kiri titlebar (traffic lights macOS + tombol navigasi utama)
+            tb-left := HorizontalLayout {
+                x: 8px;
+                y: 3px;
+                width: self.preferred-width;
+                height: parent.height - 6px;
                 spacing: 4px;
 
                 if root.is-macos : Rectangle {
@@ -1691,103 +1692,15 @@ export component AppWindow inherits Window {
                     hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
                     clicked => { root.open-command-palette(); }
                 }
+            }
 
-                Rectangle {
-                    horizontal-stretch: 1;
-                    min-width: 12px;
-                    background: transparent;
-                }
-
-                if root.tabs.length > 0 && root.toolbar-layout == "hud-top" : titlebar-hud := Rectangle {
-                    y: (parent.height - self.height) / 2;
-                    height: 32px;
-                    preferred-width: tb-hud-inner.preferred-width + 14px;
-                    horizontal-stretch: 0;
-                    border-radius: 16px;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    background: (Theme.light-mode ? Theme.surface : Theme.panel).transparentize(0.06);
-                    clip: true;
-
-                    // Cegah drag jendela tidak sengaja saat klik celah antar tombol di dalam pill HUD
-                    TouchArea { }
-
-                    tb-hud-inner := HorizontalLayout {
-                        padding-left: 7px;
-                        padding-right: 7px;
-                        spacing: 4px;
-                        alignment: center;
-
-                        if !root.toolbar-collapsed : SessionToolbarControls {
-                            show-host: false;
-                            is-macos: root.is-macos;
-                            active-tab-host: root.active-tab-host;
-                            active-tab-proto: root.active-tab-proto;
-                            active-tab-is-desktop: root.active-tab-is-desktop;
-                            active-tab-is-vnc: root.active-tab-is-vnc;
-                            active-tab-vnc-view-only: root.active-tab-vnc-view-only;
-                            vnc-scaling-mode: root.vnc-scaling-mode;
-                            rdp-smart-sizing: root.rdp-smart-sizing;
-                            active-tab-status-kind: root.active-tab-status-kind;
-                            active-tab-status-label: root.active-tab-status-label;
-                            active-tab-recording: root.active-tab-recording;
-                            active-tab-recording-label: root.active-tab-recording-label;
-                            sftp-open: root.sftp-open;
-                            split-active: root.split-active;
-                            split-pane-count: root.split-pane-count;
-                            split-popover-open: root.split-popover-open;
-                            broadcast-open: root.broadcast-open;
-                            broadcast-live-mode: root.broadcast-live-mode;
-                            broadcast-paused: root.broadcast-paused;
-                            broadcast-selected-count: root.broadcast-selected-count;
-                            find-open: root.find-open;
-                            settings-open: root.settings-open;
-                            focus-mode: root.focus-mode;
-                            toolbar-density: root.toolbar-density;
-                            status-expanded: root.status-pill-expanded;
-                            toggle-sftp-mode => { root.toggle-sftp-mode(); }
-                            toggle-split-view => { root.toggle-split-view(); }
-                            toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
-                            toggle-broadcast => { root.toggle-broadcast(); }
-                            toggle-find => { root.find-open = !root.find-open; }
-                            toggle-active-recording => { root.toggle-active-recording(); }
-                            toggle-settings => { root.settings-open = !root.settings-open; }
-                            toggle-vnc-view-only => { root.toggle-vnc-view-only(); }
-                            toggle-rdp-smart-sizing => { root.toggle-rdp-smart-sizing(); }
-                            open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
-                            reconnect-active-tab => { root.reconnect-active-tab(); }
-                            toggle-focus-mode => { root.toggle-focus-mode(); }
-                            toggle-status-expanded => { root.status-pill-expanded = !root.status-pill-expanded; }
-                            set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                        }
-
-                        if root.toolbar-collapsed : CompactStatusPill {
-                            y: (parent.height - self.height) / 2;
-                            status-kind: root.active-tab-status-kind;
-                            status-label: root.active-tab-status-label;
-                        }
-
-                        RemoxIconButton {
-                            y: (parent.height - self.height) / 2;
-                            width: 24px;
-                            height: 24px;
-                            bordered: true;
-                            icon: root.toolbar-collapsed
-                                ? @image-url("../assets/icons/chevron-down.svg")
-                                : @image-url("../assets/icons/arrow-up.svg");
-                            icon-size: 11px;
-                            tooltip: root.toolbar-collapsed ? "Expand toolbar HUD" : "Hide toolbar HUD";
-                            hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
-                            clicked => { root.toggle-toolbar-collapsed(); }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    min-width: 12px;
-                    background: transparent;
-                }
+            // Sisi kanan titlebar (tema, session details, dan kontrol jendela Windows)
+            tb-right := HorizontalLayout {
+                x: parent.width - self.width - (root.is-macos ? 8px : 4px);
+                y: 3px;
+                width: self.preferred-width;
+                height: parent.height - 6px;
+                spacing: 4px;
 
                 RemoxThemeToggle {
                     y: (parent.height - self.height) / 2;
@@ -1848,6 +1761,105 @@ export component AppWindow inherits Window {
                             mouse-cursor: pointer;
                             clicked => { root.window-close(); }
                         }
+                    }
+                }
+            }
+
+            // Pill HUD atas dipusatkan terhadap lebar jendela dan dibatasi di antara sisi kiri/kanan
+            if root.tabs.length > 0 && root.toolbar-layout == "hud-top" : titlebar-hud := Rectangle {
+                property <length> left-limit: tb-left.x + tb-left.width + 8px;
+                property <length> right-limit: tb-right.x - 8px;
+                property <length> avail-w: max(0px, self.right-limit - self.left-limit);
+                property <string> effective-density: (root.toolbar-density == "icon-only" || self.avail-w < 460px)
+                    ? "icon-only"
+                    : (root.toolbar-density == "adaptive" || self.avail-w < 660px)
+                        ? "adaptive"
+                        : "full";
+
+                width: min(tb-hud-inner.preferred-width + 14px, self.avail-w);
+                height: 32px;
+                x: clamp((parent.width - self.width) / 2, self.left-limit, max(self.left-limit, self.right-limit - self.width));
+                y: (parent.height - self.height) / 2;
+                border-radius: 16px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: (Theme.light-mode ? Theme.surface : Theme.panel).transparentize(0.06);
+                clip: true;
+
+                // Cegah drag jendela tidak sengaja saat klik celah antar tombol di dalam pill HUD
+                TouchArea { }
+
+                tb-hud-inner := HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 4px;
+                    alignment: center;
+
+                    if !root.toolbar-collapsed : SessionToolbarControls {
+                        show-host: false;
+                        is-macos: root.is-macos;
+                        active-tab-host: root.active-tab-host;
+                        active-tab-proto: root.active-tab-proto;
+                        active-tab-is-desktop: root.active-tab-is-desktop;
+                        active-tab-is-vnc: root.active-tab-is-vnc;
+                        active-tab-vnc-view-only: root.active-tab-vnc-view-only;
+                        vnc-scaling-mode: root.vnc-scaling-mode;
+                        rdp-smart-sizing: root.rdp-smart-sizing;
+                        active-tab-status-kind: root.active-tab-status-kind;
+                        active-tab-status-label: root.active-tab-status-label;
+                        active-tab-recording: root.active-tab-recording;
+                        active-tab-recording-label: root.active-tab-recording-label;
+                        sftp-open: root.sftp-open;
+                        split-active: root.split-active;
+                        split-pane-count: root.split-pane-count;
+                        split-popover-open: root.split-popover-open;
+                        broadcast-open: root.broadcast-open;
+                        broadcast-live-mode: root.broadcast-live-mode;
+                        broadcast-paused: root.broadcast-paused;
+                        broadcast-selected-count: root.broadcast-selected-count;
+                        find-open: root.find-open;
+                        settings-open: root.settings-open;
+                        focus-mode: root.focus-mode;
+                        toolbar-density: titlebar-hud.effective-density;
+                        status-expanded: root.status-pill-expanded;
+                        toggle-sftp-mode => { root.toggle-sftp-mode(); }
+                        toggle-split-view => { root.toggle-split-view(); }
+                        toggle-split-popover => { root.split-popover-open = !root.split-popover-open; }
+                        toggle-broadcast => { root.toggle-broadcast(); }
+                        toggle-find => { root.find-open = !root.find-open; }
+                        toggle-active-recording => { root.toggle-active-recording(); }
+                        toggle-settings => { root.settings-open = !root.settings-open; }
+                        toggle-vnc-view-only => { root.toggle-vnc-view-only(); }
+                        toggle-rdp-smart-sizing => { root.toggle-rdp-smart-sizing(); }
+                        open-rdp-keys-menu(mx, my) => { root.open-rdp-keys-menu(mx, my); }
+                        reconnect-active-tab => { root.reconnect-active-tab(); }
+                        toggle-focus-mode => { root.toggle-focus-mode(); }
+                        toggle-status-expanded => { root.status-pill-expanded = !root.status-pill-expanded; }
+                        set-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                    }
+
+                    if root.toolbar-collapsed : CompactStatusPill {
+                        y: (parent.height - self.height) / 2;
+                        status-kind: root.active-tab-status-kind;
+                        status-label: root.active-tab-status-label;
+                    }
+
+                    RemoxIconButton {
+                        y: (parent.height - self.height) / 2;
+                        width: 24px;
+                        height: 24px;
+                        bordered: true;
+                        icon: root.toolbar-collapsed
+                            ? @image-url("../assets/icons/chevron-down.svg")
+                            : @image-url("../assets/icons/arrow-up.svg");
+                        icon-size: 11px;
+                        tooltip: root.toolbar-collapsed ? "Expand toolbar HUD" : "Hide toolbar HUD";
+                        hover-tip(s, t, tx, ty) => { root.set-tip(s, t, tx, ty); }
+                        clicked => { root.toggle-toolbar-collapsed(); }
                     }
                 }
             }
