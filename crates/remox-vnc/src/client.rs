@@ -704,6 +704,27 @@ mod tests {
     }
 
     #[test]
+    fn vnc_clipboard_line_endings_normalize_cleanly() {
+        use crate::rfb::CLIENT_MSG_CLIENT_CUT_TEXT;
+        use flate2::read::ZlibDecoder;
+        use std::io::Read as _;
+
+        let pkt = encode_client_cut_text("a\r\nb\rc\nd");
+        assert_eq!(pkt[0], CLIENT_MSG_CLIENT_CUT_TEXT);
+        let len = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]) as usize;
+        assert_eq!(&pkt[8..8 + len], b"a\nb\nc\nd");
+
+        let ext = encode_extended_clipboard_provide_text("a\r\nb\rc\nd").unwrap();
+        // Header RFB ExtendedClipboard: 1 (type) + 3 (pad) + 4 (neg len) + 4 (flags) = 12 byte.
+        let mut dec = ZlibDecoder::new(&ext[12..]);
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).unwrap();
+        let payload_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let payload = &raw[4..4 + payload_len - 1];
+        assert_eq!(payload, b"a\r\nb\r\nc\r\nd");
+    }
+
+    #[test]
     fn rfb_decoders_raw_copyrect_hextile_zlib_zrle_and_keysym() {
         let mut st = RfbClientState::new(8, 8).unwrap();
         let mut raw = vec![0u8; 4 * 4 * 4];

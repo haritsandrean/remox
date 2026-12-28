@@ -1213,7 +1213,10 @@ pub async fn read_and_process_server_message(
                         let end = pos.saturating_add(sz).min(raw.len());
                         if (1 << bit) == EXT_CLIP_FORMAT_TEXT {
                             let s = String::from_utf8_lossy(&raw[pos..end]).to_string();
-                            let trimmed = s.trim_end_matches('\0').replace("\r\n", "\n");
+                            let trimmed = s
+                                .trim_end_matches('\0')
+                                .replace("\r\n", "\n")
+                                .replace('\r', "\n");
                             text_out = Some(trimmed);
                         }
                         pos = end;
@@ -1246,7 +1249,9 @@ pub async fn read_and_process_server_message(
                 Ok(s) => s.to_string(),
                 Err(_) => buf.iter().map(|&b| char::from(b)).collect(),
             };
-            Ok(ServerMessageOutcome::ClipboardText(txt.replace("\r\n", "\n")))
+            Ok(ServerMessageOutcome::ClipboardText(
+                txt.replace("\r\n", "\n").replace('\r', "\n"),
+            ))
         }
         SERVER_MSG_END_CONTINUOUS_UPDATES => {
             let first_time = !state.supports_continuous_updates;
@@ -1334,7 +1339,9 @@ pub fn encode_pointer_event(button_mask: u8, x: u16, y: u16) -> [u8; 6] {
 }
 
 pub fn encode_client_cut_text(text: &str) -> Vec<u8> {
-    let bytes: Vec<u8> = text
+    // Sesuai RFC 6143 §7.5.6, pemisah baris pada ClientCutText menggunakan LF tunggal.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let bytes: Vec<u8> = normalized
         .chars()
         .map(|c| {
             let cp = c as u32;
@@ -1448,7 +1455,10 @@ pub fn encode_extended_clipboard_action(action: u32, formats: u32) -> Vec<u8> {
 }
 
 pub fn encode_extended_clipboard_provide_text(text: &str) -> Result<Vec<u8>, String> {
-    let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n");
     let mut raw = Vec::with_capacity(4 + normalized.len() + 1);
     let byte_len = normalized.len() + 1;
     raw.extend_from_slice(&(byte_len as u32).to_be_bytes());

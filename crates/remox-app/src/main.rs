@@ -782,6 +782,7 @@ struct AppState {
     window_focused: bool,
     tick_interval_ms: u64,
     sftp_transfers_last_sync: Instant,
+    last_clipboard_poll_at: Instant,
     quit_confirmed: bool,
     broadcast: BroadcastState,
     split: SplitState,
@@ -1032,6 +1033,7 @@ fn init_app_runtime(
         window_focused: true,
         tick_interval_ms: 16,
         sftp_transfers_last_sync: Instant::now() - Duration::from_secs(1),
+        last_clipboard_poll_at: Instant::now(),
         quit_confirmed: false,
         broadcast: BroadcastState::default(),
         split: SplitState::default(),
@@ -5631,6 +5633,12 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
                                 rdp.reconnect_attempts = 0;
                                 rdp.next_reconnect_at = None;
                                 rdp.last_error.clear();
+                                rdp.last_clipboard_seq = 0;
+                                rdp.last_sent_clipboard.clear();
+                                rdp.last_sent_files.clear();
+                                if active_is_this_tab && tab.session.rdp_clipboard {
+                                    sync_active_desktop_clip = true;
+                                }
                             }
                             RdpState::Disconnected | RdpState::Failed => {
                                 if rdp.ever_connected && !rdp.reconnect_blocked {
@@ -5896,6 +5904,31 @@ fn on_ui_frame_tick(app: &AppWindow, s: &mut AppState) {
     }
     for (host, netbios_name) in rdp_resolved_names {
         let _ = s.store.record_rdp_server_name(&host, &netbios_name);
+    }
+    if now.duration_since(s.last_clipboard_poll_at) >= Duration::from_millis(250) {
+        s.last_clipboard_poll_at = now;
+        if !sync_active_desktop_clip {
+            let active_clip_prev = s.active_tab_idx.and_then(|idx| match s.tabs.get(idx) {
+                Some(TabRuntime {
+                    session,
+                    status_kind: 2, // Connected
+                    backend: TabBackend::Rdp(rdp),
+                    ..
+                }) if session.rdp_clipboard => Some(rdp.last_clipboard_seq),
+                Some(TabRuntime {
+                    status_kind: 2, // Connected
+                    backend: TabBackend::Vnc(vnc),
+                    ..
+                }) if vnc.enable_clipboard && !vnc.view_only => Some(vnc.last_clipboard_seq),
+                _ => None,
+            });
+            if let Some(prev_seq) = active_clip_prev {
+                let seq = s.clipboard.sequence_number();
+                if seq != 0 && seq != prev_seq {
+                    sync_active_desktop_clip = true;
+                }
+            }
+        }
     }
     if sync_active_desktop_clip {
         sync_clipboard_to_active_rdp(s, false);
@@ -8255,15 +8288,23 @@ fn sync_clipboard_to_active_rdp(s: &mut AppState, force: bool) -> bool {
     if !force && seq != 0 && seq == prev_seq {
         return false;
     }
-    let Ok(Some(content)) = s.clipboard.get_content() else {
-        if seq != 0 {
-            match s.tabs.get_mut(idx).map(|t| &mut t.backend) {
-                Some(TabBackend::Rdp(rdp)) => rdp.last_clipboard_seq = seq,
-                Some(TabBackend::Vnc(vnc)) => vnc.last_clipboard_seq = seq,
-                _ => {}
+    let content = match s.clipboard.get_content() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            // Clipboard sah tidak berisi teks/berkas (mis. gambar); catat seq agar tidak berulang.
+            if seq != 0 {
+                match s.tabs.get_mut(idx).map(|t| &mut t.backend) {
+                    Some(TabBackend::Rdp(rdp)) => rdp.last_clipboard_seq = seq,
+                    Some(TabBackend::Vnc(vnc)) => vnc.last_clipboard_seq = seq,
+                    _ => {}
+                }
             }
+            return false;
         }
-        return false;
+        Err(_) => {
+            // Clipboard sedang terkunci/sibuk: jangan catat last_clipboard_seq agar otomatis dicoba ulang.
+            return false;
+        }
     };
     match s.tabs.get_mut(idx).map(|t| &mut t.backend) {
         Some(TabBackend::Rdp(rdp)) if !is_vnc => {

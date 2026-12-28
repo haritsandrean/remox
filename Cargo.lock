@@ -5444,6 +5444,8 @@ name = "remox-platform"
 version = "0.4.8"
 dependencies = [
  "arboard",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",

@@ -810,7 +810,7 @@ enum ClipAction {
     InitFormatList,
     InitiateTextCopy,
     InitiateFileCopy,
-    RetryFileCopy,
+    RetryCopy,
     FormatListAck(bool),
     RequestRemoteText(ClipboardFormatId),
     RequestRemoteFileList(ClipboardFormatId),
@@ -843,6 +843,14 @@ struct RemoxCliprdrBackend {
 
 impl_as_any!(RemoxCliprdrBackend);
 
+/// Normalkan seluruh pemisah baris (`\r\n`, `\r`, `\n`) menjadi CRLF tunggal (`\r\n`)
+/// agar clipboard lokal Windows/macOS/Linux tidak menghasilkan baris kosong ganda (`\r\r\n`) di RDP.
+pub fn normalize_clipboard_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
 /// Dekode payload clipboard teks RDP (`CF_UNICODETEXT` UTF-16LE atau `CF_TEXT` UTF-8 lossy).
 pub fn decode_cliprdr_text(fmt: ClipboardFormatId, data: &[u8]) -> Option<String> {
     let raw = if fmt == ClipboardFormatId::CF_UNICODETEXT {
@@ -859,7 +867,7 @@ pub fn decode_cliprdr_text(fmt: ClipboardFormatId, data: &[u8]) -> Option<String
         let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
         String::from_utf8_lossy(&data[..end]).into_owned()
     };
-    Some(raw.replace("\r\n", "\n"))
+    Some(raw.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 impl CliprdrBackend for RemoxCliprdrBackend {
@@ -2345,8 +2353,8 @@ async fn run_rdp_session(
     clip_timeout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut rdpdr_poll_tick = tokio::time::interval(Duration::from_millis(25));
     rdpdr_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut file_retry_at: Option<tokio::time::Instant> = None;
-    let mut file_copy_retries: u8 = 0;
+    let mut clip_retry_at: Option<tokio::time::Instant> = None;
+    let mut clip_copy_retries: u8 = 0;
     let mut batch_seq: u64 = 0;
     let mut next_stream_id: u32 = 1;
     let mut pending_large_remote_files: Option<(Vec<FileDescriptor>, Option<u32>)> = None;
@@ -2402,12 +2410,12 @@ async fn run_rdp_session(
                 }
             }
             _ = async {
-                if let Some(dl) = file_retry_at {
+                if let Some(dl) = clip_retry_at {
                     tokio::time::sleep_until(dl).await;
                 }
-            }, if config.enable_clipboard && file_retry_at.is_some() => {
-                file_retry_at = None;
-                let _ = clip_tx.send(ClipAction::RetryFileCopy);
+            }, if config.enable_clipboard && clip_retry_at.is_some() => {
+                clip_retry_at = None;
+                let _ = clip_tx.send(ClipAction::RetryCopy);
             }
             Some(()) = dc_ready_rx.recv() => {
                 if let Some((w, h, s)) = pending_resize.take() {
@@ -2552,6 +2560,7 @@ async fn run_rdp_session(
                     }
                     Some(RdpCommand::ClipboardText(txt)) => {
                         if config.enable_clipboard {
+                            let has_text = !txt.is_empty();
                             if let Ok(mut guard) = local_clip_text.lock() {
                                 *guard = txt;
                             }
@@ -2561,15 +2570,30 @@ async fn run_rdp_session(
                             if let Ok(mut guard) = local_clip_kind.lock() {
                                 *guard = LocalClipKind::Text;
                             }
-                            file_retry_at = None;
-                            file_copy_retries = 0;
-                            let _ = clip_tx.send(ClipAction::InitiateTextCopy);
+                            clip_retry_at = None;
+                            clip_copy_retries = 0;
+                            // Kirim FormatList langsung agar tidak tertinggal di belakang input Ctrl+V/klik kanan berikutnya.
+                            if has_text {
+                                if let Some(msgs) = active_stage
+                                    .get_svc_processor_mut::<CliprdrClient>()
+                                    .filter(|clip| clip.is_ready())
+                                    .and_then(|clip| {
+                                        clip.initiate_copy(&[
+                                            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+                                            ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+                                        ])
+                                        .ok()
+                                    })
+                                {
+                                    flush_svc_messages(&mut active_stage, &mut writer, msgs, "CLIPRDR").await?;
+                                }
+                            }
                         }
                     }
                     Some(RdpCommand::ClipboardFiles(paths)) => {
                         if config.enable_clipboard && !paths.is_empty() {
-                            file_retry_at = None;
-                            file_copy_retries = 0;
+                            clip_retry_at = None;
+                            clip_copy_retries = 0;
                             let local_files_bg = Arc::clone(&local_clip_files);
                             let local_text_bg = Arc::clone(&local_clip_text);
                             let local_kind_bg = Arc::clone(&local_clip_kind);
@@ -2651,17 +2675,26 @@ async fn run_rdp_session(
                             .and_then(|clip| clip.initiate_copy(formats).ok())
                     }
                     ClipAction::InitiateTextCopy => {
-                        active_stage
-                            .get_svc_processor_mut::<CliprdrClient>()
-                            .and_then(|clip| {
-                                clip.initiate_copy(&[
-                                    ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
-                                    ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
-                                ])
-                                .ok()
-                            })
+                        let has_text = local_clip_text
+                            .lock()
+                            .map(|g| !g.is_empty())
+                            .unwrap_or(false);
+                        if !has_text {
+                            None
+                        } else {
+                            active_stage
+                                .get_svc_processor_mut::<CliprdrClient>()
+                                .filter(|clip| clip.is_ready())
+                                .and_then(|clip| {
+                                    clip.initiate_copy(&[
+                                        ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+                                        ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+                                    ])
+                                    .ok()
+                                })
+                        }
                     }
-                    ClipAction::InitiateFileCopy | ClipAction::RetryFileCopy => {
+                    ClipAction::InitiateFileCopy => {
                         let descriptors: Vec<FileDescriptor> = local_clip_files
                             .lock()
                             .map(|g| g.iter().map(|e| e.descriptor.clone()).collect())
@@ -2675,22 +2708,81 @@ async fn run_rdp_session(
                                 .and_then(|clip| clip.initiate_file_copy(descriptors).ok())
                         }
                     }
+                    ClipAction::RetryCopy => {
+                        let kind = local_clip_kind
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or(LocalClipKind::None);
+                        match kind {
+                            LocalClipKind::Text => {
+                                let has_text = local_clip_text
+                                    .lock()
+                                    .map(|g| !g.is_empty())
+                                    .unwrap_or(false);
+                                if !has_text {
+                                    None
+                                } else {
+                                    active_stage
+                                        .get_svc_processor_mut::<CliprdrClient>()
+                                        .filter(|clip| clip.is_ready())
+                                        .and_then(|clip| {
+                                            clip.initiate_copy(&[
+                                                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+                                                ClipboardFormat::new(ClipboardFormatId::CF_TEXT),
+                                            ])
+                                            .ok()
+                                        })
+                                }
+                            }
+                            LocalClipKind::Files => {
+                                let descriptors: Vec<FileDescriptor> = local_clip_files
+                                    .lock()
+                                    .map(|g| g.iter().map(|e| e.descriptor.clone()).collect())
+                                    .unwrap_or_default();
+                                if descriptors.is_empty() {
+                                    None
+                                } else {
+                                    active_stage
+                                        .get_svc_processor_mut::<CliprdrClient>()
+                                        .filter(|clip| clip.is_ready())
+                                        .and_then(|clip| clip.initiate_file_copy(descriptors).ok())
+                                }
+                            }
+                            LocalClipKind::None => None,
+                        }
+                    }
                     ClipAction::FormatListAck(ok) => {
                         if ok {
-                            file_copy_retries = 0;
-                            file_retry_at = None;
-                        } else {
-                            let is_files = local_clip_kind
+                            clip_copy_retries = 0;
+                            clip_retry_at = None;
+                        } else if clip_copy_retries < 2 {
+                            let kind = local_clip_kind
                                 .lock()
-                                .map(|g| *g == LocalClipKind::Files)
-                                .unwrap_or(false);
-                            let has_files = local_clip_files
-                                .lock()
-                                .map(|g| !g.is_empty())
-                                .unwrap_or(false);
-                            if is_files && has_files && file_copy_retries == 0 {
-                                file_copy_retries = 1;
-                                file_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                                .map(|g| *g)
+                                .unwrap_or(LocalClipKind::None);
+                            let retry_delay_ms = match kind {
+                                LocalClipKind::Text => {
+                                    let has_text = local_clip_text
+                                        .lock()
+                                        .map(|g| !g.is_empty())
+                                        .unwrap_or(false);
+                                    if has_text { Some(150u64) } else { None }
+                                }
+                                LocalClipKind::Files => {
+                                    let has_files = local_clip_files
+                                        .lock()
+                                        .map(|g| !g.is_empty())
+                                        .unwrap_or(false);
+                                    if has_files { Some(250u64) } else { None }
+                                }
+                                LocalClipKind::None => None,
+                            };
+                            if let Some(base_ms) = retry_delay_ms {
+                                clip_copy_retries += 1;
+                                clip_retry_at = Some(
+                                    tokio::time::Instant::now()
+                                        + Duration::from_millis(base_ms * u64::from(clip_copy_retries)),
+                                );
                             }
                         }
                         None
@@ -2715,12 +2807,15 @@ async fn run_rdp_session(
                             .unwrap_or_default();
                         let resp = if txt.is_empty() {
                             OwnedFormatDataResponse::new_error()
-                        } else if fmt_id == ClipboardFormatId::CF_UNICODETEXT {
-                            OwnedFormatDataResponse::new_unicode_string(&txt.replace('\n', "\r\n"))
-                        } else if fmt_id == ClipboardFormatId::CF_TEXT {
-                            OwnedFormatDataResponse::new_string(&txt.replace('\n', "\r\n"))
                         } else {
-                            OwnedFormatDataResponse::new_error()
+                            let crlf = normalize_clipboard_crlf(&txt);
+                            if fmt_id == ClipboardFormatId::CF_UNICODETEXT {
+                                OwnedFormatDataResponse::new_unicode_string(&crlf)
+                            } else if fmt_id == ClipboardFormatId::CF_TEXT {
+                                OwnedFormatDataResponse::new_string(&crlf)
+                            } else {
+                                OwnedFormatDataResponse::new_error()
+                            }
                         };
                         active_stage
                             .get_svc_processor_mut::<CliprdrClient>()
@@ -3289,18 +3384,28 @@ mod tests {
             assert!(!ironrdp_core::encode_vec(&pdu).unwrap().is_empty());
         }
 
-        let utf16: Vec<u8> = "hello\r\nremox\0"
+        let utf16: Vec<u8> = "hello\r\nremox\rline\0"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert_eq!(
             decode_cliprdr_text(ClipboardFormatId::CF_UNICODETEXT, &utf16).as_deref(),
-            Some("hello\nremox")
+            Some("hello\nremox\nline")
         );
         assert_eq!(
-            decode_cliprdr_text(ClipboardFormatId::CF_TEXT, b"ascii\r\ntext\0").as_deref(),
-            Some("ascii\ntext")
+            decode_cliprdr_text(ClipboardFormatId::CF_TEXT, b"ascii\r\ntext\rline\0").as_deref(),
+            Some("ascii\ntext\nline")
         );
+
+        assert_eq!(normalize_clipboard_crlf(""), "");
+        assert_eq!(normalize_clipboard_crlf("a\nb\nc"), "a\r\nb\r\nc");
+        assert_eq!(normalize_clipboard_crlf("a\r\nb\r\nc"), "a\r\nb\r\nc");
+        assert_eq!(normalize_clipboard_crlf("a\rb\rc"), "a\r\nb\r\nc");
+        let mixed = "a\r\nb\nc\rd\r\n\r\ne";
+        let once = normalize_clipboard_crlf(mixed);
+        assert_eq!(once, "a\r\nb\r\nc\r\nd\r\n\r\ne");
+        assert!(!once.contains("\r\r\n"));
+        assert_eq!(normalize_clipboard_crlf(&once), once);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

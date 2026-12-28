@@ -29,6 +29,13 @@ pub enum ClipboardError {
     Unavailable(String),
 }
 
+/// Petakan `NSPasteboard.changeCount` macOS ke nomor urut non-nol (`1..=u32::MAX`)
+/// agar nilai `0` tetap menandakan counter tidak tersedia.
+pub fn map_macos_change_count_to_seq(count: i64) -> u32 {
+    let rem = count.rem_euclid(i64::from(u32::MAX)) as u32;
+    rem + 1
+}
+
 /// Layanan clipboard OS yang aman terhadap lock sesaat di Windows.
 pub struct ClipboardService {
     max_attempts: usize,
@@ -64,13 +71,28 @@ impl ClipboardService {
         })
     }
 
-    /// Nomor urut perubahan clipboard Windows (0 pada non-Windows atau bila belum tersedia).
+    /// Nomor urut perubahan clipboard OS (Windows `GetClipboardSequenceNumber`, macOS `NSPasteboard.changeCount`, atau `0` jika tidak tersedia).
     pub fn sequence_number(&self) -> u32 {
         #[cfg(windows)]
         {
             unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::{
+                msg_send,
+                rc::{autoreleasepool, Retained},
+                ClassType,
+            };
+            use objc2_app_kit::NSPasteboard;
+            autoreleasepool(|_| {
+                let pb: Option<Retained<NSPasteboard>> =
+                    unsafe { msg_send![NSPasteboard::class(), generalPasteboard] };
+                pb.map(|p| map_macos_change_count_to_seq(p.changeCount() as i64))
+                    .unwrap_or(0)
+            })
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         {
             0
         }
@@ -366,7 +388,10 @@ fn set_windows_clipboard_files_once(paths: &[PathBuf]) -> Result<(), ClipboardEr
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_dropfiles, encode_dropfiles_wide, retry_op, ClipboardError};
+    use super::{
+        decode_dropfiles, encode_dropfiles_wide, map_macos_change_count_to_seq, retry_op,
+        ClipboardError,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -415,5 +440,21 @@ mod tests {
             decode_dropfiles(&ansi),
             vec![PathBuf::from(r"C:\Temp\a.txt"), PathBuf::from(r"C:\Temp\b.bin")]
         );
+    }
+
+    #[test]
+    fn macos_change_count_maps_to_nonzero_wrapping_sequence() {
+        assert_eq!(map_macos_change_count_to_seq(0), 1);
+        assert_eq!(map_macos_change_count_to_seq(1), 2);
+        assert_eq!(map_macos_change_count_to_seq(42), 43);
+        let max_u32 = i64::from(u32::MAX);
+        assert_eq!(map_macos_change_count_to_seq(max_u32 - 1), u32::MAX);
+        assert_eq!(map_macos_change_count_to_seq(max_u32), 1);
+        assert_eq!(map_macos_change_count_to_seq(max_u32 + 1), 2);
+        assert_eq!(map_macos_change_count_to_seq(-1), u32::MAX);
+        assert_eq!(map_macos_change_count_to_seq(-2), u32::MAX - 1);
+        for val in [-100i64, -1, 0, 1, 100, max_u32 - 1, max_u32, max_u32 + 5] {
+            assert_ne!(map_macos_change_count_to_seq(val), 0);
+        }
     }
 }
