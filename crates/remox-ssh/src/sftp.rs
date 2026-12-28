@@ -46,6 +46,7 @@ const ATTR_EXTENDED: u32 = 0x8000_0000;
 const SSH_FX_OK: u32 = 0;
 const SSH_FX_EOF: u32 = 1;
 const SSH_FX_NO_SUCH_FILE: u32 = 2;
+const SSH_FX_PERMISSION_DENIED: u32 = 3;
 
 const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -1341,15 +1342,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
             .await
             .map_err(|e| format!("Cannot open {}: {e}", local_path.display()))?;
 
-        let open_id = self.alloc_id();
-        let mut body = Vec::new();
-        body.extend_from_slice(&open_id.to_be_bytes());
-        put_string(&mut body, remote_path.as_bytes());
-        body.extend_from_slice(&(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC).to_be_bytes());
-        body.extend_from_slice(&0u32.to_be_bytes());
-        self.write_packet(SSH_FXP_OPEN, &body).await?;
-
-        let handle = self.read_handle(open_id).await?;
+        let handle = self.open_for_write_truncate(remote_path).await?;
         let mut offset = 0u64;
         let mut acked = 0u64;
         let mut eof = false;
@@ -1835,16 +1828,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
         self.write_file_direct(remote_path, data).await
     }
 
-    async fn write_file_direct(&mut self, remote_path: &str, data: &[u8]) -> Result<u64, String> {
+    async fn try_open_with_flags(
+        &mut self,
+        remote_path: &str,
+        flags: u32,
+    ) -> Result<Vec<u8>, (Option<u32>, String)> {
         let open_id = self.alloc_id();
         let mut body = Vec::new();
         body.extend_from_slice(&open_id.to_be_bytes());
         put_string(&mut body, remote_path.as_bytes());
-        body.extend_from_slice(&(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC).to_be_bytes());
+        body.extend_from_slice(&flags.to_be_bytes());
         body.extend_from_slice(&0u32.to_be_bytes());
-        self.write_packet(SSH_FXP_OPEN, &body).await?;
+        self.write_packet(SSH_FXP_OPEN, &body)
+            .await
+            .map_err(|e| (None, e))?;
+        self.read_handle_with_code(open_id).await
+    }
 
-        let handle = self.read_handle(open_id).await?;
+    async fn open_for_write_truncate(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
+        match self
+            .try_open_with_flags(remote_path, SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC)
+            .await
+        {
+            Ok(h) => Ok(h),
+            Err((Some(SSH_FX_PERMISSION_DENIED), first_err)) => {
+                // Di Linux dengan fs.protected_regular=1/2 (mis. /tmp pada Ubuntu),
+                // kernel menolak O_CREAT milik root bila berkas lama dimiliki user lain.
+                // Coba ulang sekali tanpa SSH_FXF_CREAT agar penimpaan tetap berhasil
+                // tanpa mengubah kepemilikan/inode berkas asli.
+                match self
+                    .try_open_with_flags(remote_path, SSH_FXF_WRITE | SSH_FXF_TRUNC)
+                    .await
+                {
+                    Ok(h) => Ok(h),
+                    Err(_) => Err(first_err),
+                }
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    async fn write_file_direct(&mut self, remote_path: &str, data: &[u8]) -> Result<u64, String> {
+        let handle = self.open_for_write_truncate(remote_path).await?;
         let res: Result<u64, String> = async {
             let mut offset = 0u64;
             for chunk in data.chunks(CHUNK_BYTES) {
@@ -1867,16 +1892,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SftpClient<S> {
     }
 
     async fn read_handle(&mut self, expected_id: u32) -> Result<Vec<u8>, String> {
-        let (ptype, payload) = self.read_packet().await?;
+        self.read_handle_with_code(expected_id)
+            .await
+            .map_err(|(_, msg)| msg)
+    }
+
+    async fn read_handle_with_code(
+        &mut self,
+        expected_id: u32,
+    ) -> Result<Vec<u8>, (Option<u32>, String)> {
+        let (ptype, payload) = self.read_packet().await.map_err(|e| (None, e))?;
         let mut cur = PacketReader::new(&payload);
-        let resp_id = cur.read_u32()?;
+        let resp_id = cur.read_u32().map_err(|e| (None, e))?;
         if resp_id != expected_id {
-            return Err("Mismatched SFTP handle response id.".to_string());
+            return Err((None, "Mismatched SFTP handle response id.".to_string()));
         }
         match ptype {
-            SSH_FXP_HANDLE => cur.read_bytes(),
-            SSH_FXP_STATUS => Err(parse_status_error(&mut cur)?.1),
-            other => Err(format!("Unexpected SFTP OPEN response {other}.")),
+            SSH_FXP_HANDLE => cur.read_bytes().map_err(|e| (None, e)),
+            SSH_FXP_STATUS => {
+                let (code, msg) = parse_status_error(&mut cur).map_err(|e| (None, e))?;
+                Err((Some(code), msg))
+            }
+            other => Err((None, format!("Unexpected SFTP OPEN response {other}."))),
         }
     }
 
@@ -2665,5 +2702,150 @@ mod tests {
         assert!(bin_err.contains("Binary"), "unexpected err: {bin_err}");
         let utf8_err = validate_text_file_bytes(&[0xFF, 0xFE, 0xFD]).unwrap_err();
         assert!(utf8_err.contains("UTF-8"), "unexpected err: {utf8_err}");
+    }
+
+    #[tokio::test]
+    async fn upload_retries_without_creat_on_protected_regular_permission_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_file = dir.path().join("alert.yaml");
+        let payload_bytes = b"groups:\n  - name: test-alert\n";
+        std::fs::write(&local_file, payload_bytes).unwrap();
+
+        // Kasus 1: Server menolak OPEN dengan SSH_FXF_CREAT (simulasi fs.protected_regular),
+        // lalu menerima retry SSH_FXF_WRITE | SSH_FXF_TRUNC tanpa SSH_FXF_CREAT.
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let srv1 = tokio::spawn(async move {
+            let (t, p) = read_raw_packet(&mut server_io).await.unwrap();
+            assert_eq!(t, SSH_FXP_INIT);
+            let mut vbody = Vec::new();
+            vbody.extend_from_slice(&3u32.to_be_bytes());
+            let mut vpkt = Vec::new();
+            vpkt.extend_from_slice(&((1 + vbody.len()) as u32).to_be_bytes());
+            vpkt.push(SSH_FXP_VERSION);
+            vpkt.extend_from_slice(&vbody);
+            server_io.write_all(&vpkt).await.unwrap();
+            let _ = p;
+
+            let mut received = Vec::new();
+            let mut seen_flags = Vec::new();
+            while let Ok((ptype, payload)) = read_raw_packet(&mut server_io).await {
+                let mut cur = PacketReader::new(&payload);
+                let id = cur.read_u32().unwrap();
+                let mut rtype = SSH_FXP_STATUS;
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&id.to_be_bytes());
+                match ptype {
+                    SSH_FXP_OPEN => {
+                        let _path = cur.read_string().unwrap();
+                        let flags = cur.read_u32().unwrap();
+                        seen_flags.push(flags);
+                        if (flags & SSH_FXF_CREAT) != 0 {
+                            resp.extend_from_slice(&SSH_FX_PERMISSION_DENIED.to_be_bytes());
+                            put_string(&mut resp, b"Permission denied");
+                            put_string(&mut resp, b"en");
+                        } else {
+                            rtype = SSH_FXP_HANDLE;
+                            put_string(&mut resp, b"fh-retry");
+                        }
+                    }
+                    SSH_FXP_WRITE => {
+                        let _h = cur.read_bytes().unwrap();
+                        let _off = cur.read_u64().unwrap();
+                        let data = cur.read_bytes().unwrap();
+                        received.extend_from_slice(&data);
+                        resp.extend_from_slice(&SSH_FX_OK.to_be_bytes());
+                        put_string(&mut resp, b"ok");
+                        put_string(&mut resp, b"en");
+                    }
+                    SSH_FXP_CLOSE => {
+                        resp.extend_from_slice(&SSH_FX_OK.to_be_bytes());
+                        put_string(&mut resp, b"ok");
+                        put_string(&mut resp, b"en");
+                    }
+                    other => panic!("unexpected packet type {other}"),
+                }
+                let mut pkt = Vec::new();
+                pkt.extend_from_slice(&((1 + resp.len()) as u32).to_be_bytes());
+                pkt.push(rtype);
+                pkt.extend_from_slice(&resp);
+                server_io.write_all(&pkt).await.unwrap();
+            }
+            (seen_flags, received)
+        });
+
+        let mut client = SftpClient::connect(client_io).await.unwrap();
+        let ctrl = TransferControl::default();
+        let cancel = CancellationToken::new();
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let written = client
+            .upload_file(&local_file, "/tmp/alert.yaml", &ctrl, &cancel, &ev_tx, "t1")
+            .await
+            .unwrap();
+        drop(client);
+        let (seen_flags, received) = srv1.await.unwrap();
+        assert_eq!(written, payload_bytes.len() as u64);
+        assert_eq!(received, payload_bytes);
+        assert_eq!(
+            seen_flags,
+            vec![
+                SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC,
+                SSH_FXF_WRITE | SSH_FXF_TRUNC,
+            ]
+        );
+
+        // Kasus 2: Server menolak OPEN dengan Permission denied dan retry dengan No such file
+        // -> error yang dikembalikan wajib tetap error awal ("Permission denied").
+        let (client_io2, mut server_io2) = tokio::io::duplex(64 * 1024);
+        let srv2 = tokio::spawn(async move {
+            let (t, _) = read_raw_packet(&mut server_io2).await.unwrap();
+            assert_eq!(t, SSH_FXP_INIT);
+            let mut vpkt = Vec::new();
+            vpkt.extend_from_slice(&5u32.to_be_bytes());
+            vpkt.push(SSH_FXP_VERSION);
+            vpkt.extend_from_slice(&3u32.to_be_bytes());
+            server_io2.write_all(&vpkt).await.unwrap();
+
+            while let Ok((ptype, payload)) = read_raw_packet(&mut server_io2).await {
+                assert_eq!(ptype, SSH_FXP_OPEN);
+                let mut cur = PacketReader::new(&payload);
+                let id = cur.read_u32().unwrap();
+                let _path = cur.read_string().unwrap();
+                let flags = cur.read_u32().unwrap();
+                let (code, msg) = if (flags & SSH_FXF_CREAT) != 0 {
+                    (SSH_FX_PERMISSION_DENIED, b"Permission denied".as_slice())
+                } else {
+                    (SSH_FX_NO_SUCH_FILE, b"No such file".as_slice())
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&id.to_be_bytes());
+                resp.extend_from_slice(&code.to_be_bytes());
+                put_string(&mut resp, msg);
+                put_string(&mut resp, b"en");
+                let mut pkt = Vec::new();
+                pkt.extend_from_slice(&((1 + resp.len()) as u32).to_be_bytes());
+                pkt.push(SSH_FXP_STATUS);
+                pkt.extend_from_slice(&resp);
+                server_io2.write_all(&pkt).await.unwrap();
+            }
+        });
+
+        let mut client2 = SftpClient::connect(client_io2).await.unwrap();
+        let err = client2
+            .upload_file(
+                &local_file,
+                "/tmp/forbidden.yaml",
+                &ctrl,
+                &cancel,
+                &ev_tx,
+                "t2",
+            )
+            .await
+            .unwrap_err();
+        drop(client2);
+        let _ = srv2.await;
+        assert!(
+            err.contains("Permission denied"),
+            "harus mempertahankan pesan error awal, dapat: {err}"
+        );
     }
 }
