@@ -1769,7 +1769,6 @@ fn should_retry_rdp_with_schannel(cert_rejected: bool, err: &std::io::Error) -> 
         && !matches!(
             err.kind(),
             std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
                 | std::io::ErrorKind::TimedOut
                 | std::io::ErrorKind::AddrNotAvailable
         )
@@ -1973,8 +1972,8 @@ async fn upgrade_rdp_with_schannel(
     cert_rejected: &Arc<AtomicBool>,
 ) -> Result<Option<(tokio_native_tls::TlsStream<TcpStream>, x509_cert::Certificate)>, String> {
     let mut builder = tokio_native_tls::native_tls::TlsConnector::builder();
-    // Batasi minimal TLS 1.2 dan pertahankan validasi trust melalui TOFU/pinning Remox.
-    builder.min_protocol_version(Some(tokio_native_tls::native_tls::Protocol::Tlsv12));
+    // Ikuti kebijakan TLS bawaan Windows OS agar server RDP legacy tetap kompatibel,
+    // sementara validasi trust sertifikat tetap melalui TOFU/pinning Remox.
     builder.danger_accept_invalid_certs(true);
     builder.danger_accept_invalid_hostnames(true);
     let use_sni = config.host.trim().parse::<std::net::IpAddr>().is_err();
@@ -3472,7 +3471,7 @@ mod tests {
         assert!(!should_retry_rdp_with_schannel(true, &reset_err));
         assert!(!should_retry_rdp_with_schannel(true, &eof_err));
         assert!(!should_retry_rdp_with_schannel(true, &data_err));
-        assert!(!should_retry_rdp_with_schannel(false, &reset_err));
+        assert!(should_retry_rdp_with_schannel(false, &reset_err));
         assert!(!should_retry_rdp_with_schannel(false, &refused_err));
         assert!(!should_retry_rdp_with_schannel(false, &timeout_err));
         assert!(should_retry_rdp_with_schannel(false, &eof_err));
